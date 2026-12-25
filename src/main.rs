@@ -289,6 +289,12 @@ struct AdiStudio {
     bonjour_cache: Option<(bool, String)>,
     diag_ring: diagnostics::SampleRing,
     diag_started: Instant,
+    // 1.0.8: detached Studio Preview + floating host notices
+    detached_preview: bool,
+    detached_program: bool,
+    detached_texture: Option<egui::TextureHandle>,
+    notice_seen: Option<(String, Instant)>,
+    iphone_usb_status: String,
     last_diag_sample: Instant,
     eco_mode: bool,
     last_dropped: u64,
@@ -429,6 +435,11 @@ impl AdiStudio {
             bonjour_cache: None,
             diag_ring: diagnostics::SampleRing::default(),
             diag_started: Instant::now(),
+            detached_preview: false,
+            detached_program: true,
+            detached_texture: None,
+            notice_seen: None,
+            iphone_usb_status: String::new(),
             last_diag_sample: Instant::now(),
             eco_mode: false,
             last_dropped: 0,
@@ -445,6 +456,10 @@ impl AdiStudio {
     }
     fn tr(&self, key: &str) -> &'static str {
         i18n::t(self.lang(), key)
+    }
+    /// Inline bilingual string for dialog bodies (EN, ID).
+    fn tr2(&self, en: &'static str, id: &'static str) -> &'static str {
+        if self.language_id { id } else { en }
     }
     fn sync_providers(&mut self) {
         fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
@@ -747,10 +762,10 @@ impl AdiStudio {
         let scene = self.profile.scenes[scene_idx].clone();
         let frame = compose::render_scene(&scene, w, h, &frames, &mut self.images);
         let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &frame.rgba);
-        let handle_slot = if slot == 0 {
-            &mut self.preview_texture
-        } else {
-            &mut self.program_texture
+        let handle_slot = match slot {
+            0 => &mut self.preview_texture,
+            1 => &mut self.program_texture,
+            _ => &mut self.detached_texture,
         };
         match handle_slot {
             Some(handle) => {
@@ -1259,6 +1274,34 @@ impl eframe::App for AdiStudio {
                                 self.delete_source();
                                 ui.close();
                             }
+                            ui.separator();
+                            // Reference menu bar is 6 menus
+                            // (File/Edit/View/Docks/Tools/Help); scene
+                            // switching and add-source kinds live here
+                            // as submenus so no function is lost.
+                            ui.menu_button(self.tr("scenes"), |ui| {
+                                let names: Vec<String> = self
+                                    .profile
+                                    .scenes
+                                    .iter()
+                                    .map(|s| s.name.clone())
+                                    .collect();
+                                for (i, name) in names.iter().enumerate() {
+                                    if ui.button(name).clicked() {
+                                        self.switch_scene(i);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.menu_button(self.tr("sources"), |ui| {
+                                for kind in SourceKind::all() {
+                                    if ui.button(format!("Add {}", kind.label())).clicked() {
+                                        self.add_kind = kind;
+                                        self.open_add_source();
+                                        ui.close();
+                                    }
+                                }
+                            });
                         });
                         ui.menu_button(self.tr("view"), |ui| {
                             let lbl_studio_mode = self.tr("studio_mode");
@@ -1275,6 +1318,12 @@ impl eframe::App for AdiStudio {
                                 .checkbox(&mut self.show_live_feed, lbl_live_feed)
                                 .changed()
                             {}
+                            let lbl_detached =
+                                self.tr2("Detached Studio Preview", "Pratinjau Studio Terpisah");
+                            ui.checkbox(&mut self.detached_preview, lbl_detached);
+                            let lbl_detached_program =
+                                self.tr2("Detached shows Program", "Jendela terpisah: Program");
+                            ui.checkbox(&mut self.detached_program, lbl_detached_program);
                             if ui.button(self.tr("reset_zoom")).clicked() {
                                 self.zoom = 1.0;
                                 ui.close();
@@ -1302,25 +1351,6 @@ impl eframe::App for AdiStudio {
                             if ui.button(self.tr("reset_zoom")).clicked() {
                                 self.zoom = 1.0;
                                 ui.close();
-                            }
-                        });
-                        ui.menu_button(self.tr("scenes"), |ui| {
-                            let names: Vec<String> =
-                                self.profile.scenes.iter().map(|s| s.name.clone()).collect();
-                            for (i, name) in names.iter().enumerate() {
-                                if ui.button(name).clicked() {
-                                    self.switch_scene(i);
-                                    ui.close();
-                                }
-                            }
-                        });
-                        ui.menu_button(self.tr("sources"), |ui| {
-                            for kind in SourceKind::all() {
-                                if ui.button(format!("Add {}", kind.label())).clicked() {
-                                    self.add_kind = kind;
-                                    self.open_add_source();
-                                    ui.close();
-                                }
                             }
                         });
                         ui.menu_button(self.tr("tools"), |ui| {
@@ -1374,11 +1404,11 @@ impl eframe::App for AdiStudio {
                                 self.show_camera_devices = true;
                                 ui.close();
                             }
-                            if ui.button("Live Feed Settings").clicked() {
+                            if ui.button(self.tr2("Live Feed Settings", "Pengaturan Live Feed")).clicked() {
                                 self.show_live_feed_settings = true;
                                 ui.close();
                             }
-                            if ui.button("LIVE Diagnostics").clicked() {
+                            if ui.button(self.tr2("LIVE Diagnostics", "Diagnostik LIVE")).clicked() {
                                 self.show_selftest = true;
                                 ui.close();
                             }
@@ -2330,10 +2360,10 @@ impl AdiStudio {
             });
             ui.horizontal(|ui| {
                 if connected {
-                    if ui.button("Disconnect Live Feed").clicked() {
+                    if ui.button(self.tr2("Disconnect Live Feed", "Putuskan Live Feed")).clicked() {
                         self.live.disconnect();
                     }
-                } else if ui.button("Connect Live Feed").clicked() {
+                } else if ui.button(self.tr2("Connect Live Feed", "Sambungkan Live Feed")).clicked() {
                     match &self.session {
                         Some(sess) if sess.is_logged_in() => {
                             self.live.connect(sess.clone(), sess.username.clone());
@@ -2457,7 +2487,7 @@ impl AdiStudio {
                             "Say something..."
                         }),
                 );
-                let send = ui.button("Send").clicked()
+                let send = ui.button(self.tr2("Send", "Kirim")).clicked()
                     || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if send && !self.chat_input.trim().is_empty() {
                     let text = self.chat_input.trim().to_owned();
@@ -2540,10 +2570,10 @@ impl AdiStudio {
                         .color(TEXT)
                         .strong(),
                 );
-                if ui.button("Properties").clicked() {
+                if ui.button(self.tr2("Properties", "Properti")).clicked() {
                     self.show_properties = true;
                 }
-                if ui.button("Filters").clicked() {
+                if ui.button(self.tr2("Filters", "Filter")).clicked() {
                     self.show_filters = true;
                 }
                 let (cw, ch) = self.profile.orientation.canvas_size();
@@ -2595,17 +2625,17 @@ impl AdiStudio {
                         s.y = (1.0 - s.h) / 2.0;
                     }
                 }
-                if ui.button("Flip H").clicked() {
+                if ui.button(self.tr2("Flip H", "Balik H")).clicked() {
                     if let Some(s) = self.selected_mut() {
                         s.flip_h = !s.flip_h;
                     }
                 }
-                if ui.button("Flip V").clicked() {
+                if ui.button(self.tr2("Flip V", "Balik V")).clicked() {
                     if let Some(s) = self.selected_mut() {
                         s.flip_v = !s.flip_v;
                     }
                 }
-                if ui.button("Reset").clicked() {
+                if ui.button(self.tr2("Reset", "Atur Ulang")).clicked() {
                     if let Some(s) = self.selected_mut() {
                         let kind = s.kind;
                         let id = s.id;
@@ -2817,6 +2847,108 @@ fn open_folder(path: &str) {
 
 impl AdiStudio {
     fn dialogs(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
+        // ---------- detached Studio Preview (reference: separate
+        // Program/Preview window, F11 fullscreen) ----------
+        if self.detached_preview {
+            let scene_idx = if self.detached_program {
+                self.program_scene
+            } else {
+                self.profile.active_scene
+            }
+            .min(self.profile.scenes.len().saturating_sub(1));
+            let orient = self.profile.orientation;
+            let (cw, ch) = orient.canvas_size();
+            let tex = self.render_texture(ctx, scene_idx, 2, orient);
+            let title = if self.detached_program {
+                self.tr2("AdiStudio - Studio Preview (Program)", "AdiStudio - Pratinjau Studio (Program)")
+            } else {
+                self.tr2("AdiStudio - Studio Preview", "AdiStudio - Pratinjau Studio")
+            };
+            let hint = self.tr2(
+                "F11 fullscreen - close window to hide",
+                "F11 layar penuh - tutup jendela untuk menyembunyikan",
+            );
+            let scene_name = self.profile.scenes[scene_idx].name.clone();
+            let streaming = stats.streaming;
+            let mut close = false;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("detached-studio-preview"),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([960.0, 600.0]),
+                |ui, _class| {
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        close = true;
+                    }
+                    if ui.ctx().input(|i| i.key_pressed(egui::Key::F11)) {
+                        let fs = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                    }
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(5, 6, 10))
+                                .inner_margin(egui::Margin::same(6)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&scene_name)
+                                        .color(TEXT)
+                                        .strong()
+                                        .size(13.0),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{cw}x{ch}"))
+                                        .color(DIM)
+                                        .size(11.5),
+                                );
+                                if streaming {
+                                    ui.label(
+                                        egui::RichText::new("LIVE")
+                                            .color(RED)
+                                            .strong()
+                                            .size(12.0),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(hint).color(DIM).size(11.0),
+                                        );
+                                    },
+                                );
+                            });
+                            let avail = ui.available_size();
+                            let aspect = cw as f32 / ch as f32;
+                            let mut size = avail;
+                            if size.x / size.y.max(1.0) > aspect {
+                                size.x = size.y * aspect;
+                            } else {
+                                size.y = size.x / aspect;
+                            }
+                            let rect = egui::Rect::from_center_size(
+                                ui.available_rect_before_wrap().center(),
+                                size,
+                            );
+                            ui.painter().image(
+                                tex,
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        });
+                },
+            );
+            if close {
+                self.detached_preview = false;
+            }
+        }
         if self.live_feed_popout {
             let stats = stats.clone();
             let orient = self.profile.orientation;
@@ -2921,40 +3053,72 @@ impl AdiStudio {
         if self.show_soundboard {
             self.soundboard_dialog(ctx);
         }
+        // Host notices float top-right (reference style), auto-expire
+        // after 8s, dismissible; never block the canvas like a modal.
         if let Some(notice) = self.notice.clone() {
-            let mut open = true;
-            egui::Window::new("AdiStudio")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(notice);
-                    if ui.button("OK").clicked() {
-                        self.notice = None;
-                    }
-                });
-            if !open {
+            let changed = self
+                .notice_seen
+                .as_ref()
+                .map(|(t, _)| t != &notice)
+                .unwrap_or(true);
+            if changed {
+                self.notice_seen = Some((notice.clone(), Instant::now()));
+            }
+            let age = self
+                .notice_seen
+                .as_ref()
+                .map(|(_, t)| t.elapsed())
+                .unwrap_or_default();
+            if age >= Duration::from_secs(8) {
                 self.notice = None;
+                self.notice_seen = None;
+            } else {
+                let mut dismiss = false;
+                egui::Area::new(egui::Id::new("host-notice"))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 64.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .stroke(egui::Stroke::new(1.0, BLUE))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_max_width(340.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&notice).color(TEXT).size(12.5),
+                                    );
+                                    if ui.small_button("x").clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                    });
+                if dismiss {
+                    self.notice = None;
+                    self.notice_seen = None;
+                }
             }
         }
         if self.show_about {
             let mut open = true;
-            egui::Window::new("About AdiStudio")
+            egui::Window::new(self.tr2("About AdiStudio", "Tentang AdiStudio"))
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.7");
-                    ui.label("Lightweight native Rust live studio for Windows.");
-                    ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
+                    ui.heading("AdiStudio 1.0.8");
+                    ui.label(self.tr2("Lightweight native Rust live studio for Windows.", "Studio LIVE Rust native ringan untuk Windows."));
+                    ui.label(self.tr2("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.", "Scene, capture layar/jendela/kamera, mixer audio, rekaman MP4 dan streaming RTMP/RTMPS dengan Server URL dan stream key milikmu."));
                     ui.add_space(6.0);
-                    ui.label("AdiStudio is independent software. It is not affiliated with TikTok, ByteDance, or any streaming platform.");
-                    ui.label("Open source under MIT OR Apache-2.0. Encoder: OpenH264 (BSD-2-Clause), AAC: soundkit-aac (MIT).");
+                    ui.label(self.tr2("AdiStudio is independent software. It is not affiliated with TikTok, ByteDance, or any streaming platform.", "AdiStudio software independen. Tidak berafiliasi dengan TikTok, ByteDance, atau platform streaming mana pun."));
+                    ui.label(self.tr2("Open source under MIT OR Apache-2.0. Encoder: OpenH264 (BSD-2-Clause), AAC: soundkit-aac (MIT).", "Open source MIT OR Apache-2.0. Encoder: OpenH264 (BSD-2-Clause), AAC: soundkit-aac (MIT)."));
                 });
             self.show_about = open;
         }
         if self.show_shortcuts {
             let mut open = true;
-            egui::Window::new("Keyboard Shortcuts")
+            egui::Window::new(self.tr2("Keyboard Shortcuts", "Pintasan Keyboard"))
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -2976,14 +3140,14 @@ impl AdiStudio {
         }
         if self.show_import {
             let mut open = true;
-            egui::Window::new("Import Profile")
+            egui::Window::new(self.tr2("Import Profile", "Impor Profil"))
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label("Profile / OBS / Streamlabs / .ttls file path:");
+                    ui.label(self.tr2("Profile / OBS / Streamlabs / .ttls file path:", "Path file profil / OBS / Streamlabs / .ttls:"));
                     ui.text_edit_singleline(&mut self.import_path);
                     ui.horizontal(|ui| {
-                        if ui.button("Import").clicked() {
+                        if ui.button(self.tr2("Import", "Impor")).clicked() {
                             match std::fs::read_to_string(self.import_path.trim())
                                 .map_err(|e| e.to_string())
                                 .and_then(|t| {
@@ -3022,7 +3186,7 @@ impl AdiStudio {
                                 Err(e) => self.notice = Some(format!("Import failed: {e}")),
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(self.tr2("Cancel", "Batal")).clicked() {
                             self.show_import = false;
                         }
                     });
@@ -3033,19 +3197,19 @@ impl AdiStudio {
         }
         if let Some(mut name) = self.rename_scene.clone() {
             let mut open = true;
-            egui::Window::new("Rename Scene")
+            egui::Window::new(self.tr2("Rename Scene", "Ganti Nama Scene"))
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.text_edit_singleline(&mut name);
                     ui.horizontal(|ui| {
-                        if ui.button("Rename").clicked() {
+                        if ui.button(self.tr2("Rename", "Ganti Nama")).clicked() {
                             if !name.trim().is_empty() {
                                 self.active_scene_mut().name = name.trim().to_string();
                             }
                             self.rename_scene = None;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(self.tr2("Cancel", "Batal")).clicked() {
                             self.rename_scene = None;
                         }
                     });
@@ -3140,16 +3304,16 @@ impl AdiStudio {
 
     fn selftest_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_selftest;
-        egui::Window::new("Self-Test / Diagnostics")
+        egui::Window::new(self.tr2("Self-Test / Diagnostics", "Tes Mandiri / Diagnostik"))
             .open(&mut open)
             .default_size([720.0, 560.0])
             .show(ctx, |ui| {
-                ui.label("Hardware checks run locally. Account/LIVE items only your laptop/account can prove: test them, tick MANUAL items, export the report and send it. The report never contains your session or stream key.");
+                ui.label(self.tr2("Hardware checks run locally. Account/LIVE items only your laptop/account can prove: test them, tick MANUAL items, export the report and send it. The report never contains your session or stream key.", "Cek hardware jalan lokal. Item akun/LIVE hanya laptop/akunmu yang bisa membuktikan: tes, centang item MANUAL, ekspor laporan lalu kirim. Laporan tidak pernah berisi session atau stream key."));
                 ui.horizontal(|ui| {
-                    if ui.button("Run Self-Test").clicked() {
+                    if ui.button(self.tr2("Run Self-Test", "Jalankan Tes Mandiri")).clicked() {
                         self.run_selftest();
                     }
-                    if ui.button("Export Report (.txt)").clicked() {
+                    if ui.button(self.tr2("Export Report (.txt)", "Ekspor Laporan (.txt)")).clicked() {
                         if self.selftest_checks.is_empty() {
                             self.run_selftest();
                         }
@@ -3191,7 +3355,7 @@ impl AdiStudio {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if self.diag_ring.recent.is_empty() {
-                            ui.label("Samples appear once per second while AdiStudio runs.");
+                            ui.label(self.tr2("Samples appear once per second while AdiStudio runs.", "Sampel muncul tiap detik selama AdiStudio jalan."));
                         }
                         for sample in &self.diag_ring.recent {
                             ui.label(
@@ -3424,7 +3588,7 @@ impl AdiStudio {
 
     fn extras_window(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Extras: Remote / Plugins / Cast / Guest")
+        egui::Window::new(self.tr2("Extras: Remote / Plugins / Cast / Guest", "Ekstra: Remote / Plugin / Cast / Tamu"))
             .open(&mut open)
             .collapsible(false)
             .default_width(560.0)
@@ -3441,7 +3605,7 @@ impl AdiStudio {
                         if ui.button("-1").clicked() { self.counter_value -= 1; }
                         ui.label(format!("WINSTRIKE {}", self.counter_value));
                         if ui.button("+1").clicked() { self.counter_value += 1; }
-                        if ui.button("Reset").clicked() { self.counter_value = 0; }
+                        if ui.button(self.tr2("Reset", "Atur Ulang")).clicked() { self.counter_value = 0; }
                         if ui.button(if self.timer_started.is_some() { "Stop Timer" } else { "Start Timer" }).clicked() {
                             self.timer_started = if self.timer_started.is_some() { None } else { Some(Instant::now()) };
                         }
@@ -3450,7 +3614,7 @@ impl AdiStudio {
                     ui.label(egui::RichText::new("Pin Comment + Viewers").strong().color(TEXT));
                     if let Some((u, t)) = self.live_extras.pinned.clone() {
                         ui.label(format!("Pinned: {u}: {t}"));
-                        if ui.button("Unpin").clicked() { self.live_extras.unpin(); }
+                        if ui.button(self.tr2("Unpin", "Lepas pin")).clicked() { self.live_extras.unpin(); }
                     }
                     ui.label(egui::RichText::new(format!(
                         "Recent viewers ({}): {}",
@@ -3470,18 +3634,18 @@ impl AdiStudio {
                     ui.label(egui::RichText::new("LIVE Goal (official goal bar)").strong().color(TEXT));
                     ui.label(egui::RichText::new("Creates/pins/cancels the official LIVE Goal for your own LIVE via unofficial endpoints (own account, session stays on this PC). The platform may refuse (signing/eligibility/region); refusals are shown, never faked. Unofficial-client risk applies.").size(11.0).color(AMBER));
                     ui.horizontal(|ui| {
-                        ui.label("Description");
+                        ui.label(self.tr2("Description", "Deskripsi"));
                         ui.add(egui::TextEdit::singleline(&mut self.goal_description).desired_width(220.0).hint_text("e.g. 50 Roses = wheel spin"));
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Gift id");
+                        ui.label(self.tr2("Gift id", "ID gift"));
                         ui.add(egui::TextEdit::singleline(&mut self.goal_gift_id).desired_width(90.0).hint_text("e.g. 5655"));
                         ui.label("Target");
                         ui.add(egui::DragValue::new(&mut self.goal_target).range(1..=999999));
                     });
                     ui.label(egui::RichText::new("Gift id: use the id from a real gift event / gift catalog for your room. One subgoal here; platform allows up to 3.").size(11.0).color(DIM));
                     ui.horizontal(|ui| {
-                        if ui.button("Create / Activate Goal").clicked() {
+                        if ui.button(self.tr2("Create / Activate Goal", "Buat / Aktifkan Goal")).clicked() {
                             match &self.session {
                                 Some(sess) if sess.is_logged_in() => {
                                     let room_id = self.live.state.lock().unwrap().room_id.clone();
@@ -3513,7 +3677,7 @@ impl AdiStudio {
                                 }
                             }
                         }
-                        if ui.button("Refresh Goal").clicked() {
+                        if ui.button(self.tr2("Refresh Goal", "Segarkan Goal")).clicked() {
                             match &self.session {
                                 Some(sess) if sess.is_logged_in() => {
                                     let room_id = self.live.state.lock().unwrap().room_id.clone();
@@ -3605,10 +3769,10 @@ impl AdiStudio {
                     }
                     ui.label(egui::RichText::new(platform::SIGNING_POSTURE).size(11.0).color(DIM));
                     ui.separator();
-                    ui.label(egui::RichText::new("Plugins (local, sandboxed)").strong().color(TEXT));
+                    ui.label(egui::RichText::new(self.tr2("Plugins (local, sandboxed)", "Plugin (lokal, sandboxed)")).strong().color(TEXT));
                     let plugins_dir = profile_path().parent().map(|p| p.join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"));
                     ui.label(egui::RichText::new(format!("Folder: {}", plugins_dir.display())).size(11.0).color(DIM));
-                    if ui.button("Install Example Clock Plugin").clicked() {
+                    if ui.button(self.tr2("Install Example Clock Plugin", "Pasang Contoh Plugin Jam")).clicked() {
                         match extras::install_example_plugin(&plugins_dir) {
                             Ok(_) => self.extras_status = "Example plugin installed.".into(),
                             Err(e) => self.extras_status = e,
@@ -3619,7 +3783,7 @@ impl AdiStudio {
                             for plugin in plugins {
                                 ui.horizontal(|ui| {
                                     ui.label(format!("{} v{} ({})", plugin.manifest.name, plugin.manifest.version, plugin.manifest.kind));
-                                    if ui.button("Add as Source").clicked() {
+                                    if ui.button(self.tr2("Add as Source", "Tambah sebagai Sumber")).clicked() {
                                         let mut src = self.profile.new_source(SourceKind::PluginOverlay);
                                         src.name = plugin.manifest.name.clone();
                                         src.media_path = plugin.entry_path.display().to_string();
@@ -3634,7 +3798,7 @@ impl AdiStudio {
                     ui.separator();
                     ui.label(egui::RichText::new("Mobile Cast (scrcpy / AirPlay)").strong().color(TEXT));
                     ui.horizontal(|ui| {
-                        ui.label("Phone IP:port (Wi-Fi)");
+                        ui.label(self.tr2("Phone IP:port (Wi-Fi)", "IP:port HP (Wi-Fi)"));
                         ui.text_edit_singleline(&mut self.cast_addr);
                     });
                     ui.horizontal(|ui| {
@@ -3661,7 +3825,7 @@ impl AdiStudio {
                     ui.label(egui::RichText::new("Auto-Scene Switcher").strong().color(TEXT));
                     ui.checkbox(&mut self.profile.auto_scene_enabled, "Switch scene by foreground window title");
                     ui.horizontal(|ui| {
-                        ui.label("Window contains");
+                        ui.label(self.tr2("Window contains", "Jendela mengandung"));
                         ui.text_edit_singleline(&mut self.auto_rule_window);
                         ui.label("Scene");
                         ui.text_edit_singleline(&mut self.auto_rule_scene);
@@ -3778,7 +3942,7 @@ impl AdiStudio {
                     });
                     ui.separator();
                 }
-                if ui.button("Refresh status").clicked() {
+                if ui.button(self.tr2("Refresh status", "Segarkan status")).clicked() {
                     action = Some("refresh");
                 }
             });
@@ -3808,7 +3972,7 @@ impl AdiStudio {
             .default_width(520.0)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("Cameras / capture cards").strong().color(TEXT),
+                    egui::RichText::new(self.tr2("Cameras / capture cards", "Kamera / capture card")).strong().color(TEXT),
                 );
                 let cameras = capture::list_cameras();
                 if cameras.is_empty() {
@@ -3826,7 +3990,7 @@ impl AdiStudio {
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                if ui.button("Add as Source").clicked() {
+                                if ui.button(self.tr2("Add as Source", "Tambah sebagai Sumber")).clicked() {
                                     add_camera = Some((cam.id.clone(), cam.name.clone()));
                                 }
                             },
@@ -3837,7 +4001,7 @@ impl AdiStudio {
                     refresh = true;
                 }
                 ui.separator();
-                ui.label(egui::RichText::new("Phone cast").strong().color(TEXT));
+                ui.label(egui::RichText::new(self.tr2("Phone cast", "Cast HP")).strong().color(TEXT));
                 for kind in [
                     extras::CastKind::AndroidUsb,
                     extras::CastKind::AndroidWifi,
@@ -3893,21 +4057,21 @@ impl AdiStudio {
             .show(ctx, |ui| {
                 match kind {
                     extras::CastKind::AndroidUsb => {
-                        ui.label("1. Enable USB debugging on the Android phone.");
-                        ui.label("2. Connect the USB data cable and approve the prompt on the phone.");
-                        ui.label("3. Start, then add the scrcpy window as Window/Game Capture.");
+                        ui.label(self.tr2("1. Enable USB debugging on the Android phone.", "1. Aktifkan USB debugging di HP Android."));
+                        ui.label(self.tr2("2. Connect the USB data cable and approve the prompt on the phone.", "2. Sambungkan kabel data USB dan setujui prompt di HP."));
+                        ui.label(self.tr2("3. Start, then add the scrcpy window as Window/Game Capture.", "3. Mulai, lalu tambahkan jendela scrcpy sebagai Window/Game Capture."));
                     }
                     extras::CastKind::AndroidWifi => {
-                        ui.label("Phone and PC must be on the same Wi-Fi. First connect once by USB and run adb tcpip, or use the phone's wireless debugging address.");
+                        ui.label(self.tr2("Phone and PC must be on the same Wi-Fi. First connect once by USB and run adb tcpip, or use the phone's wireless debugging address.", "HP dan PC harus satu Wi-Fi. Sambungkan sekali via USB dan jalankan adb tcpip, atau pakai alamat wireless debugging HP."));
                         ui.horizontal(|ui| {
-                            ui.label("Phone IP:port");
+                            ui.label(self.tr2("Phone IP:port", "IP:port HP"));
                             ui.text_edit_singleline(&mut self.cast_addr);
                         });
                     }
                     extras::CastKind::AndroidUsbWebcam => {
-                        ui.label("Android 14+: the phone camera becomes a webcam over USB (scrcpy camera source). Enable USB debugging and approve on the phone.");
+                        ui.label(self.tr2("Android 14+: the phone camera becomes a webcam over USB (scrcpy camera source). Enable USB debugging and approve on the phone.", "Android 14+: kamera HP jadi webcam via USB (scrcpy camera source). Aktifkan USB debugging dan setujui di HP."));
                         ui.horizontal(|ui| {
-                            ui.label("Lens");
+                            ui.label(self.tr2("Lens", "Lensa"));
                             if ui.selectable_label(self.cast_camera_back, "Back").clicked() {
                                 self.cast_camera_back = true;
                             }
@@ -3916,7 +4080,7 @@ impl AdiStudio {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Rotation");
+                            ui.label(self.tr2("Rotation", "Rotasi"));
                             for rot in [0u32, 90, 180, 270] {
                                 if ui
                                     .selectable_label(
@@ -3932,14 +4096,22 @@ impl AdiStudio {
                         ui.checkbox(&mut self.cast_mic, "Phone microphone");
                     }
                     extras::CastKind::IphoneUsb => {
-                        ui.label(
-                            egui::RichText::new(
-                                "iPhone USB mirroring needs Apple's proprietary usbmux/QuickTime protocol, which AdiStudio does not bundle or imitate. Use AirPlay, or publish RTMP from a phone app to Mobile Cast instead.",
-                            )
-                            .size(12.0)
-                            .color(AMBER),
-                        );
-                        if ui.button("Add Mobile Cast (RTMP) Source").clicked() {
+                        ui.label(self.tr2(
+                            "iPhone USB uses Apple CoreDevice display stream (iOS 17.4+, Developer Mode, Trust This Computer, Apple Devices/iTunes installed by you). Capture wiring is in progress; check the service first, or use AirPlay / Mobile Cast RTMP today.",
+                            "iPhone USB memakai CoreDevice display stream Apple (iOS 17.4+, Developer Mode, Trust This Computer, Apple Devices/iTunes kamu pasang sendiri). Wiring capture sedang dikerjakan; cek service dulu, atau pakai AirPlay / Mobile Cast RTMP sekarang.",
+                        ));
+                        if ui.button(self.tr2("Check iPhone USB Service", "Cek Service iPhone USB")).clicked() {
+                            let (_ok, msg) = extras::iphone_usb_preflight();
+                            self.iphone_usb_status = msg;
+                        }
+                        if !self.iphone_usb_status.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&self.iphone_usb_status)
+                                    .size(11.5)
+                                    .color(AMBER),
+                            );
+                        }
+                        if ui.button(self.tr2("Add Mobile Cast (RTMP) Source", "Tambah Sumber Mobile Cast (RTMP)")).clicked() {
                             add_mobile_cast = true;
                         }
                     }
@@ -3951,16 +4123,16 @@ impl AdiStudio {
                                     .color(if *running { GREEN } else { AMBER }),
                             );
                         }
-                        if ui.button("Re-check Bonjour").clicked() {
+                        if ui.button(self.tr2("Re-check Bonjour", "Cek Ulang Bonjour")).clicked() {
                             recheck_bonjour = true;
                         }
-                        ui.label("On iPhone: Control Center > Screen Mirroring > AdiStudio (same Wi-Fi). AirPlay receivers are GPL, so AdiStudio only launches one you installed yourself (e.g. UxPlay).");
+                        ui.label(self.tr2("On iPhone: Control Center > Screen Mirroring > AdiStudio (same Wi-Fi). AirPlay receivers are GPL, so AdiStudio only launches one you installed yourself (e.g. UxPlay).", "Di iPhone: Control Center > Screen Mirroring > AdiStudio (Wi-Fi sama). Receiver AirPlay itu GPL, jadi AdiStudio hanya menjalankan yang kamu pasang sendiri (mis. UxPlay)."));
                     }
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     if kind != extras::CastKind::IphoneUsb
-                        && ui.button("Start").clicked()
+                        && ui.button(self.tr2("Start", "Mulai")).clicked()
                     {
                         launch = true;
                     }
@@ -4014,13 +4186,13 @@ impl AdiStudio {
 
     fn live_feed_settings_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Live Feed Settings / LIVE Widgets")
+        egui::Window::new(self.tr2("Live Feed Settings / LIVE Widgets", "Pengaturan Live Feed / Widget LIVE"))
             .open(&mut open)
             .collapsible(false)
             .default_width(520.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                    ui.label(egui::RichText::new("Event filter").strong().color(TEXT));
+                    ui.label(egui::RichText::new(self.tr2("Event filter", "Filter event")).strong().color(TEXT));
                     ui.horizontal(|ui| {
                         for (value, label) in [
                             ("all", "All"),
@@ -4038,7 +4210,7 @@ impl AdiStudio {
                     });
                     ui.checkbox(&mut self.profile.live_feed_show_join, "Show join events");
                     ui.horizontal(|ui| {
-                        ui.label("Event text size");
+                        ui.label(self.tr2("Event text size", "Ukuran teks event"));
                         ui.add(
                             egui::Slider::new(&mut self.profile.live_feed_font_px, 9.0..=20.0)
                                 .suffix(" px"),
@@ -4052,14 +4224,14 @@ impl AdiStudio {
                         "Viewer Wishes (local standings from real gifts)",
                     );
                     ui.horizontal(|ui| {
-                        ui.label("Chatbox messages");
+                        ui.label(self.tr2("Chatbox messages", "Pesan chatbox"));
                         ui.add(
                             egui::DragValue::new(&mut self.profile.chatbox_message_limit)
                                 .range(1..=200),
                         );
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("Alert sound per event").strong().color(TEXT));
+                    ui.label(egui::RichText::new(self.tr2("Alert sound per event", "Suara alert per event")).strong().color(TEXT));
                     for (label, field) in [
                         ("Gift sound", 0usize),
                         ("Follow sound", 1usize),
@@ -4099,7 +4271,7 @@ impl AdiStudio {
                             } else {
                                 self.profile.alert_sound_follow.clone()
                             };
-                            if !test_pad.is_empty() && ui.button("Test").clicked() {
+                            if !test_pad.is_empty() && ui.button(self.tr2("Test", "Tes")).clicked() {
                                 let _ = audio::play_soundboard(
                                     &self.audio_state,
                                     &format!("builtin:{test_pad}"),
@@ -4126,19 +4298,20 @@ impl AdiStudio {
                     ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
                     ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud");
                     ui.horizontal(|ui| {
-                        ui.label("Blocked users (comma separated)");
+                        ui.label(self.tr2("Blocked users (comma separated)", "Pengguna diblokir (pisah koma)"));
                         ui.text_edit_singleline(&mut self.profile.tts_blocked_users);
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("Pop-out window").strong().color(TEXT));
-                    ui.checkbox(&mut self.profile.popout_always_on_top, "Always on top / pin");
+                    ui.label(egui::RichText::new(self.tr2("Pop-out window", "Jendela pop-out")).strong().color(TEXT));
+                    let lbl_top = self.tr2("Always on top / pin", "Selalu di atas / pin");
+                    ui.checkbox(&mut self.profile.popout_always_on_top, lbl_top);
                     ui.checkbox(
                         &mut self.profile.popout_click_through,
                         "Click-through (unlock here or Ctrl+Shift+L)",
                     );
                     ui.checkbox(&mut self.profile.pin_join_bar, "Pinned Join Bar");
                     ui.horizontal(|ui| {
-                        ui.label("Opacity");
+                        ui.label(self.tr2("Opacity", "Opasitas"));
                         ui.add(
                             egui::Slider::new(&mut self.profile.popout_opacity, 0.3..=1.0),
                         );
@@ -4201,7 +4374,7 @@ impl AdiStudio {
                         }
                     }
                 });
-                if ui.button("Reset scale 100% (Ctrl+0)").clicked() {
+                if ui.button(self.tr2("Reset scale 100% (Ctrl+0)", "Reset skala 100% (Ctrl+0)")).clicked() {
                     self.ui_scale = 1.0;
                     self.profile.ui_scale_percent = 100;
                     ctx.set_pixels_per_point(1.0);
@@ -4241,7 +4414,7 @@ impl AdiStudio {
 
     fn goody_bag_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Goody Bag (Local)")
+        egui::Window::new(self.tr2("Goody Bag (Local)", "Goody Bag (Lokal)"))
             .open(&mut open)
             .collapsible(false)
             .default_width(420.0)
@@ -4261,7 +4434,7 @@ impl AdiStudio {
                     }
                 }
                 ui.label(format!("Unique chatters: {}", chatters.len()));
-                if ui.button("Draw Winner").clicked() {
+                if ui.button(self.tr2("Draw Winner", "Undi Pemenang")).clicked() {
                     if chatters.is_empty() {
                         self.goody_winner = "No chatters yet. Connect Live Feed first.".into();
                     } else {
@@ -4283,7 +4456,7 @@ impl AdiStudio {
 
     fn live_summary_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("LIVE Summary")
+        egui::Window::new(self.tr2("LIVE Summary", "Ringkasan LIVE"))
             .open(&mut open)
             .collapsible(false)
             .default_width(480.0)
@@ -4308,12 +4481,12 @@ impl AdiStudio {
                 }
                 gifters.sort_by(|a, b| b.1.cmp(&a.1));
                 if !gifters.is_empty() {
-                    ui.label(egui::RichText::new("Top Gifters").strong().color(TEXT));
+                    ui.label(egui::RichText::new(self.tr2("Top Gifters", "Top Gifter")).strong().color(TEXT));
                     for (user, pts) in gifters.iter().take(10) {
                         ui.label(format!("{user} - {pts} pts"));
                     }
                 }
-                if ui.button("Copy Summary").clicked() {
+                if ui.button(self.tr2("Copy Summary", "Salin Ringkasan")).clicked() {
                     let text = format!(
                         "AdiStudio LIVE Summary: chats {} gifts {} follows {} joins {}",
                         count("chat"),
@@ -4541,7 +4714,7 @@ impl AdiStudio {
         }
 
         let mut open = true;
-        egui::Window::new("Sign In")
+        egui::Window::new(self.tr2("Sign In", "Masuk"))
             .open(&mut open)
             .collapsible(false)
             .default_width(460.0)
@@ -4697,7 +4870,7 @@ impl AdiStudio {
 
     fn manage_broadcast_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Manage Broadcast")
+        egui::Window::new(self.tr2("Manage Broadcast", "Atur Siaran"))
             .open(&mut open)
             .collapsible(false)
             .default_width(460.0)
@@ -4717,7 +4890,7 @@ impl AdiStudio {
                     .color(DIM),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Create LIVE Room (get Server URL + key)").clicked() {
+                    if ui.button(self.tr2("Create LIVE Room (get Server URL + key)", "Buat Room LIVE (ambil Server URL + key)")).clicked() {
                         match &self.session {
                             Some(sess) if sess.is_logged_in() => {
                                 match platform::create_broadcast(
@@ -4745,7 +4918,7 @@ impl AdiStudio {
                             }
                         }
                     }
-                    if ui.button("Update Title (mid-live)").clicked() {
+                    if ui.button(self.tr2("Update Title (mid-live)", "Update Judul (mid-live)")).clicked() {
                         match &self.session {
                             Some(sess) if sess.is_logged_in() => {
                                 let room_id = self.live.state.lock().unwrap().room_id.clone();
@@ -4770,7 +4943,7 @@ impl AdiStudio {
                             _ => self.show_signin = true,
                         }
                     }
-                    if ui.button("Update Category/Topic (best effort)").clicked() {
+                    if ui.button(self.tr2("Update Category/Topic (best effort)", "Update Kategori/Topik (best effort)")).clicked() {
                         match &self.session {
                             Some(sess) if sess.is_logged_in() => {
                                 let room_id = self.live.state.lock().unwrap().room_id.clone();
@@ -4866,11 +5039,11 @@ impl AdiStudio {
                     .color(DIM),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Budget (minor units, e.g. cents)");
+                    ui.label(self.tr2("Budget (minor units, e.g. cents)", "Anggaran (satuan minor, mis. sen)"));
                     ui.add(egui::TextEdit::singleline(&mut self.boost_budget).desired_width(90.0));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Duration (minutes)");
+                    ui.label(self.tr2("Duration (minutes)", "Durasi (menit)"));
                     ui.add(egui::DragValue::new(&mut self.boost_duration_min).range(10..=10080));
                     ui.checkbox(&mut self.boost_use_pack, "Promotion pack");
                 });
@@ -4878,7 +5051,7 @@ impl AdiStudio {
                     ui.label(format!("Type {} to confirm", platform::BOOST_CONFIRM_PHRASE));
                     ui.add(egui::TextEdit::singleline(&mut self.boost_confirm).desired_width(90.0));
                 });
-                if ui.button("Prepare Boost (official page)").clicked() {
+                if ui.button(self.tr2("Prepare Boost (official page)", "Siapkan Boost (halaman resmi)")).clicked() {
                     let budget_minor: u64 = self.boost_budget.trim().parse().unwrap_or(0);
                     let plan = platform::BoostPlan {
                         goal: platform::BoostGoal::BoostLiveViews,
@@ -4910,7 +5083,7 @@ impl AdiStudio {
                 if !self.boost_handoff.is_empty() {
                     ui.label(egui::RichText::new(&self.boost_handoff).size(11.5).color(TEXT));
                 }
-                if ui.button("Open Promote in Browser").clicked() {
+                if ui.button(self.tr2("Open Promote in Browser", "Buka Promote di Browser")).clicked() {
                     open_url(platform::BOOST_OFFICIAL_WEB_URL);
                 }
             });
@@ -4921,7 +5094,7 @@ impl AdiStudio {
 
     fn account_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Account")
+        egui::Window::new(self.tr2("Account", "Akun"))
             .open(&mut open)
             .collapsible(false)
             .default_width(400.0)
@@ -4945,7 +5118,7 @@ impl AdiStudio {
                             .color(AMBER),
                         );
                         ui.horizontal(|ui| {
-                            if ui.button("Refresh Account").clicked() {
+                            if ui.button(self.tr2("Refresh Account", "Segarkan Akun")).clicked() {
                                 if let Some(mut sess) = self.session.clone() {
                                     match platform::fetch_account(&mut sess) {
                                         Ok(name) => {
@@ -4957,14 +5130,14 @@ impl AdiStudio {
                                     }
                                 }
                             }
-                            if ui.button("Switch Account").clicked() {
+                            if ui.button(self.tr2("Switch Account", "Ganti Akun")).clicked() {
                                 platform::delete_session();
                                 self.session = None;
                                 self.live.disconnect();
                                 self.show_account = false;
                                 self.show_signin = true;
                             }
-                            if ui.button("Log Out").clicked() {
+                            if ui.button(self.tr2("Log Out", "Keluar")).clicked() {
                                 platform::delete_session();
                                 self.session = None;
                                 self.live.disconnect();
@@ -4975,7 +5148,7 @@ impl AdiStudio {
                         });
                     }
                     _ => {
-                        ui.label("Not signed in.");
+                        ui.label(self.tr2("Not signed in.", "Belum masuk."));
                         if ui.button("Sign In").clicked() {
                             self.show_account = false;
                             self.show_signin = true;
@@ -5015,6 +5188,7 @@ impl AdiStudio {
                     });
                 }
                 let mut play: Option<usize> = None;
+                let play_lbl = self.tr2("Play", "Putar");
                 for (i, pad) in self.profile.soundboard.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_sized(
@@ -5030,7 +5204,7 @@ impl AdiStudio {
                             egui::Slider::new(&mut pad.volume, 0.0..=1.5)
                                 .show_value(false),
                         );
-                        if ui.button("Play").clicked() {
+                        if ui.button(play_lbl).clicked() {
                             play = Some(i);
                         }
                     });
@@ -5050,7 +5224,7 @@ impl AdiStudio {
                     if ui.button("Stop").clicked() {
                         audio::stop_soundboard(&self.audio_state);
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(self.tr2("Close", "Tutup")).clicked() {
                         self.show_soundboard = false;
                     }
                 });
@@ -5183,7 +5357,7 @@ impl AdiStudio {
                 ui.checkbox(&mut self.add_visible, "Make source visible");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(self.tr2("Cancel", "Batal")).clicked() {
                         self.show_add_source = false;
                     }
                     let can_add = match self.add_kind {
@@ -5258,7 +5432,7 @@ impl AdiStudio {
                         let mut color =
                             egui::Color32::from_rgb(src.color[0], src.color[1], src.color[2]);
                         ui.horizontal(|ui| {
-                            ui.label("Color");
+                            ui.label(self.tr2("Color", "Warna"));
                             if ui.color_edit_button_srgba(&mut color).changed() {
                                 if let Some(s) = self.selected_mut() {
                                     s.color = [color.r(), color.g(), color.b()];
@@ -5276,7 +5450,7 @@ impl AdiStudio {
                         }
                         let mut size = src.font_size;
                         ui.horizontal(|ui| {
-                            ui.label("Font size");
+                            ui.label(self.tr2("Font size", "Ukuran font"));
                             if ui.add(egui::Slider::new(&mut size, 12.0..=160.0)).changed() {
                                 if let Some(s) = self.selected_mut() {
                                     s.font_size = size;
@@ -5289,7 +5463,7 @@ impl AdiStudio {
                             src.text_color[2],
                         );
                         ui.horizontal(|ui| {
-                            ui.label("Text color");
+                            ui.label(self.tr2("Text color", "Warna teks"));
                             if ui.color_edit_button_srgba(&mut color).changed() {
                                 if let Some(s) = self.selected_mut() {
                                     s.text_color = [color.r(), color.g(), color.b()];
@@ -5463,7 +5637,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(
                             "Tradeoff: modern JS widgets need a browser engine, so this isolated source renders with system Microsoft Edge (Chromium). AdiStudio UI/core stays native Rust, no Electron/WebView. Realtime CDP screencast with transparency for alert/stat widgets. Page audio is not captured."
                         ).size(11.5).color(AMBER));
-                        if ui.button("Reload Browser Source").clicked() {
+                        if ui.button(self.tr2("Reload Browser Source", "Muat Ulang Browser Source")).clicked() {
                             if let Some(ctl) = self.providers.browser_control(src.id) {
                                 ctl.lock().unwrap().reload = true;
                             }
@@ -5544,7 +5718,7 @@ impl AdiStudio {
                 ui.add_space(6.0);
                 let mut opacity = src.opacity;
                 ui.horizontal(|ui| {
-                    ui.label("Opacity");
+                    ui.label(self.tr2("Opacity", "Opasitas"));
                     if ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0)).changed() {
                         if let Some(s) = self.selected_mut() {
                             s.opacity = opacity;
@@ -5656,7 +5830,7 @@ impl AdiStudio {
                 let mut key_color =
                     egui::Color32::from_rgb(src.chroma_color[0], src.chroma_color[1], src.chroma_color[2]);
                 ui.horizontal(|ui| {
-                    ui.label("Key color");
+                    ui.label(self.tr2("Key color", "Warna kunci"));
                     if ui.color_edit_button_srgba(&mut key_color).changed() {
                         if let Some(s) = self.selected_mut() {
                             s.chroma_color = [key_color.r(), key_color.g(), key_color.b()];
@@ -5703,7 +5877,7 @@ impl AdiStudio {
                 }
                 let mut strength = src.lut_strength;
                 ui.horizontal(|ui| {
-                    ui.label("Strength");
+                    ui.label(self.tr2("Strength", "Kekuatan"));
                     if ui.add(egui::Slider::new(&mut strength, 0.0..=1.0)).changed() {
                         if let Some(s) = self.selected_mut() {
                             s.lut_strength = strength;
@@ -5735,14 +5909,14 @@ impl AdiStudio {
                 });
                 let mut counter_label = src.counter_label.clone();
                 ui.horizontal(|ui| {
-                    ui.label("Counter label");
+                    ui.label(self.tr2("Counter label", "Label counter"));
                     if ui.text_edit_singleline(&mut counter_label).changed() {
                         if let Some(s) = self.selected_mut() {
                             s.counter_label = counter_label;
                         }
                     }
                 });
-                if ui.button("Reset Filters").clicked() {
+                if ui.button(self.tr2("Reset Filters", "Reset Filter")).clicked() {
                     if let Some(s) = self.selected_mut() {
                         s.brightness = 0.0;
                         s.contrast = 1.0;
@@ -5753,7 +5927,7 @@ impl AdiStudio {
                         s.lut_strength = 1.0;
                     }
                 }
-                if ui.button("Close").clicked() {
+                if ui.button(self.tr2("Close", "Tutup")).clicked() {
                     self.show_filters = false;
                 }
             });
@@ -5799,7 +5973,7 @@ impl AdiStudio {
                 ui.separator();
                 match self.settings_tab {
                     SettingsTab::General => {
-                        ui.label(egui::RichText::new("Profile").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Profile", "Profil")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(format!(
                                 "Profile file: {}",
@@ -5809,7 +5983,7 @@ impl AdiStudio {
                             .color(DIM),
                         );
                         ui.horizontal(|ui| {
-                            if ui.button("Save Profile Now").clicked() {
+                            if ui.button(self.tr2("Save Profile Now", "Simpan Profil Sekarang")).clicked() {
                                 save_profile(&self.profile);
                                 self.notice = Some("Profile saved.".into());
                             }
@@ -5818,7 +5992,7 @@ impl AdiStudio {
                             }
                         });
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Canvas orientation").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Canvas orientation", "Orientasi canvas")).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             for (orient, label) in [
                                 (Orientation::Landscape, "Landscape 16:9"),
@@ -5921,11 +6095,11 @@ impl AdiStudio {
                         ui.label(egui::RichText::new("Uses rtmp://a.rtmp.youtube.com/live2 with your own key from YouTube Studio.").size(11.0).color(DIM));
                     }
                     SettingsTab::Output => {
-                        ui.label(egui::RichText::new("Recording").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Recording", "Rekaman")).strong().color(TEXT));
                         ui.label(egui::RichText::new("Folder").size(11.5).color(DIM));
                         ui.text_edit_singleline(&mut self.profile.record_dir);
                         ui.horizontal(|ui| {
-                            if ui.button("Open Folder").clicked() {
+                            if ui.button(self.tr2("Open Folder", "Buka Folder")).clicked() {
                                 open_folder(&self.profile.record_dir);
                             }
                             let label = if stats.recording {
@@ -5972,7 +6146,7 @@ impl AdiStudio {
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("Format / Tracks / Replay / Encoder").strong().color(TEXT));
                         ui.horizontal(|ui| {
-                            ui.label("Record format");
+                            ui.label(self.tr2("Record format", "Format rekaman"));
                             for fmt in ["mp4", "mkv", "flv"] {
                                 if ui.radio(self.profile.record_format == fmt, fmt.to_uppercase()).clicked() {
                                     self.profile.record_format = fmt.into();
@@ -5981,7 +6155,7 @@ impl AdiStudio {
                         });
                         ui.checkbox(&mut self.profile.multitrack, "Multi-track recording (mix + mic + desktop + extras; MKV/MP4)");
                         ui.horizontal(|ui| {
-                            ui.label("Replay buffer seconds (0=off)");
+                            ui.label(self.tr2("Replay buffer seconds (0=off)", "Replay buffer detik (0=mati)"));
                             ui.add(egui::DragValue::new(&mut self.profile.replay_secs).range(0..=300).speed(5));
                             if ui.button(self.tr("save_replay")).clicked() {
                                 self.save_replay();
@@ -6048,7 +6222,7 @@ impl AdiStudio {
                         }
                     }
                     SettingsTab::Audio => {
-                        ui.label(egui::RichText::new("Microphone").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Microphone", "Mikrofon")).strong().color(TEXT));
                         let inputs = audio::list_input_devices();
                         if inputs.is_empty() {
                             ui.label(egui::RichText::new("No microphone detected.").color(AMBER));
@@ -6077,7 +6251,7 @@ impl AdiStudio {
                             }
                         }
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Desktop audio").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Desktop audio", "Audio desktop")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(if cfg!(windows) {
                                 "Captured with WASAPI loopback from the default output device."
@@ -6088,7 +6262,7 @@ impl AdiStudio {
                             .color(DIM),
                         );
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Per-app audio capture").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Per-app audio capture", "Capture audio per-app")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
                                 "Capture only one application's audio (WASAPI process loopback, Windows 11) instead of the whole desktop.",
@@ -6140,6 +6314,8 @@ impl AdiStudio {
                         ui.label(egui::RichText::new("Pro Audio Expert + Ducking").strong().color(TEXT));
                         ui.checkbox(&mut self.profile.pro_audio.enabled, "Enable mic chain (gain/gate/EQ/compressor/limiter)");
                         {
+                            let lbl_ratio = self.tr2("Ratio", "Rasio");
+                            let lbl_thresh = self.tr2("Threshold dB", "Ambang dB");
                             let pa = &mut self.profile.pro_audio;
                             ui.horizontal(|ui| {
                                 ui.label("Gain dB");
@@ -6150,7 +6326,7 @@ impl AdiStudio {
                             ui.horizontal(|ui| {
                                 ui.label("Comp dB");
                                 ui.add(egui::DragValue::new(&mut pa.comp_threshold_db).range(-60.0..=0.0).speed(0.5));
-                                ui.label("Ratio");
+                                ui.label(lbl_ratio);
                                 ui.add(egui::DragValue::new(&mut pa.comp_ratio).range(1.0..=20.0).speed(0.1));
                                 ui.label("Makeup dB");
                                 ui.add(egui::DragValue::new(&mut pa.comp_makeup_db).range(0.0..=24.0).speed(0.5));
@@ -6167,7 +6343,7 @@ impl AdiStudio {
                             ui.horizontal(|ui| {
                                 ui.label("Duck amount dB");
                                 ui.add(egui::DragValue::new(&mut pa.ducking_amount_db).range(-30.0..=0.0).speed(0.5));
-                                ui.label("Threshold dB");
+                                ui.label(lbl_thresh);
                                 ui.add(egui::DragValue::new(&mut pa.ducking_threshold_db).range(-60.0..=0.0).speed(0.5));
                             });
                             ui.checkbox(&mut pa.auto_makeup_enabled, "Broadcast loudness auto makeup gain");
@@ -6194,7 +6370,7 @@ impl AdiStudio {
                         ui.text_edit_singleline(&mut self.profile.reastream_vst_path);
                         ui.horizontal(|ui| {
                             if self.vst_host.is_none() {
-                                if ui.button("Start VST Host").clicked() {
+                                if ui.button(self.tr2("Start VST Host", "Mulai VST Host")).clicked() {
                                     match extras::VstHostProcess::start(
                                         &self.profile.reastream_vst_path.clone(),
                                         self.audio_state.clone(),
@@ -6222,7 +6398,7 @@ impl AdiStudio {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
                         ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud (Windows SAPI voice, into mix)");
-                        if ui.button("Test TTS").clicked() {
+                        if ui.button(self.tr2("Test TTS", "Tes TTS")).clicked() {
                             if self.tts.is_none() {
                                 self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
                             }
@@ -6269,7 +6445,7 @@ impl AdiStudio {
                                 }
                             }
                         });
-                        ui.label(egui::RichText::new("Output resolution / FPS").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Output resolution / FPS", "Resolusi output / FPS")).strong().color(TEXT));
                         for preset in OutputPreset::all() {
                             let label = preset.label(self.profile.orientation);
                             if ui
@@ -6295,7 +6471,7 @@ impl AdiStudio {
                         }
                     }
                     SettingsTab::Adaptive => {
-                        ui.label(egui::RichText::new("Adaptive output").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Adaptive output", "Output adaptif")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
                                 "When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.",
@@ -6310,7 +6486,7 @@ impl AdiStudio {
                             stats.encoder_load_pct
                         ));
                         ui.checkbox(&mut self.profile.auto_adapt_enabled, "Auto-adapt: step down preset when frames drop (1080p60 -> 1080p30 -> 720p60 -> 720p30)");
-                        if ui.button("Use 720p30 (recommended)").clicked() {
+                        if ui.button(self.tr2("Use 720p30 (recommended)", "Pakai 720p30 (disarankan)")).clicked() {
                             self.profile.set_output_preset(OutputPreset::P720_30);
                         }
                     }
@@ -6372,22 +6548,22 @@ impl AdiStudio {
                                     if ui.button("Bind").clicked() {
                                         self.binding_action = Some(action.to_string());
                                     }
-                                    if ui.button("Clear").clicked() {
+                                    if ui.button(self.tr2("Clear", "Bersihkan")).clicked() {
                                         self.profile.hotkeys.insert(action.to_string(), String::new());
                                     }
                                 });
                             }
                         });
-                        if ui.button("Reset hotkeys").clicked() {
+                        if ui.button(self.tr2("Reset hotkeys", "Reset pintasan")).clicked() {
                             self.profile.hotkeys = extras::default_hotkey_map();
                         }
                         ui.label(egui::RichText::new("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.").size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.7");
-                        ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
+                        ui.heading("AdiStudio 1.0.8");
+                        ui.label(self.tr2("Native Rust live studio. Not affiliated with TikTok or ByteDance.", "Studio LIVE Rust native. Tidak berafiliasi dengan TikTok atau ByteDance."));
                         ui.add_space(6.0);
-                        if ui.button("Run Hardware Probe").clicked() {
+                        if ui.button(self.tr2("Run Hardware Probe", "Jalankan Cek Hardware")).clicked() {
                             self.probe = Some(probe::run());
                         }
                         if let Some(probe) = &self.probe {
@@ -6404,7 +6580,7 @@ impl AdiStudio {
                     }
                 }
                 ui.add_space(10.0);
-                if ui.button("Close").clicked() {
+                if ui.button(self.tr2("Close", "Tutup")).clicked() {
                     self.show_settings = false;
                 }
             });
@@ -6953,6 +7129,7 @@ fn main() -> eframe::Result {
     let demo_camera = args.iter().any(|a| a == "--demo-camera");
     let demo_phone = args.iter().any(|a| a == "--demo-phone");
     let demo_livefeed = args.iter().any(|a| a == "--demo-livefeed");
+    let demo_detached = args.iter().any(|a| a == "--demo-detached");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -6973,6 +7150,8 @@ fn main() -> eframe::Result {
                 app.phone_popup = Some(extras::CastKind::IphoneAirPlay);
             }
             app.show_live_feed_settings = demo_livefeed;
+            app.detached_preview = demo_detached;
+            if demo_detached { app.notice = Some("Profile saved.".into()); }
             Ok(Box::new(app))
         }),
     )

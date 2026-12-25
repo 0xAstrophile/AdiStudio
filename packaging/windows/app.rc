@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "AdiStudio"
             VALUE "FileDescription", "AdiStudio"
-            VALUE "FileVersion", "1.0.7"
+            VALUE "FileVersion", "1.0.8"
             VALUE "InternalName", "AdiStudio"
             VALUE "LegalCopyright", "MIT OR Apache-2.0"
             VALUE "OriginalFilename", "AdiStudio.exe"
             VALUE "ProductName", "AdiStudio"
-            VALUE "ProductVersion", "1.0.7"
+            VALUE "ProductVersion", "1.0.8"
         END
     END
     BLOCK "VarFileInfo"

@@ -2207,6 +2207,31 @@ pub fn import_collection(path: &str, next_id: &mut u64) -> Result<(Vec<Scene>, S
 
 // ================= Mobile cast: scrcpy / AirPlay =================
 
+/// iPhone USB preflight (1.0.8 research): CoreDevice display stream
+/// (iOS 17.4+) goes through Apple Mobile Device Service usbmux at
+/// 127.0.0.1:27015 on Windows. This checks reachability only; the
+/// HEVC display stream itself is not wired yet and must be proven on
+/// a real iPhone/laptop before it is claimed (RESEARCH_108_PLATFORM).
+pub fn iphone_usb_preflight_at(addr: std::net::SocketAddr) -> (bool, String) {
+    use std::net::TcpStream;
+    match TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(600)) {
+        Ok(_) => (
+            true,
+            "Apple Mobile Device Service (usbmux 127.0.0.1:27015) reachable. Next: iPhone iOS 17.4+, Developer Mode on, Trust This Computer.".into(),
+        ),
+        Err(e) => (
+            false,
+            format!(
+                "Apple Mobile Device Service not reachable at 127.0.0.1:27015 ({e}). Install Apple Devices/iTunes yourself, connect the iPhone by USB, tap Trust, enable Developer Mode (iOS 17.4+)."
+            ),
+        ),
+    }
+}
+pub fn iphone_usb_preflight() -> (bool, String) {
+    iphone_usb_preflight_at("127.0.0.1:27015".parse().unwrap())
+}
+
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CastKind {
     AndroidUsb,
@@ -3718,6 +3743,18 @@ mod hotkey_tests {
 #[cfg(test)]
 mod exactness_tests {
     use super::*;
+
+    
+    #[test]
+    fn iphone_usb_preflight_reachable_and_not() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (ok, msg) = iphone_usb_preflight_at(addr);
+        assert!(ok && msg.contains("reachable"));
+        drop(listener);
+        let (ok2, msg2) = iphone_usb_preflight_at(addr);
+        assert!(!ok2 && msg2.contains("Apple Devices"));
+    }
 
     #[test]
     fn cast_args_usb_wifi_webcam() {

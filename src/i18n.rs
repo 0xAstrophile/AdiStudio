@@ -194,4 +194,25 @@ mod tests {
             assert_ne!(t(Lang::En, k), t(Lang::Id, k), "{k} not translated");
         }
     }
+
+    #[test]
+    fn exactness_108_structure() {
+        // Source-structure regression guards for the 1.0.8 exactness
+        // phase: 6-menu bar, detached Studio Preview, floating host
+        // notices, bilingual dialog bodies via tr2.
+        let main = include_str!("main.rs");
+        for key in ["file", "edit", "view", "docks", "tools", "help"] {
+            assert!(
+                main.contains(&format!("ui.menu_button(self.tr(\"{key}\"),")),
+                "top menu {key} missing"
+            );
+        }
+        // Scenes/Sources must be submenus (deeper indent), not top menus.
+        assert!(!main.contains("\n                        ui.menu_button(self.tr(\"scenes\"),"));
+        assert!(!main.contains("\n                        ui.menu_button(self.tr(\"sources\"),"));
+        assert!(main.contains("detached-studio-preview"));
+        assert!(main.contains("ViewportCommand::Fullscreen"));
+        assert!(main.contains("host-notice"));
+        assert!(main.matches("self.tr2(").count() >= 80, "dialog bodies bilingual");
+    }
 }

@@ -844,3 +844,28 @@ chat/gift/alert/wishes/goal/pause/dual, phone cast physical
 virtual camera, MF hardware encode 1080p60 realtime, Self-Test
 report from her laptop. Bar 100% NOT reached; do not claim/notify
 100%. Not published/pushed in this pass (parent handles approval).
+
+## 1.0.8 exactness phase 2 (2026-12-26)
+- Menu bar exactly File/Edit/View/Docks/Tools/Help; Scenes/Sources are
+  Edit submenus (no function lost), structure regression-tested.
+- Detached Studio Preview: separate viewport window, View toggles for
+  show + Program/Preview, F11 fullscreen, scene/resolution/LIVE header.
+- Host notices float top-right, 8s auto-expire, dismissible (was modal).
+- Dialog bodies bilingual ID/EN: 120+ tr2 strings + bilingual window
+  titles/headings; some deep settings labels remain EN (GAP_TABLE close).
+- iPhone USB preflight: real usbmux reachability check
+  (127.0.0.1:27015) + CoreDevice guidance; capture wiring pending
+  real iPhone/laptop proof. Research RESEARCH_108_PLATFORM.md:
+  Boost purchase / Viewer Wishes gift bar / multi-guest native still
+  no lawful contract/client (multi-guest RTC blocker), signer still
+  no clean-room implementation; handoffs remain honest.
+- Tests: cargo test 85 passed, 0 failed, 4 ignored. MSVC static-CRT
+  PE32+ GUI x64, no VCRUNTIME/MSVCP/api-ms-win-crt strings. Installer
+  NSIS per-user + logo: app/AdiStudio-Setup.exe 18,155,826 bytes,
+  SHA256 15c2ddc4075cdab7b7ef36ce5ff6bfa3aac084e14ac9baf47446c61b494c3fcd.
+- Wine screenshot screenshots/main-108.png inspected: 6 menus, quick
+  bar, floating "Profile saved." notice top-right, no tofu/overlap.
+  Detached window stacks behind main under Wine; laptop-unproven.
+- Bar 100% NOT reached. Still different: Boost purchase, Wishes gift
+  bar, multi-guest invite, signing, iPhone USB capture wiring,
+  AirPlay receiver not bundled. Unproven: all laptop/account items.

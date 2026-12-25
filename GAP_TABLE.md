@@ -1,6 +1,6 @@
 # AdiStudio — Gap Table vs Reference wans-studio v1.6.8 (clean-room)
 
-Updated 2026-12-26 (exactness phase, base v1.0.6, updated after 1.0.7 implementation). Sources:
+Updated 2026-12-26 (exactness phase, updated after 1.0.8 implementation; research RESEARCH_108_PLATFORM.md). Sources:
 REFERENCE_DISSECTION.md, REFERENCE_INVENTORY.md (90 rows),
 binary-audit/BINARY_AUDIT.md, VISUAL_AUDIT.md, AUDIT.md, current
 app source. Clean-room only: no code/assets copied, reference binary
@@ -18,7 +18,7 @@ Ximena's laptop/account can prove it. A row can be e.g.
 
 | Reference | AdiStudio v1.0.6 | Status |
 |---|---|---|
-| Menu bar File/Edit/View/Docks/Tools/Help (dissection) — screenshots also show Scenes/Sources menus | File/Edit/View/Docks/Scenes/Sources/Tools/Help, bilingual | close |
+| Menu bar File/Edit/View/Docks/Tools/Help (dissection) | File/Edit/View/Docks/Tools/Help; Scenes/Sources as Edit submenus, bilingual | exact (1.0.8) |
 | Top quick bar: Camera & Devices, Audio, LIVE Widgets, Remote, Extension Hub, Tutorial, Docs | No quick bar; items scattered in Tools/Extras | close (1.0.7 implemented, laptop-unproven where hardware/account) |
 | Canvas left ~62% + Live Feed right, zoom -/%/+, Scale to Window, readout right | Same layout; readout 1280x720 \| 30 FPS default (reference 1920x1080 \| 60) | close (default deliberate for low-spec; 1080p60 preset exists) |
 | Source toolbar Properties/Filters/Pos/X/Y/W/H/Fit/Fill/Stretch/Center/Flip H/Flip V/Reset | Same | exact |
@@ -26,11 +26,11 @@ Ximena's laptop/account can prove it. A row can be e.g.
 | Scenes Landscape/Portrait/Double Layout, templates, Import | Same | exact |
 | Studio Mode Preview/Program + Transition, Cut/Fade/Slide/Swipe/Fade to Color + ms (default Fade 300) | Same | exact |
 | Status bar Offline, Target kbps·FPS, Drops, CPU, GPU, Sign In, gear; unread CPU/GPU shown as — not fake 0% | Offline/LIVE/REC, Target, Drops, Encoder %, RAM guard, Settings/Stream Key; no CPU/GPU — readout | close (1.0.7) adds CPU/GPU — |
-| Host notices floating top-right | Notice modal window | different |
+| Host notices floating top-right | Floating top-right notice, 8s auto-expire, dismissible | exact (1.0.8, server) |
 | Welcome language + UI scale 100/110/125/150, Ctrl+0 | Same | exact |
-| Bilingual ID/EN everywhere | Main labels bilingual (80+ keys); many dialog bodies English-only | close |
+| Bilingual ID/EN everywhere | 80+ i18n keys + 120+ tr2 dialog-body strings ID/EN, window titles bilingual | close (1.0.8; some deep settings labels EN) |
 | Safe area 16:9 & 9:16 guides, snap red, lock red/amber, selection outline+handles+label | Selection/snap/lock present; safe-area guide not confirmed in code | close |
-| Detached Studio Preview window (Program/orientation, F11) | Double Layout in-window only | missing |
+| Detached Studio Preview window (Program/orientation, F11) | Separate viewport window, Program/Preview toggle in View, F11 fullscreen, scene+resolution+LIVE header | exact (1.0.8, server) + unproven laptop |
 | Edit Portrait separate + Top/Mid/Bot/Auto one-click | Portrait scenes + templates; no Top/Mid/Bot buttons | close |
 
 ## 26 dialogs / windows
@@ -53,7 +53,7 @@ Ximena's laptop/account can prove it. A row can be e.g.
 | 14 | Phone popup Android USB | Button in Extras (scrcpy) | close (1.0.7) separate popup |
 | 15 | Phone popup Android Wi-Fi | Button + IP field in Extras | close (1.0.7) separate popup |
 | 16 | Phone popup Direct USB Webcam Android 14+ | Not present (scrcpy mirror only) | close (1.0.7 implemented, laptop-unproven where hardware/account) (scrcpy --video-source=camera) |
-| 17 | Phone popup Cast iPhone USB | Honest error button in Extras | different (proprietary; 1.0.7 popup + RTMP alternative) |
+| 17 | Phone popup Cast iPhone USB | Popup + usbmux preflight check (127.0.0.1:27015) + CoreDevice guidance; HEVC capture wiring pending device proof (idevice MIT path, RESEARCH_108) | different (closable; preflight 1.0.8) |
 | 18 | Phone popup Cast iPhone AirPlay + Bonjour check + Disconnect | Launch user-installed receiver only; no Bonjour check, no disconnect | close (1.0.7) |
 | 19 | Soundboard 12 pads + custom | 12 synthesized pads + custom files | exact |
 | 20 | ReaStream DAW | Native UDP 58710 receiver + official VST host, in Settings>Audio | close + unproven (real DAW) |
@@ -92,7 +92,7 @@ Ximena's laptop/account can prove it. A row can be e.g.
 | LIVE Summary, LIVE Goal | Summary dialog; Goal official endpoints | close + unproven |
 | Pause LIVE local (pause screen + mute, stream stays) | Same | exact + unproven live |
 | Dual Canvas fallback single output | Dual encode; second URL optional | close + unproven |
-| Boost purchase, Wishes gift bar, multi-guest invite native | Official handoffs only, honest labels | different (no lawful endpoint) |
+| Boost purchase, Wishes gift bar, multi-guest invite native | Official handoffs only, honest labels; re-researched 1.0.8: no clean purchase/gift-bar contract, multi-guest signalling candidate but RTC media no clean client | different (evidence RESEARCH_108) |
 | Signing handled by official runtime | No clean-room signer; protected writes may refuse, shown honestly | different |
 | QR/browser login, session cookie (no DPAPI in reference) | QR + automatic browser import, DPAPI storage (better) | close + unproven |
 
@@ -110,7 +110,7 @@ Ximena's laptop/account can prove it. A row can be e.g.
 | Encoder HW H.264/HEVC NVENC/AMF/QSV, 12-16 Mbps @1080p60 suggestion | MF HW path compile+probe, OpenH264 fallback; realtime 1080p60 unproven | close + unproven |
 | Record MP4/MKV/FLV, replay buffer, virtual camera | Same; virtual camera MF Win11 own | exact + unproven |
 | Android USB/Wi-Fi + phone camera lens/rotation/mic, scrcpy bundled | scrcpy v5.2 bundled, mirror launch; lens/rotation/mic options missing | close (1.0.7) webcam popup options |
-| iPhone AirPlay + Bonjour, iPhone USB | Receiver launcher only; USB honest error | different |
+| iPhone AirPlay + Bonjour, iPhone USB | AirPlay launcher+Bonjour; USB preflight + CoreDevice (iOS 17.4+) path identified, capture unproven | different |
 | Add Source shortcuts Android/iPhone direct | Generic Mobile Cast row only | close (1.0.7 implemented, laptop-unproven where hardware/account) Camera & Devices entry points |
 
 ## Logic / defaults / data
