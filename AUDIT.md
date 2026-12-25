@@ -698,3 +698,46 @@ klaim/kabari 100% sebelum verifikasi itu ada.
 - NSIS installer `app/AdiStudio-Setup.exe`: 18095803 bytes,
   SHA256 088bba62ba0f64c29cd1a9bb43bc21841b3904989a4d4ac6815515ba615e98d0.
 - repo/ synced from app/ + docs (no publish/push in this pass).
+
+## 1.0.5 — reference dissection + bug-fix phase (2026-12-25)
+
+REFERENCE_DISSECTION.md: v1.6.8 reference statically dissected
+(interoperability only; no code/assets/branding/bridge/MediaSDK
+copied; binary kept in binary-audit/, never in repo). Setup
+28,419,584 B sha256 2a2d0313…, Portable 22,974,512 B e4befa64…,
+exe 15,882,752 B 38d9dc8d…, payloads identical 147/147 files.
+Reference = Rust/egui UI + JS bridge in TikTok Electron host +
+MediaSDK downloaded at runtime; AdiStudio stays clean-room Rust.
+
+Concrete AdiStudio deficiencies proven by dissection + code audit,
+fixed with regression tests:
+- LIVE/chat: no reconnect/heartbeat/fragment handling, generation
+  race on rapid reconnect, 30s quiet-chat socket death → backoff
+  1→30s (max 8, fatal auth/not-live stops), generation guard,
+  heartbeat ping, fragment reassembly. Tests: backoff caps.
+- Seq cursor: TTS/observe froze at 300-event ring cap → monotonic
+  seq. Test: 305 pushes, cursor 300 → 301..305.
+- Alert Box banner never expired → 6s TTL.
+- Soundboard/media >0.5s chopped by backlog trim → trim only
+  mic/desktop. Test: 2s ramp drains intact in order.
+- Beauty-only sliders dead (early-return) → fixed + pixel test.
+- LUT hash+lock per pixel → resolved once per source/frame.
+  Slideshow read_dir+sort per frame → 5s cache.
+- HTTPS no connect timeout / unbounded body / silent truncation →
+  5s connect timeout, 8 MiB cap, errors surfaced.
+- Visual: Controls dock clipped at right edge (dock widths summed
+  100% + gaps) → gaps reserved; default scene composition polished.
+- Repaint unconditional 66ms → adaptive 66/500/1000ms (active/
+  idle/eco). SPS + Face AR tensor panic guards.
+
+### Tests/build 1.0.5
+- cargo test: 74 passed, 0 failed, 4 ignored.
+- MSVC/static-CRT build + NSIS installer + Wine screenshot: see
+  release notes / final report of this phase.
+
+### Still ADA TAPI BEDA / LAPTOP-ONLY
+Boost in-app purchase, official Viewer Wishes gift bar, multi-guest
+platform invite, mid-live metadata, signing-protected writes;
+QR/login, real LIVE chat/gift, WGC/camera/WASAPI/per-app, virtual
+camera, mobile cast, MF hardware encode 1080p60 realtime, RAM/CPU
+on Ximena's laptop. Bar 100% NOT reached; do not claim/notify 100%.

@@ -129,7 +129,6 @@ fn vendor_from_name(name: &str) -> &'static str {
     }
 }
 
-
 /// Pack two u32s into the u64 MF attributes expect (frame size/rate).
 pub(crate) fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
@@ -150,7 +149,10 @@ pub(crate) fn parse_sequence_header(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec
             let pps_len = u16::from_be_bytes([blob[sps_end + 1], blob[sps_end + 2]]) as usize;
             let pps_start = sps_end + 3;
             if pps_len > 0 && blob.len() >= pps_start + pps_len {
-                return (Some(sps), Some(blob[pps_start..pps_start + pps_len].to_vec()));
+                return (
+                    Some(sps),
+                    Some(blob[pps_start..pps_start + pps_len].to_vec()),
+                );
             }
             return (Some(sps), None);
         }
@@ -178,8 +180,14 @@ mod tests {
     fn mf_transform_logic() {
         assert_eq!(pack_u32_pair(1920, 1080), (1920u64 << 32) | 1080);
         assert_eq!(pack_u32_pair(60, 1), (60u64 << 32) | 1);
-        assert_eq!(vendor_from_name("NVIDIA H.264 Encoder MFT"), "NVIDIA (NVENC)");
-        assert_eq!(vendor_from_name("Intel Quick Sync H.264"), "Intel (Quick Sync)");
+        assert_eq!(
+            vendor_from_name("NVIDIA H.264 Encoder MFT"),
+            "NVIDIA (NVENC)"
+        );
+        assert_eq!(
+            vendor_from_name("Intel Quick Sync H.264"),
+            "Intel (Quick Sync)"
+        );
         assert_eq!(vendor_from_name("AMD AMF H264"), "AMD (AMF)");
         assert_eq!(vendor_from_name("Some Encoder"), "Hardware");
         // avcC blob
@@ -433,7 +441,6 @@ mod imp {
             let _ = api.SetValue(guid, value);
         }
     }
-
 
     fn make_media_type(
         subtype: GUID,

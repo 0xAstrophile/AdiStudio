@@ -155,7 +155,7 @@ pub fn drain_tracks(
     pro: &mut crate::extras::ProChain,
 ) -> Vec<Vec<f32>> {
     let mut st = state.lock().unwrap();
-    let take = |ch: &mut Channel, gain: f32, muted: bool| -> Vec<f32> {
+    let take = |ch: &mut Channel, gain: f32, muted: bool, trim_backlog: bool| -> Vec<f32> {
         let mut out = vec![0f32; frames * 2];
         let avail = (ch.ring.len() / 2).min(frames);
         for i in 0..avail * 2 {
@@ -164,14 +164,19 @@ pub fn drain_tracks(
                 out[i] = s * gain;
             }
         }
-        let max = (SAMPLE_RATE as usize) / 2 * 2;
-        while ch.ring.len() > max {
-            ch.ring.pop_front();
+        // Only live capture channels trim stale backlog to stay in
+        // sync. Soundboard/media/TTS are queued content: trimming them
+        // chopped pads longer than 0.5s to their last fragment.
+        if trim_backlog {
+            let max = (SAMPLE_RATE as usize) / 2 * 2;
+            while ch.ring.len() > max {
+                ch.ring.pop_front();
+            }
         }
         out
     };
-    let mut mic = take(&mut st.mic, mic_gain, mic_muted);
-    let mut desktop = take(&mut st.desktop, desktop_gain, desktop_muted);
+    let mut mic = take(&mut st.mic, mic_gain, mic_muted, true);
+    let mut desktop = take(&mut st.desktop, desktop_gain, desktop_muted, true);
     let mut extras = vec![0f32; frames * 2];
     for which in 0..5 {
         let part = {
@@ -182,7 +187,7 @@ pub fn drain_tracks(
                 3 => &mut st.browser,
                 _ => &mut st.tts,
             };
-            take(ch, 1.0, false)
+            take(ch, 1.0, false, false)
         };
         for (o, v) in extras.iter_mut().zip(part) {
             *o += v;
@@ -586,6 +591,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn soundboard_long_pad_not_trimmed_in_drain_tracks() {
+        // Regression: 0.5s backlog trim chopped long pads.
+        let state = new_shared();
+        let frames = 48000 * 2; // 2 seconds ramp
+        let ramp: Vec<f32> = (0..frames)
+            .flat_map(|i| [i as f32 / frames as f32, 0.0])
+            .collect();
+        {
+            let mut st = state.lock().unwrap();
+            push_samples(&mut st.soundboard, &ramp);
+        }
+        let mut pro = crate::extras::ProChain::new(crate::extras::ProAudio::default());
+        let mut heard = Vec::new();
+        for _ in 0..60 {
+            let tracks = drain_tracks(&state, 1600, 1.0, false, 1.0, false, &mut pro);
+            heard.extend(tracks[3].iter().step_by(2).copied());
+        }
+        assert_eq!(heard.len(), frames);
+        assert!(
+            heard[1600] > 0.01 && heard[1600] < 0.05,
+            "jumped: {}",
+            heard[1600]
+        );
+        assert!(heard[frames - 1] > 0.99);
+    }
+
+    #[test]
     fn resampler_44100_to_48000() {
         let mut r = Resampler::new(44100);
         let input = vec![0.5f32; 44100 * 2];
@@ -654,8 +686,18 @@ mod tests {
 
 // ================= Built-in soundboard pads (own synthesis, CC0) =================
 pub const BUILTIN_PADS: &[&str] = &[
-    "Ding", "Pop", "Whoosh", "Applause", "Drum Roll", "Buzzer",
-    "Victory", "Alert", "Cricket", "Rimshot", "Sad Trombone", "Air Horn",
+    "Ding",
+    "Pop",
+    "Whoosh",
+    "Applause",
+    "Drum Roll",
+    "Buzzer",
+    "Victory",
+    "Alert",
+    "Cricket",
+    "Rimshot",
+    "Sad Trombone",
+    "Air Horn",
 ];
 
 /// Synthesize one built-in pad as stereo f32 PCM at SAMPLE_RATE.
@@ -669,7 +711,11 @@ pub fn synth_builtin_pad(name: &str) -> Option<Vec<f32>> {
             let t = i as f32 / sr;
             let env = (-decay * t).exp();
             let v = if square {
-                if (2.0 * std::f32::consts::PI * freq * t).sin() >= 0.0 { 0.6 } else { -0.6 }
+                if (2.0 * std::f32::consts::PI * freq * t).sin() >= 0.0 {
+                    0.6
+                } else {
+                    -0.6
+                }
             } else {
                 (2.0 * std::f32::consts::PI * freq * t).sin()
             };
@@ -684,8 +730,12 @@ pub fn synth_builtin_pad(name: &str) -> Option<Vec<f32>> {
         (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
     match name {
-        "Ding" => { tone(&mut mono, 1318.0, 0.7, 6.0, false); }
-        "Pop" => { tone(&mut mono, 520.0, 0.12, 30.0, false); }
+        "Ding" => {
+            tone(&mut mono, 1318.0, 0.7, 6.0, false);
+        }
+        "Pop" => {
+            tone(&mut mono, 520.0, 0.12, 30.0, false);
+        }
         "Whoosh" => {
             let n = (sr * 0.6) as usize;
             let mut lp = 0.0f32;
@@ -699,7 +749,9 @@ pub fn synth_builtin_pad(name: &str) -> Option<Vec<f32>> {
             for burst in 0..24 {
                 let gap = (sr * (0.03 + (burst % 5) as f32 * 0.012)) as usize;
                 mono.extend(std::iter::repeat(0.0).take(gap));
-                for _ in 0..(sr * 0.03) as usize { mono.push(noise() * 0.5); }
+                for _ in 0..(sr * 0.03) as usize {
+                    mono.push(noise() * 0.5);
+                }
             }
         }
         "Drum Roll" => {
@@ -709,23 +761,37 @@ pub fn synth_builtin_pad(name: &str) -> Option<Vec<f32>> {
                 mono.extend(std::iter::repeat(0.0).take(gap));
             }
         }
-        "Buzzer" => { tone(&mut mono, 160.0, 0.8, 0.5, true); }
+        "Buzzer" => {
+            tone(&mut mono, 160.0, 0.8, 0.5, true);
+        }
         "Victory" => {
-            for f in [523.0, 659.0, 784.0, 1046.0] { tone(&mut mono, f, 0.22, 3.0, false); }
+            for f in [523.0, 659.0, 784.0, 1046.0] {
+                tone(&mut mono, f, 0.22, 3.0, false);
+            }
         }
         "Alert" => {
-            for _ in 0..3 { tone(&mut mono, 880.0, 0.15, 2.0, false); mono.extend(std::iter::repeat(0.0).take((sr * 0.08) as usize)); }
+            for _ in 0..3 {
+                tone(&mut mono, 880.0, 0.15, 2.0, false);
+                mono.extend(std::iter::repeat(0.0).take((sr * 0.08) as usize));
+            }
         }
         "Cricket" => {
-            for _ in 0..6 { tone(&mut mono, 4200.0, 0.05, 20.0, false); mono.extend(std::iter::repeat(0.0).take((sr * 0.09) as usize)); }
+            for _ in 0..6 {
+                tone(&mut mono, 4200.0, 0.05, 20.0, false);
+                mono.extend(std::iter::repeat(0.0).take((sr * 0.09) as usize));
+            }
         }
         "Rimshot" => {
             tone(&mut mono, 220.0, 0.08, 40.0, false);
             tone(&mut mono, 220.0, 0.08, 40.0, false);
-            for _ in 0..(sr * 0.25) as usize { mono.push(noise() * 0.4); }
+            for _ in 0..(sr * 0.25) as usize {
+                mono.push(noise() * 0.4);
+            }
         }
         "Sad Trombone" => {
-            for f in [466.0, 440.0, 415.0, 392.0] { tone(&mut mono, f, 0.35, 1.5, false); }
+            for f in [466.0, 440.0, 415.0, 392.0] {
+                tone(&mut mono, f, 0.35, 1.5, false);
+            }
         }
         "Air Horn" => {
             let n = (sr * 0.9) as usize;
@@ -740,7 +806,10 @@ pub fn synth_builtin_pad(name: &str) -> Option<Vec<f32>> {
     }
     // stereo interleave
     let mut out = Vec::with_capacity(mono.len() * 2);
-    for s in mono { out.push(s); out.push(s); }
+    for s in mono {
+        out.push(s);
+        out.push(s);
+    }
     Some(out)
 }
 

@@ -460,6 +460,9 @@ impl RtmpClient {
 
     /// Send AVC sequence header (SPS/PPS).
     pub fn send_avc_header(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), String> {
+        if sps.len() < 4 {
+            return Err("Invalid SPS from encoder".into());
+        }
         let mut payload = vec![0x17, 0x00, 0, 0, 0];
         payload.push(1);
         payload.push(sps[1]);

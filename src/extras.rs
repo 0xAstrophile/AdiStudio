@@ -65,10 +65,16 @@ pub fn detect_face(frame: &Frame) -> Option<FaceBox> {
     let mut i = 0;
     while i + 3 < frame.rgba.len() {
         hash = hash.wrapping_mul(1099511628211)
-            ^ ((frame.rgba[i] as u64) << 16 | (frame.rgba[i + 1] as u64) << 8 | frame.rgba[i + 2] as u64);
+            ^ ((frame.rgba[i] as u64) << 16
+                | (frame.rgba[i + 1] as u64) << 8
+                | frame.rgba[i + 2] as u64);
         i += step;
     }
-    let n = CALLS.with(|c| { let v = c.get() + 1; c.set(v); v });
+    let n = CALLS.with(|c| {
+        let v = c.get() + 1;
+        c.set(v);
+        v
+    });
     if n % 3 != 1 {
         if let Some((h, f)) = LAST.with(|l| *l.borrow()) {
             if h == hash {
@@ -133,7 +139,8 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
         if need {
             let built = (|| -> Option<Runnable> {
                 let mut m = tract::onnx().ok()?.load_buffer(YUNET_MODEL).ok()?;
-                m.set_input_fact(0, format!("1,3,{th},{tw},f32").as_str()).ok()?;
+                m.set_input_fact(0, format!("1,3,{th},{tw},f32").as_str())
+                    .ok()?;
                 m.into_model().ok()?.into_runnable().ok()
             })();
             match built {
@@ -158,7 +165,14 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
         return None;
     }
     #[derive(Clone)]
-    struct Det { score: f32, x: f32, y: f32, w: f32, h: f32, kps: [(f32, f32); 5] }
+    struct Det {
+        score: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        kps: [(f32, f32); 5],
+    }
     let mut dets: Vec<Det> = Vec::new();
     for (si, stride) in [8usize, 16, 32].iter().enumerate() {
         let s = *stride as f32;
@@ -167,6 +181,11 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
         let obj = &outputs[3 + si].1;
         let bbox = &outputs[6 + si].1;
         let kps = &outputs[9 + si].1;
+        // Validate tensor lengths once: unexpected model shape must
+        // return None, never panic the render thread.
+        if obj.len() < cls.len() || bbox.len() < cls.len() * 4 || kps.len() < cls.len() * 10 {
+            return None;
+        }
         for idx in 0..cls.len() {
             let score = (cls[idx].max(0.0) * obj[idx].max(0.0)).sqrt();
             if score < 0.85 {
@@ -185,10 +204,21 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
                     (kps[idx * 10 + k * 2 + 1] + gy) * s,
                 );
             }
-            dets.push(Det { score, x: cx - w / 2.0, y: cy - h / 2.0, w, h, kps: pts });
+            dets.push(Det {
+                score,
+                x: cx - w / 2.0,
+                y: cy - h / 2.0,
+                w,
+                h,
+                kps: pts,
+            });
         }
     }
-    dets.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    dets.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut kept: Vec<Det> = Vec::new();
     for d in dets {
         let suppressed = kept.iter().any(|k: &Det| {
@@ -216,15 +246,25 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
         (map_x(d.kps[1].0), map_y(d.kps[1].1)),
         (map_x(d.kps[0].0), map_y(d.kps[0].1)),
         (map_x(d.kps[2].0), map_y(d.kps[2].1)),
-        ((map_x(d.kps[3].0) + map_x(d.kps[4].0)) / 2.0,
-         (map_y(d.kps[3].1) + map_y(d.kps[4].1)) / 2.0),
+        (
+            (map_x(d.kps[3].0) + map_x(d.kps[4].0)) / 2.0,
+            (map_y(d.kps[3].1) + map_y(d.kps[4].1)) / 2.0,
+        ),
     ];
     let eye_y = if h > 0.0 {
         (((landmarks[0].1 + landmarks[1].1) / 2.0 - y) / h).clamp(0.0, 1.0)
     } else {
         0.38
     };
-    Some(FaceBox { x, y, w, h, eye_y, landmarks, confidence: d.score })
+    Some(FaceBox {
+        x,
+        y,
+        w,
+        h,
+        eye_y,
+        landmarks,
+        confidence: d.score,
+    })
 }
 
 pub fn detect_face_classical(frame: &Frame) -> Option<FaceBox> {
@@ -565,7 +605,9 @@ pub struct ProAudio {
     #[serde(default = "default_target_rms_db")]
     pub target_rms_db: f32,
 }
-pub fn default_target_rms_db() -> f32 { -14.0 }
+pub fn default_target_rms_db() -> f32 {
+    -14.0
+}
 impl Default for ProAudio {
     fn default() -> Self {
         Self {
@@ -871,7 +913,10 @@ pub struct ReaStreamAudioPacket {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReaStreamDatagram {
     Audio(ReaStreamAudioPacket),
-    Midi { identifier: String, payload: Vec<u8> },
+    Midi {
+        identifier: String,
+        payload: Vec<u8>,
+    },
     /// Identifier did not match ours: another DAW stream on the LAN.
     IgnoredIdentifier(String),
     Invalid(String),
@@ -882,10 +927,7 @@ pub enum ReaStreamDatagram {
 pub fn parse_reastream_datagram(data: &[u8], want_identifier: &str) -> ReaStreamDatagram {
     let want = normalize_reastream_identifier(want_identifier);
     if data.len() < 40 {
-        return ReaStreamDatagram::Invalid(format!(
-            "datagram too short ({} bytes)",
-            data.len()
-        ));
+        return ReaStreamDatagram::Invalid(format!("datagram too short ({} bytes)", data.len()));
     }
     let magic = &data[0..4];
     if magic != b"MRSR" && magic != b"mRSR" {
@@ -979,7 +1021,11 @@ pub fn build_reastream_audio_datagram(
     out.extend_from_slice(&(block_len as u16).to_le_bytes());
     for ch in 0..channels as usize {
         for i in 0..block_len {
-            let v = planar.get(ch).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+            let v = planar
+                .get(ch)
+                .and_then(|c| c.get(i))
+                .copied()
+                .unwrap_or(0.0);
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -1062,8 +1108,11 @@ pub fn handle_reastream_datagram(
             stats.audio_packets += 1;
             stats.last_channels = pkt.channels;
             stats.last_sample_rate = pkt.sample_rate;
-            let stereo48 =
-                crate::audio::resample_stereo(&pkt.stereo, pkt.sample_rate, crate::audio::SAMPLE_RATE);
+            let stereo48 = crate::audio::resample_stereo(
+                &pkt.stereo,
+                pkt.sample_rate,
+                crate::audio::SAMPLE_RATE,
+            );
             jitter.push_stereo_48k(&stereo48);
         }
         ReaStreamDatagram::Midi { payload, .. } => {
@@ -1440,7 +1489,6 @@ pub fn install_example_plugin(dir: &std::path::Path) -> Result<std::path::PathBu
     Ok(pdir)
 }
 
-
 /// Isolated host for the user's own official ReaStream VST2 plug-in.
 /// Spawns AdiStudio-VstHost.exe (separate process; plug-in crash
 /// cannot take the LIVE down), reads interleaved float32 stereo PCM
@@ -1450,10 +1498,7 @@ pub struct VstHostProcess {
     pub status: Arc<Mutex<String>>,
 }
 impl VstHostProcess {
-    pub fn start(
-        plugin_path: &str,
-        audio: crate::audio::SharedAudio,
-    ) -> Result<Self, String> {
+    pub fn start(plugin_path: &str, audio: crate::audio::SharedAudio) -> Result<Self, String> {
         if plugin_path.trim().is_empty() {
             return Err("Set the path to your installed reastream-standalone.dll first (ReaPlugs, free from reaper.fm/reaplugs)".into());
         }
@@ -1508,9 +1553,7 @@ impl VstHostProcess {
                             if usable > 0 {
                                 let samples: Vec<f32> = carry[..usable]
                                     .chunks_exact(4)
-                                    .map(|c| {
-                                        f32::from_le_bytes(c.try_into().unwrap())
-                                    })
+                                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
                                     .filter(|s| s.is_finite())
                                     .collect();
                                 crate::audio::push_reastream_audio(&audio, &samples);
@@ -1573,7 +1616,6 @@ impl TtsQueue {
         }
     }
 }
-
 
 /// Built-in fallback voice: own formant synthesizer (no engine, no
 /// download, no license issue). Robotic but intelligible enough for
@@ -1649,8 +1691,7 @@ pub fn synthesize_tts_fallback_wav(text: &str) -> Vec<u8> {
                         let g = (-((fh - f1) / 180.0).powi(2)).exp()
                             + 0.7 * (-((fh - f2) / 260.0).powi(2)).exp()
                             + 0.08;
-                        src += g / h as f32
-                            * (2.0 * std::f32::consts::PI * fh * t).sin();
+                        src += g / h as f32 * (2.0 * std::f32::consts::PI * fh * t).sin();
                     }
                     lp2 += 0.5 * (src - lp2);
                     lp2 * 0.55
@@ -2228,8 +2269,8 @@ pub fn scrcpy_available() -> Option<String> {
 /// known failure shapes to honest guidance (missing DLL exits with
 /// no output; adb failures mention the adb server).
 pub fn scrcpy_health_check() -> Result<String, String> {
-    let exe = scrcpy_available()
-        .ok_or("scrcpy not found (bundled copy missing and none on PATH)")?;
+    let exe =
+        scrcpy_available().ok_or("scrcpy not found (bundled copy missing and none on PATH)")?;
     let out = std::process::Command::new(&exe)
         .arg("--version")
         .output()
@@ -2242,7 +2283,10 @@ pub fn scrcpy_health_check() -> Result<String, String> {
     if out.status.success() && text.contains("scrcpy") {
         Ok(text.lines().next().unwrap_or("scrcpy").trim().to_string())
     } else if text.trim().is_empty() {
-        Err("scrcpy exited with no output - bundled DLLs may be missing; reinstall AdiStudio".into())
+        Err(
+            "scrcpy exited with no output - bundled DLLs may be missing; reinstall AdiStudio"
+                .into(),
+        )
     } else {
         Err(format!("scrcpy --version failed: {}", text.trim()))
     }
@@ -2345,7 +2389,6 @@ pub fn local_ip() -> String {
     }
     "127.0.0.1".into()
 }
-
 
 // ================= LIVE Studio panel handoff (Stream Deck localhost) =================
 // Opens official panels (Promote / Viewer Wishes / Co-host /
@@ -2545,7 +2588,10 @@ pub enum SocketIoPacket {
     EngineOpen,
     NamespaceConnected,
     Ping,
-    Event { name: String, args: Vec<serde_json::Value> },
+    Event {
+        name: String,
+        args: Vec<serde_json::Value>,
+    },
     Other(String),
 }
 
@@ -2562,8 +2608,7 @@ pub fn socketio_decode_packet(text: &str) -> SocketIoPacket {
         }
     }
     if let Some(rest) = text.strip_prefix("42") {
-        if let Ok(serde_json::Value::Array(items)) =
-            serde_json::from_str::<serde_json::Value>(rest)
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(rest)
         {
             if let Some(name) = items.first().and_then(|v| v.as_str()) {
                 return SocketIoPacket::Event {
@@ -2582,8 +2627,9 @@ pub fn socketio_decode_packet(text: &str) -> SocketIoPacket {
 pub fn parse_studio_action_result(args: &[serde_json::Value]) -> Result<(), String> {
     let first = args.first().cloned().unwrap_or(serde_json::Value::Null);
     let obj = match &first {
-        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text)
-            .unwrap_or(serde_json::Value::Null),
+        serde_json::Value::String(text) => {
+            serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null)
+        }
         other => other.clone(),
     };
     match obj["code"].as_i64() {
@@ -2694,9 +2740,8 @@ pub fn trigger_studio_panel_on_port(
 ) -> Result<String, String> {
     use std::io::{Read, Write};
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
-        format!("Could not connect to LIVE Studio on 127.0.0.1:{port}: {e}")
-    })?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("Could not connect to LIVE Studio on 127.0.0.1:{port}: {e}"))?;
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
     let key = crate::platform::base64_encode(&pseudo_random_bytes(16));
@@ -2785,12 +2830,9 @@ pub fn trigger_studio_panel_on_port(
                                         &mut stream,
                                         &socketio_encode_event("stream_deck/join_room", None),
                                     )?;
-                                    let envelope = studio_action_envelope_json(
-                                        panel.action_id(),
-                                        &context,
-                                    );
-                                    let arg =
-                                        serde_json::Value::String(envelope).to_string();
+                                    let envelope =
+                                        studio_action_envelope_json(panel.action_id(), &context);
+                                    let arg = serde_json::Value::String(envelope).to_string();
                                     mask(
                                         &mut stream,
                                         &socketio_encode_event(
@@ -2859,11 +2901,7 @@ pub fn open_studio_panel(panel: StudioPanel) -> Result<String, String> {
     let found = discover_live_studio()?;
     let mut last_err = String::new();
     for port in studio_candidate_ports(&found.listening_ports) {
-        match trigger_studio_panel_on_port(
-            port,
-            panel,
-            std::time::Duration::from_millis(2500),
-        ) {
+        match trigger_studio_panel_on_port(port, panel, std::time::Duration::from_millis(2500)) {
             Ok(msg) => return Ok(msg),
             Err(e) => {
                 // A definitive eligibility refusal (code -1) is the
@@ -2917,14 +2955,17 @@ mod tests {
         f
     }
 
-
     #[test]
     fn yunet_ml_detects_real_pd_portrait() {
         // Public-domain portrait (Emma Albani 1899, Wikimedia).
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/portrait_pd.jpg");
         let img = image::open(path).expect("pd portrait fixture").to_rgba8();
         let (w, h) = img.dimensions();
-        let frame = Frame { width: w, height: h, rgba: img.into_raw() };
+        let frame = Frame {
+            width: w,
+            height: h,
+            rgba: img.into_raw(),
+        };
         let face = detect_face_ml(&frame).expect("YuNet must find the portrait face");
         assert!(face.confidence >= 0.85, "{face:?}");
         assert!(face.w > 0.05 && face.h > 0.05, "{face:?}");
@@ -3067,12 +3108,8 @@ mod tests {
         let mut jitter = ReaStreamJitter::new();
         let mut stats = ReaStreamStats::default();
         // wrong identifier first: ignored
-        let wrong = build_reastream_audio_datagram(
-            "OTHER",
-            2,
-            48000,
-            &[vec![0.9; 1200], vec![0.9; 1200]],
-        );
+        let wrong =
+            build_reastream_audio_datagram("OTHER", 2, 48000, &[vec![0.9; 1200], vec![0.9; 1200]]);
         handle_reastream_datagram(&wrong, "default", &mut jitter, &mut stats);
         assert_eq!(stats.ignored_packets, 1);
         assert_eq!(jitter.buffered_frames(), 0);
@@ -3241,11 +3278,26 @@ mod loudness_tests {
 
     #[test]
     fn studio_panel_wire_encode_decode() {
-        assert_eq!(StudioPanel::Promote.action_id(), "com.tiktok.livestudio.promote");
-        assert_eq!(StudioPanel::ViewerWishes.action_id(), "com.tiktok.livestudio.viewerwishes");
-        assert_eq!(StudioPanel::CoHost.action_id(), "com.tiktok.livestudio.cohost");
-        assert_eq!(StudioPanel::MultiGuest.action_id(), "com.tiktok.livestudio.multiguest");
-        assert_eq!(StudioPanel::LiveGoal.action_id(), "com.tiktok.livestudio.livegoal");
+        assert_eq!(
+            StudioPanel::Promote.action_id(),
+            "com.tiktok.livestudio.promote"
+        );
+        assert_eq!(
+            StudioPanel::ViewerWishes.action_id(),
+            "com.tiktok.livestudio.viewerwishes"
+        );
+        assert_eq!(
+            StudioPanel::CoHost.action_id(),
+            "com.tiktok.livestudio.cohost"
+        );
+        assert_eq!(
+            StudioPanel::MultiGuest.action_id(),
+            "com.tiktok.livestudio.multiguest"
+        );
+        assert_eq!(
+            StudioPanel::LiveGoal.action_id(),
+            "com.tiktok.livestudio.livegoal"
+        );
         assert_eq!(
             socketio_encode_event("stream_deck/join_room", None),
             "42[\"stream_deck/join_room\"]"
@@ -3265,8 +3317,14 @@ mod loudness_tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(socketio_decode_packet("0{\"sid\":\"x\"}"), SocketIoPacket::EngineOpen);
-        assert_eq!(socketio_decode_packet("40{\"sid\":\"x\"}"), SocketIoPacket::NamespaceConnected);
+        assert_eq!(
+            socketio_decode_packet("0{\"sid\":\"x\"}"),
+            SocketIoPacket::EngineOpen
+        );
+        assert_eq!(
+            socketio_decode_packet("40{\"sid\":\"x\"}"),
+            SocketIoPacket::NamespaceConnected
+        );
         assert_eq!(socketio_decode_packet("2"), SocketIoPacket::Ping);
         // result codes: 0 ok, -1 honest eligibility refusal
         assert!(parse_studio_action_result(&[serde_json::json!("{\"code\":0}")]).is_ok());
@@ -3440,12 +3498,17 @@ pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
     ("soundboard_stop_all", ""),
 ];
 pub fn default_hotkey_map() -> std::collections::HashMap<String, String> {
-    HOTKEY_ACTIONS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    HOTKEY_ACTIONS
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
 }
 /// Parse "Ctrl+Shift+L" -> (ctrl, alt, shift, key-name). Empty = unbound.
 pub fn parse_hotkey(s: &str) -> Option<(bool, bool, bool, String)> {
     let s = s.trim();
-    if s.is_empty() { return None; }
+    if s.is_empty() {
+        return None;
+    }
     let (mut ctrl, mut alt, mut shift) = (false, false, false);
     let mut key = String::new();
     for part in s.split('+') {
@@ -3456,7 +3519,11 @@ pub fn parse_hotkey(s: &str) -> Option<(bool, bool, bool, String)> {
             other => key = other.to_uppercase(),
         }
     }
-    if key.is_empty() { None } else { Some((ctrl, alt, shift, key)) }
+    if key.is_empty() {
+        None
+    } else {
+        Some((ctrl, alt, shift, key))
+    }
 }
 #[cfg(test)]
 mod hotkey_tests {
@@ -3465,8 +3532,14 @@ mod hotkey_tests {
     fn twenty_four_actions_and_parse() {
         assert_eq!(HOTKEY_ACTIONS.len(), 24);
         assert_eq!(default_hotkey_map().len(), 24);
-        assert_eq!(parse_hotkey("Ctrl+Shift+L"), Some((true, false, true, "L".into())));
-        assert_eq!(parse_hotkey("Delete"), Some((false, false, false, "DELETE".into())));
+        assert_eq!(
+            parse_hotkey("Ctrl+Shift+L"),
+            Some((true, false, true, "L".into()))
+        );
+        assert_eq!(
+            parse_hotkey("Delete"),
+            Some((false, false, false, "DELETE".into()))
+        );
         assert_eq!(parse_hotkey(""), None);
     }
 }

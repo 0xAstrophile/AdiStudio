@@ -74,6 +74,11 @@ with the system Microsoft Edge in an isolated module (see below).
   Foundation hardware encoder (NVENC/QSV/AMF) with OpenH264 fallback,
   and browser-source page audio into the mixer.
 
+- **1.0.5 (reference dissection + bug fixes)** — LIVE/chat reconnect
+  with backoff + generation guard + heartbeat + fragment reassembly,
+  TTS/alert/soundboard truncation bugs fixed, beauty/LUT/slideshow
+  pipeline fixes, HTTPS timeouts/caps, dock clipping fixed, adaptive
+  repaint. See REFERENCE_DISSECTION.md.
 - **1.0.4 (binary-audit backlog)** — full English/Bahasa Indonesia UI
   (menus, docks, 9 Settings tabs, Welcome/Tutorial; language + UI
   scale in Settings → General and Welcome, persisted), Memory Guard

@@ -76,7 +76,9 @@ pub struct BrowserControl {
 #[allow(dead_code)] // hooked into capture.rs by parent
 pub type SharedBrowserControl = Arc<Mutex<BrowserControl>>;
 
-pub fn browser_engine_available() -> bool { browser_path().is_some() }
+pub fn browser_engine_available() -> bool {
+    browser_path().is_some()
+}
 
 fn browser_path() -> Option<String> {
     // Explicit override (also used by tests / portable installs).
@@ -235,7 +237,6 @@ fn audio_hook_js(_port: u16) -> String {
         }})()"#
     )
 }
-
 
 /// JS installed before page scripts run (addScriptToEvaluateOnNewDocument):
 /// tap WebAudio-only graphs (oscillators, AudioBufferSource, worklets)

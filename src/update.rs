@@ -41,7 +41,10 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 pub fn parse_release_json(json: &serde_json::Value) -> Result<ReleaseInfo, String> {
-    let tag = json["tag_name"].as_str().ok_or("release has no tag")?.to_owned();
+    let tag = json["tag_name"]
+        .as_str()
+        .ok_or("release has no tag")?
+        .to_owned();
     let mut setup_url = String::new();
     let mut setup_name = String::new();
     let mut sums_url = String::new();
@@ -114,7 +117,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -259,8 +267,15 @@ mod tests {
         });
         let info = parse_release_json(&json).unwrap();
         assert_eq!(info.version, "1.0.4");
-        let sums = format!("{}  AdiStudio-Setup.exe\n{}  other.zip\n", "a".repeat(64), "b".repeat(64));
-        assert_eq!(expected_hash(&sums, "AdiStudio-Setup.exe"), Some("a".repeat(64)));
+        let sums = format!(
+            "{}  AdiStudio-Setup.exe\n{}  other.zip\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert_eq!(
+            expected_hash(&sums, "AdiStudio-Setup.exe"),
+            Some("a".repeat(64))
+        );
         assert!(expected_hash(&sums, "missing.exe").is_none());
         assert!(!verify_bytes(b"tampered", &"a".repeat(64)));
     }

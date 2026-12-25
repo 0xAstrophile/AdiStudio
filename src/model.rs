@@ -419,8 +419,8 @@ impl Source {
             SourceKind::Color => (0.0, 0.0, 1.0, 1.0),
             SourceKind::Text => (0.08, 0.80, 0.84, 0.10),
             SourceKind::Image => (0.15, 0.15, 0.7, 0.45),
-            SourceKind::Camera => (0.60, 0.64, 0.36, 0.30),
-            _ => (0.0, 0.0, 1.0, 0.78),
+            SourceKind::Camera => (0.66, 0.68, 0.30, 0.28),
+            _ => (0.0, 0.0, 1.0, 1.0),
         };
         Self {
             id,
@@ -640,7 +640,9 @@ pub struct Profile {
 pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
     crate::extras::default_hotkey_map()
 }
-pub fn default_ui_scale_percent() -> u32 { 100 }
+pub fn default_ui_scale_percent() -> u32 {
+    100
+}
 
 pub fn default_record_format() -> String {
     "mp4".into()
@@ -717,11 +719,19 @@ impl Default for Profile {
         };
         let mut bg = p.new_source(SourceKind::Color);
         bg.name = "Background".into();
+        bg.color = [11, 14, 20];
         main.sources.push(bg);
         main.sources.push(p.new_source(SourceKind::DisplayCapture));
-        main.sources.push(p.new_source(SourceKind::Camera));
+        let mut cam = p.new_source(SourceKind::Camera);
+        cam.rounded_corners = 8.0;
+        main.sources.push(cam);
         let mut title = p.new_source(SourceKind::Text);
         title.text = "Welcome to my LIVE".into();
+        title.font_size = 36.0;
+        title.x = 0.04;
+        title.y = 0.88;
+        title.w = 0.60;
+        title.h = 0.08;
         main.sources.push(title);
         let mut brb = Scene {
             name: "Be Right Back".into(),

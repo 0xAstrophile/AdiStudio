@@ -138,7 +138,8 @@ impl Mp4Muxer {
             entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
             entry.extend_from_slice(&(-1i16).to_be_bytes());
             // avcC
-            let mut avcc = vec![1u8, self.sps[1], self.sps[2], self.sps[3], 0xFF, 0xE1];
+            let g = |i: usize| self.sps.get(i).copied().unwrap_or(0);
+            let mut avcc = vec![1u8, g(1), g(2), g(3), 0xFF, 0xE1];
             avcc.extend_from_slice(&(self.sps.len() as u16).to_be_bytes());
             avcc.extend_from_slice(&self.sps);
             avcc.push(1);

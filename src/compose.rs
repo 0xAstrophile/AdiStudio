@@ -41,20 +41,45 @@ impl Frame {
 /// caller never crops real content by mistake.
 pub fn auto_trim_crop(frame: &Frame) -> Option<(f32, f32, f32, f32)> {
     let (w, h) = (frame.width as usize, frame.height as usize);
-    if w < 16 || h < 16 || frame.rgba.len() < w * h * 4 { return None; }
+    if w < 16 || h < 16 || frame.rgba.len() < w * h * 4 {
+        return None;
+    }
     let dark = |x: usize, y: usize| {
         let i = (y * w + x) * 4;
         frame.rgba[i] < 24 && frame.rgba[i + 1] < 24 && frame.rgba[i + 2] < 24
     };
-    let row_dark = |y: usize| (0..w).step_by(4).filter(|&x| dark(x, y)).count() * 20 >= (w / 4) * 19;
-    let col_dark = |x: usize| (0..h).step_by(4).filter(|&y| dark(x, y)).count() * 20 >= (h / 4) * 19;
-    let mut top = 0; while top < h / 2 && row_dark(top) { top += 1; }
-    let mut bottom = 0; while bottom < h / 2 && row_dark(h - 1 - bottom) { bottom += 1; }
-    let mut left = 0; while left < w / 2 && col_dark(left) { left += 1; }
-    let mut right = 0; while right < w / 2 && col_dark(w - 1 - right) { right += 1; }
-    if top + bottom >= h - 8 || left + right >= w - 8 { return None; }
-    if top == 0 && bottom == 0 && left == 0 && right == 0 { return None; }
-    Some((left as f32 / w as f32, top as f32 / h as f32, right as f32 / w as f32, bottom as f32 / h as f32))
+    let row_dark =
+        |y: usize| (0..w).step_by(4).filter(|&x| dark(x, y)).count() * 20 >= (w / 4) * 19;
+    let col_dark =
+        |x: usize| (0..h).step_by(4).filter(|&y| dark(x, y)).count() * 20 >= (h / 4) * 19;
+    let mut top = 0;
+    while top < h / 2 && row_dark(top) {
+        top += 1;
+    }
+    let mut bottom = 0;
+    while bottom < h / 2 && row_dark(h - 1 - bottom) {
+        bottom += 1;
+    }
+    let mut left = 0;
+    while left < w / 2 && col_dark(left) {
+        left += 1;
+    }
+    let mut right = 0;
+    while right < w / 2 && col_dark(w - 1 - right) {
+        right += 1;
+    }
+    if top + bottom >= h - 8 || left + right >= w - 8 {
+        return None;
+    }
+    if top == 0 && bottom == 0 && left == 0 && right == 0 {
+        return None;
+    }
+    Some((
+        left as f32 / w as f32,
+        top as f32 / h as f32,
+        right as f32 / w as f32,
+        bottom as f32 / h as f32,
+    ))
 }
 
 pub struct ImageCache {
@@ -209,11 +234,14 @@ pub fn chroma_alpha(rgb: [f32; 3], src: &Source) -> f32 {
     ((d - sim) / smooth).clamp(0.0, 1.0)
 }
 
-fn apply_filters(px: &mut [f32; 4], src: &Source) {
+fn apply_filters(px: &mut [f32; 4], src: &Source, lut: Option<&Lut>) {
     if src.brightness == 0.0
         && src.contrast == 1.0
         && src.saturation == 1.0
         && src.lut_path.is_empty()
+        && src.beauty_brighten == 0.0
+        && src.beauty_warmth == 0.0
+        && src.beauty_smooth == 0.0
     {
         return;
     }
@@ -236,7 +264,7 @@ fn apply_filters(px: &mut [f32; 4], src: &Source) {
         px[2] = ((px[2] - 0.5) * soft + 0.5 + b - w * 0.06).clamp(0.0, 1.0);
     }
     if !src.lut_path.is_empty() {
-        if let Some(lut) = lut_for(&src.lut_path) {
+        if let Some(lut) = lut {
             let mapped = lut.sample([px[0], px[1], px[2]]);
             let k = src.lut_strength.clamp(0.0, 1.0);
             for c in 0..3 {
@@ -268,6 +296,8 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
     let x_end = ((dx + dw).ceil() as i32).min(dst.width as i32);
     let y_end = ((dy + dh).ceil() as i32).min(dst.height as i32);
     let opacity = src.opacity.clamp(0.0, 1.0);
+    // Resolve LUT once per source/frame, not hash+lock per pixel.
+    let lut = lut_for(&src.lut_path);
     for yy in y_start..y_end {
         let v = (yy as f32 + 0.5 - dy) / dh;
         if !(0.0..1.0).contains(&v) {
@@ -292,7 +322,7 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
                 img.rgba[si + 2] as f32 / 255.0,
                 img.rgba[si + 3] as f32 / 255.0,
             ];
-            apply_filters(&mut px, src);
+            apply_filters(&mut px, src, lut.as_deref());
             // Sharpen: unsharp against right neighbour sample.
             if src.sharpen > 0.0 {
                 let nx = (sx + 1).min(img.width - 1);
@@ -595,19 +625,44 @@ pub fn slideshow_current(folder: &str) -> Option<String> {
     if folder.is_empty() {
         return None;
     }
-    let mut files: Vec<String> = std::fs::read_dir(folder)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|x| x.to_str())
-                .map(|x| matches!(x.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
-                .unwrap_or(false)
-        })
-        .map(|p| p.display().to_string())
-        .collect();
-    files.sort();
+    // Cache folder listing 5s: render calls this at preview+output fps,
+    // read_dir+sort per frame was pure waste.
+    use std::sync::Mutex;
+    static CACHE: std::sync::OnceLock<Mutex<Option<(String, std::time::Instant, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let cached = {
+        let guard = cache.lock().unwrap();
+        match &*guard {
+            Some((f, at, files))
+                if f == folder && at.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                Some(files.clone())
+            }
+            _ => None,
+        }
+    };
+    let files: Vec<String> = if let Some(files) = cached {
+        files
+    } else {
+        let files: Vec<String> = std::fs::read_dir(folder)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| matches!(x.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+                    .unwrap_or(false)
+            })
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut sorted = files;
+        sorted.sort();
+        *cache.lock().unwrap() =
+            Some((folder.to_owned(), std::time::Instant::now(), sorted.clone()));
+        sorted
+    };
     if files.is_empty() {
         return None;
     }
@@ -722,6 +777,16 @@ pub fn rgba_to_yuv420(frame: &Frame) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beauty_only_filter_changes_pixel() {
+        // Regression: beauty sliders alone were skipped by early-return.
+        let mut src = crate::model::Source::new(1, SourceKind::Camera, 1);
+        src.beauty_brighten = 1.0;
+        let mut px = [0.5, 0.5, 0.5, 1.0];
+        apply_filters(&mut px, &src, None);
+        assert!(px[0] > 0.6, "beauty brighten had no effect: {px:?}");
+    }
     use crate::model::{Profile, SourceKind};
 
     #[test]
@@ -731,7 +796,7 @@ mod tests {
         let f = render_scene(&p.scenes[0], 640, 360, &HashMap::new(), &mut cache);
         assert_eq!(f.rgba.len(), 640 * 360 * 4);
         // background color source covers canvas
-        assert_eq!(&f.rgba[0..3], &[18, 20, 38]);
+        assert_eq!(&f.rgba[0..3], &[11, 14, 20]);
     }
 
     #[test]
@@ -755,7 +820,7 @@ mod tests {
             );
             assert_eq!((f.width, f.height), want, "{preset:?} {orient:?}");
             assert_eq!(f.rgba.len(), (want.0 * want.1 * 4) as usize);
-            assert_eq!(&f.rgba[0..3], &[18, 20, 38], "background at {want:?}");
+            assert_eq!(&f.rgba[0..3], &[11, 14, 20], "background at {want:?}");
         }
     }
 
@@ -976,10 +1041,14 @@ mod auto_trim_tests {
     #[test]
     fn trims_letterbox_and_sidebar() {
         let mut f = Frame::solid(200, 100, [0, 0, 0, 255]);
-        for y in 20..80 { for x in 30..170 {
-            let i = (y * 200 + x) * 4;
-            f.rgba[i] = 200; f.rgba[i + 1] = 100; f.rgba[i + 2] = 50;
-        }}
+        for y in 20..80 {
+            for x in 30..170 {
+                let i = (y * 200 + x) * 4;
+                f.rgba[i] = 200;
+                f.rgba[i + 1] = 100;
+                f.rgba[i + 2] = 50;
+            }
+        }
         let (l, t, r, b) = auto_trim_crop(&f).expect("border detected");
         assert!((l - 0.15).abs() < 0.02 && (t - 0.20).abs() < 0.02);
         assert!((r - 0.15).abs() < 0.02 && (b - 0.20).abs() < 0.02);

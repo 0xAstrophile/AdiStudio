@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -179,8 +179,13 @@ pub fn https_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
-    let tcp =
-        TcpStream::connect((host, 443)).map_err(|e| format!("Could not connect to {host}: {e}"))?;
+    let addr = (host, 443)
+        .to_socket_addrs()
+        .map_err(|e| format!("Could not resolve {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Could not resolve {host}"))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("Could not connect to {host}: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut roots = rustls::RootCertStore::empty();
@@ -210,8 +215,15 @@ pub fn https_request(
             .map_err(|e| format!("Request failed: {e}"))?;
     }
     io.flush().ok();
+    // Cap response at 8 MiB; a broken/hostile endpoint must not OOM us.
     let mut raw = Vec::new();
-    let _ = io.read_to_end(&mut raw);
+    let mut limited = io.take(8 * 1024 * 1024 + 1);
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Reading platform response failed: {e}"))?;
+    if raw.len() > 8 * 1024 * 1024 {
+        return Err("Platform response too large".into());
+    }
     parse_http_response(&raw)
 }
 
@@ -426,6 +438,31 @@ fn encode_varint(out: &mut Vec<u8>, mut v: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_seq_cursor_survives_ring_cap() {
+        let feed = super::LiveFeed::new();
+        for i in 0..305 {
+            feed.push("chat", "u", &format!("m{i}"));
+        }
+        let st = feed.state.lock().unwrap();
+        assert_eq!(st.events.len(), 300);
+        let fresh: Vec<u64> = st
+            .events
+            .iter()
+            .filter(|e| e.seq > 300)
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(fresh, vec![301, 302, 303, 304, 305]);
+    }
+
+    #[test]
+    fn backoff_caps_at_30s() {
+        assert_eq!(super::backoff_delay(1).as_secs(), 1);
+        assert_eq!(super::backoff_delay(2).as_secs(), 2);
+        assert_eq!(super::backoff_delay(5).as_secs(), 16);
+        assert_eq!(super::backoff_delay(9).as_secs(), 30);
+    }
+
     use super::*;
 
     #[test]
@@ -454,6 +491,9 @@ mod tests {
 
 #[derive(Clone, Debug)]
 pub struct LiveEvent {
+    /// Monotonic sequence; consumers cursor on this, not Vec length
+    /// (ring is capped at 300, length stops growing).
+    pub seq: u64,
     pub kind: String, // chat, gift, follow, like, join, system
     pub user: String,
     pub text: String,
@@ -471,6 +511,7 @@ pub struct LiveEvent {
 #[derive(Default)]
 pub struct LiveState {
     pub events: Vec<LiveEvent>,
+    pub next_seq: u64,
     pub viewers: u64,
     pub likes: u64,
     pub connected: bool,
@@ -482,6 +523,7 @@ pub struct LiveState {
 pub struct LiveFeed {
     pub state: Arc<std::sync::Mutex<LiveState>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 impl LiveFeed {
     pub fn new() -> Self {
@@ -489,7 +531,10 @@ impl LiveFeed {
     }
     pub fn push(&self, kind: &str, user: &str, text: &str) {
         let mut st = self.state.lock().unwrap();
+        st.next_seq += 1;
+        let seq = st.next_seq;
         st.events.push(LiveEvent {
+            seq,
             kind: kind.into(),
             user: user.into(),
             text: text.into(),
@@ -506,7 +551,10 @@ impl LiveFeed {
     /// Viewer Wishes and Alert Box can match on ids, not text.
     pub fn push_gift(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64) {
         let mut st = self.state.lock().unwrap();
+        st.next_seq += 1;
+        let seq = st.next_seq;
         st.events.push(LiveEvent {
+            seq,
             kind: "gift".into(),
             user: user.into(),
             text: format!("sent gift #{gift_id} x{}", gift_count.max(1)),
@@ -520,6 +568,8 @@ impl LiveFeed {
         }
     }
     pub fn disconnect(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut st = self.state.lock().unwrap();
         st.connected = false;
@@ -528,37 +578,92 @@ impl LiveFeed {
     /// Connect to the live room of `username` (own account) and stream
     /// chat/gift/follow/like/viewer events over the webcast websocket.
     pub fn connect(&self, session: Session, username: String) {
+        // Generation guard: a rapid disconnect->connect must not revive
+        // the old thread; only the newest generation may push events.
+        let gen = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let feed = self.clone();
         std::thread::spawn(move || {
+            let alive = |feed: &LiveFeed| {
+                feed.generation.load(std::sync::atomic::Ordering::SeqCst) == gen
+                    && !feed.stop.load(std::sync::atomic::Ordering::SeqCst)
+            };
             feed.push(
                 "system",
                 "",
                 &format!("Connecting to @{username} live room..."),
             );
-            match resolve_room_id(&session, &username) {
-                Ok(room_id) => {
+            let mut attempt: u32 = 0;
+            loop {
+                if !alive(&feed) {
+                    return;
+                }
+                let result = resolve_room_id(&session, &username).and_then(|room_id| {
                     {
                         let mut st = feed.state.lock().unwrap();
                         st.room_id = room_id.clone();
                         st.status = format!("Room {room_id} found, opening event stream...");
                     }
-                    if let Err(e) = run_webcast_ws(&feed, &session, &room_id) {
-                        feed.push("system", "", &format!("Live event stream ended: {e}"));
+                    run_webcast_ws(&feed, &session, &room_id)
+                });
+                if !alive(&feed) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
                         let mut st = feed.state.lock().unwrap();
                         st.connected = false;
-                        st.status = e;
+                        st.status = "Live event stream closed".into();
+                        return;
                     }
-                }
-                Err(e) => {
-                    feed.push("system", "", &e);
-                    let mut st = feed.state.lock().unwrap();
-                    st.connected = false;
-                    st.status = e;
+                    Err(e) => {
+                        attempt += 1;
+                        // Auth / not-live errors will not heal by retrying.
+                        let fatal = e.contains("401")
+                            || e.contains("403")
+                            || e.to_lowercase().contains("not live")
+                            || attempt > 8;
+                        let mut st = feed.state.lock().unwrap();
+                        st.connected = false;
+                        st.status = e.clone();
+                        drop(st);
+                        if fatal {
+                            feed.push("system", "", &format!("Live event stream ended: {e}"));
+                            return;
+                        }
+                        let delay = backoff_delay(attempt);
+                        feed.push(
+                            "system",
+                            "",
+                            &format!(
+                                "Live stream dropped ({e}); reconnecting in {}s...",
+                                delay.as_secs()
+                            ),
+                        );
+                        let until = std::time::Instant::now() + delay;
+                        while std::time::Instant::now() < until {
+                            if !alive(&feed) {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                        }
+                    }
                 }
             }
         });
     }
+}
+
+/// Reconnect backoff: 1,2,4,... capped 30s (deterministic, tested).
+pub fn backoff_delay(attempt: u32) -> std::time::Duration {
+    let secs = 1u64
+        .checked_shl(attempt.saturating_sub(1).min(5))
+        .unwrap_or(32)
+        .min(30);
+    std::time::Duration::from_secs(secs)
 }
 
 fn auth_headers(session: &Session) -> Vec<(String, String)> {
@@ -653,7 +758,7 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
     };
     let tcp =
         TcpStream::connect((host, 443)).map_err(|e| format!("Websocket connect failed: {e}"))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()
@@ -693,12 +798,35 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
         st.status = "Live Feed connected".into();
     }
     feed.push("system", "", "Live Feed connected.");
-    // frame loop
+    // frame loop with fragment reassembly (FIN in opcode 0x80 bit)
+    let mut frag: Vec<u8> = Vec::new();
+    let mut frag_opcode: u8 = 0;
     while !feed.stop.load(std::sync::atomic::Ordering::SeqCst) {
-        let Some((opcode, payload)) = ws_read_frame(&mut io)? else {
+        let Some((raw_opcode, payload)) = ws_read_frame(&mut io)? else {
             break;
         };
+        if raw_opcode == 0xFF {
+            // heartbeat on quiet socket instead of dying at read timeout
+            let _ = ws_write_frame(&mut io, 9, b"adi");
+            continue;
+        }
+        let fin = raw_opcode & 0x80 != 0;
+        let opcode = raw_opcode & 0x0f;
         match opcode {
+            0 => {
+                frag.extend_from_slice(&payload);
+                if fin {
+                    let full = std::mem::take(&mut frag);
+                    if frag_opcode == 2 {
+                        handle_push_frame(feed, &full);
+                    }
+                    frag_opcode = 0;
+                }
+            }
+            1 | 2 if !fin => {
+                frag_opcode = opcode;
+                frag = payload;
+            }
             2 => handle_push_frame(feed, &payload),
             9 => {
                 let _ = ws_write_frame(&mut io, 10, &payload);
@@ -715,9 +843,19 @@ fn ws_read_frame(io: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, String> {
     match io.read_exact(&mut h) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        // Quiet chat is not a dead socket: sentinel opcode 0xFF lets the
+        // caller send a heartbeat ping and keep reading.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(Some((0xFF, Vec::new())));
+        }
         Err(e) => return Err(format!("Websocket read failed: {e}")),
     }
-    let opcode = h[0] & 0x0f;
+    let opcode = (h[0] & 0x0f) | if h[0] & 0x80 != 0 { 0x80 } else { 0 };
     let masked = h[1] & 0x80 != 0;
     let mut len = (h[1] & 0x7f) as u64;
     if len == 126 {
@@ -1863,7 +2001,6 @@ pub fn update_broadcast_metadata(
     parse_broadcast_update_json(&resp.json()?)
 }
 
-
 // ----- LIVE Goal (official goal bar) + mid-live title (1.0.4) -----
 // Endpoint/payload FACTS from clean-license references (see
 // RESEARCH_104_PLATFORM.md + THIRD_PARTY_NOTICES.md):
@@ -1926,9 +2063,7 @@ impl LiveGoalState {
         let subs = self
             .subgoals
             .iter()
-            .map(|(id, gift, target, current)| {
-                format!("sub {id}: gift {gift} {current}/{target}")
-            })
+            .map(|(id, gift, target, current)| format!("sub {id}: gift {gift} {current}/{target}"))
             .collect::<Vec<_>>()
             .join("; ");
         format!(
@@ -1970,7 +2105,9 @@ pub fn live_goal_commit_payload(
         return Err("No live room yet. Go LIVE / Connect Live Feed first.".into());
     }
     if status != LIVE_GOAL_STATUS_ACTIVE && status != LIVE_GOAL_STATUS_CANCEL {
-        return Err(format!("Unsupported LIVE Goal status {status} (2=active, 4=cancel)."));
+        return Err(format!(
+            "Unsupported LIVE Goal status {status} (2=active, 4=cancel)."
+        ));
     }
     if subgoals.len() > LIVE_GOAL_MAX_SUBGOALS {
         return Err(format!(
@@ -2079,7 +2216,10 @@ pub fn parse_live_goal_json(json: &serde_json::Value) -> Result<LiveGoalState, S
         status: goal["status"].as_i64().unwrap_or(0),
         ..Default::default()
     };
-    if let Some(subs) = goal["sub_goals"].as_array().or_else(|| goal["subgoals"].as_array()) {
+    if let Some(subs) = goal["sub_goals"]
+        .as_array()
+        .or_else(|| goal["subgoals"].as_array())
+    {
         for item in subs {
             let sub_id = numeric_id(&item["id_str"]).if_empty_then(|| numeric_id(&item["id"]));
             let gift_id = item["gift_id"]
@@ -2146,7 +2286,12 @@ pub fn commit_live_goal(
     goal_id: Option<&str>,
 ) -> Result<LiveGoalState, String> {
     let payload = live_goal_commit_payload(room_id, description, subgoals, status, goal_id)?;
-    goal_post(session, "/webcast/goal/commit/", &payload, "LIVE Goal update")
+    goal_post(
+        session,
+        "/webcast/goal/commit/",
+        &payload,
+        "LIVE Goal update",
+    )
 }
 
 pub fn pin_live_goal(
@@ -2254,7 +2399,9 @@ pub fn update_room_title_mid_live(
             "{msg} Verified title now reads: \"{}\"",
             meta.title
         )),
-        Ok(_) => Ok(format!("{msg} (room/info returned no title to verify against)")),
+        Ok(_) => Ok(format!(
+            "{msg} (room/info returned no title to verify against)"
+        )),
         Err(e) => Ok(format!("{msg} (could not verify via room/info: {e})")),
     }
 }
@@ -2435,8 +2582,16 @@ mod platform_gap_tests {
     #[test]
     fn live_goal_payloads_and_parse() {
         let subs = vec![
-            LiveGoalSubgoal { gift_id: 5655, kind: 1, target: 50 },
-            LiveGoalSubgoal { gift_id: 5487, kind: 1, target: 15 },
+            LiveGoalSubgoal {
+                gift_id: 5655,
+                kind: 1,
+                target: 50,
+            },
+            LiveGoalSubgoal {
+                gift_id: 5487,
+                kind: 1,
+                target: 15,
+            },
         ];
         let payload =
             live_goal_commit_payload("123456", "Meta LIVE", &subs, LIVE_GOAL_STATUS_ACTIVE, None)
@@ -2448,14 +2603,9 @@ mod platform_gap_tests {
         assert_eq!(payload["subgoals"][0]["id"], 5655);
         assert_eq!(payload["subgoals"][0]["target"], 50);
         // cancel carries goal id + status 4
-        let cancel = live_goal_commit_payload(
-            "123456",
-            "",
-            &[],
-            LIVE_GOAL_STATUS_CANCEL,
-            Some("987"),
-        )
-        .unwrap();
+        let cancel =
+            live_goal_commit_payload("123456", "", &[], LIVE_GOAL_STATUS_CANCEL, Some("987"))
+                .unwrap();
         assert_eq!(cancel["status"], 4);
         assert_eq!(cancel["goal_id_str"], "987");
         // >3 subgoals rejected locally (platform: status_code 10014)

@@ -115,13 +115,26 @@ pub fn list_processes() -> Vec<DeviceInfo> {
 /// of the card's HDMI audio input; never hides a device.
 pub fn is_capture_card(name: &str) -> bool {
     let n = name.to_lowercase();
-    ["elgato", "avermedia", "cam link", "capture card", "hdmi capture", "usb video capture", "magewell", "blackmagic", "atem"]
-        .iter().any(|k| n.contains(k))
+    [
+        "elgato",
+        "avermedia",
+        "cam link",
+        "capture card",
+        "hdmi capture",
+        "usb video capture",
+        "magewell",
+        "blackmagic",
+        "atem",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
 }
 pub fn capture_card_audio_hint(name: &str) -> Option<String> {
     if is_capture_card(name) {
         Some(format!("Capture card detected: {name}. Its HDMI audio usually appears as a separate input with a similar name; select it as Mic/Aux or Desktop Audio to auto-link."))
-    } else { None }
+    } else {
+        None
+    }
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {

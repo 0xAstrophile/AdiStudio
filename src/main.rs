@@ -17,8 +17,8 @@ mod engine;
 mod extras;
 mod i18n;
 mod ingest;
-mod memguard;
 mod media;
+mod memguard;
 mod mfenc;
 mod model;
 mod mp4;
@@ -226,7 +226,8 @@ struct AdiStudio {
     vst_status: String,
     counter_value: i64,
     timer_started: Option<Instant>,
-    last_event_len: usize,
+    last_event_seq: u64,
+    alert_seen: Option<(u64, Instant, String)>,
     youtube_key: String,
     cast_addr: String,
     auto_rule_window: String,
@@ -346,7 +347,8 @@ impl AdiStudio {
             vst_status: String::new(),
             counter_value: 0,
             timer_started: None,
-            last_event_len: 0,
+            last_event_seq: 0,
+            alert_seen: None,
             youtube_key: String::new(),
             cast_addr: String::new(),
             auto_rule_window: String::new(),
@@ -380,8 +382,12 @@ impl AdiStudio {
         app
     }
 
-    fn lang(&self) -> i18n::Lang { i18n::Lang::from_id(self.language_id) }
-    fn tr(&self, key: &str) -> &'static str { i18n::t(self.lang(), key) }
+    fn lang(&self) -> i18n::Lang {
+        i18n::Lang::from_id(self.language_id)
+    }
+    fn tr(&self, key: &str) -> &'static str {
+        i18n::t(self.lang(), key)
+    }
     fn sync_providers(&mut self) {
         fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
             if src.kind.is_capture() {
@@ -1000,12 +1006,27 @@ impl AdiStudio {
 impl eframe::App for AdiStudio {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
-        ctx.request_repaint_after(Duration::from_millis(66));
+        // Adaptive repaint: 15fps while active, 2fps idle, 1fps eco.
+        // Was unconditional 66ms even minimized/static.
+        let active = {
+            let st = self.engine.stats.lock().unwrap();
+            st.streaming || st.recording
+        } || self.live.state.lock().unwrap().connected;
+        let repaint_ms = if self.eco_mode && !active {
+            1000
+        } else if active {
+            66
+        } else {
+            500
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
         if self.last_mem_check.elapsed() > Duration::from_secs(2) {
             self.mem_snapshot = memguard::snapshot();
             self.last_mem_check = Instant::now();
         }
-        if self.profile.auto_adapt_enabled && self.last_adapt_check.elapsed() > Duration::from_secs(5) {
+        if self.profile.auto_adapt_enabled
+            && self.last_adapt_check.elapsed() > Duration::from_secs(5)
+        {
             self.last_adapt_check = Instant::now();
             let (dropped, active) = {
                 let st = self.engine.stats.lock().unwrap();
@@ -1014,7 +1035,10 @@ impl eframe::App for AdiStudio {
             if active && dropped > self.last_dropped + 30 {
                 if let Some(next) = self.profile.output_preset().step_down() {
                     self.profile.set_output_preset(next);
-                    self.notice = Some(format!("Auto-adapt: stepped down to {}", next.short_label()));
+                    self.notice = Some(format!(
+                        "Auto-adapt: stepped down to {}",
+                        next.short_label()
+                    ));
                 }
             }
             self.last_dropped = dropped;
@@ -1031,7 +1055,8 @@ impl eframe::App for AdiStudio {
             cfg.program_scene = self.program_scene;
             cfg.pause_live = self.pause_live;
             cfg.alert_text = if self.profile.alert_box {
-                self.live
+                let latest = self
+                    .live
                     .state
                     .lock()
                     .unwrap()
@@ -1039,8 +1064,24 @@ impl eframe::App for AdiStudio {
                     .iter()
                     .rev()
                     .find(|e| e.kind == "gift" || e.kind == "follow")
-                    .map(|e| format!("{} {}", e.user, e.text))
-                    .unwrap_or_default()
+                    .map(|e| (e.seq, format!("{} {}", e.user, e.text)));
+                match latest {
+                    Some((seq, text)) => {
+                        let fresh = match &self.alert_seen {
+                            Some((s, at, _)) if *s == seq => at.elapsed() < Duration::from_secs(6),
+                            _ => {
+                                self.alert_seen = Some((seq, Instant::now(), text.clone()));
+                                true
+                            }
+                        };
+                        if fresh {
+                            text
+                        } else {
+                            String::new()
+                        }
+                    }
+                    None => String::new(),
+                }
             } else {
                 String::new()
             };
@@ -1136,13 +1177,19 @@ impl eframe::App for AdiStudio {
                         });
                         ui.menu_button(self.tr("view"), |ui| {
                             let lbl_studio_mode = self.tr("studio_mode");
-                            if ui.checkbox(&mut self.studio_mode, lbl_studio_mode).changed() {
+                            if ui
+                                .checkbox(&mut self.studio_mode, lbl_studio_mode)
+                                .changed()
+                            {
                                 if !self.studio_mode {
                                     self.program_scene = self.profile.active_scene;
                                 }
                             }
                             let lbl_live_feed = self.tr("live_feed");
-                            if ui.checkbox(&mut self.show_live_feed, lbl_live_feed).changed() {}
+                            if ui
+                                .checkbox(&mut self.show_live_feed, lbl_live_feed)
+                                .changed()
+                            {}
                             if ui.button(self.tr("reset_zoom")).clicked() {
                                 self.zoom = 1.0;
                                 ui.close();
@@ -1150,19 +1197,23 @@ impl eframe::App for AdiStudio {
                         });
                         ui.menu_button(self.tr("docks"), |ui| {
                             let lbl_live_feed = self.tr("live_feed");
-                            if ui.checkbox(&mut self.show_live_feed, lbl_live_feed).changed() {}
+                            if ui
+                                .checkbox(&mut self.show_live_feed, lbl_live_feed)
+                                .changed()
+                            {}
                             let lbl_studio_mode = self.tr("studio_mode");
-                            if ui.checkbox(&mut self.studio_mode, lbl_studio_mode).changed() {
+                            if ui
+                                .checkbox(&mut self.studio_mode, lbl_studio_mode)
+                                .changed()
+                            {
                                 if !self.studio_mode {
                                     self.program_scene = self.profile.active_scene;
                                 }
                             }
                             let lbl_double = self.tr("double_layout");
-                            if ui.checkbox(&mut self.double_layout, lbl_double).changed()
-                            {}
+                            if ui.checkbox(&mut self.double_layout, lbl_double).changed() {}
                             let lbl_sb = self.tr("soundboard");
-                            if ui.checkbox(&mut self.show_soundboard, lbl_sb).changed()
-                            {}
+                            if ui.checkbox(&mut self.show_soundboard, lbl_sb).changed() {}
                             if ui.button(self.tr("reset_zoom")).clicked() {
                                 self.zoom = 1.0;
                                 ui.close();
@@ -1226,10 +1277,7 @@ impl eframe::App for AdiStudio {
                                 self.show_tutorial = true;
                                 ui.close();
                             }
-                            if ui
-                                .button(self.tr("extras"))
-                                .clicked()
-                            {
+                            if ui.button(self.tr("extras")).clicked() {
                                 self.show_extras = true;
                                 ui.close();
                             }
@@ -1295,7 +1343,11 @@ impl eframe::App for AdiStudio {
                             );
                         }
                     } else {
-                        ui.label(egui::RichText::new(self.tr("offline")).color(DIM).size(12.0));
+                        ui.label(
+                            egui::RichText::new(self.tr("offline"))
+                                .color(DIM)
+                                .size(12.0),
+                        );
                     }
                     if stats.recording {
                         ui.label(
@@ -1313,7 +1365,11 @@ impl eframe::App for AdiStudio {
                             self.show_settings = true;
                         }
                         if self.profile.memory_guard_enabled {
-                            ui.label(egui::RichText::new(memguard::describe(&self.mem_snapshot)).color(DIM).size(11.0));
+                            ui.label(
+                                egui::RichText::new(memguard::describe(&self.mem_snapshot))
+                                    .color(DIM)
+                                    .size(11.0),
+                            );
                         }
                         ui.label(
                             egui::RichText::new(format!(
@@ -1348,29 +1404,37 @@ impl eframe::App for AdiStudio {
             .size_range(224.0..=224.0)
             .resizable(false)
             .show(root_ui, |ui| {
-                let total = ui.available_width();
-                let widths = [0.17, 0.25, 0.27, 0.13, 0.18];
-                ui.horizontal(|ui| {
-                    for (i, frac) in widths.iter().enumerate() {
-                        let w = total * frac - 6.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, 212.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                panel_frame().show(ui, |ui| {
-                                    ui.set_min_height(196.0);
-                                    match i {
-                                        0 => self.dock_scenes(ui),
-                                        1 => self.dock_sources(ui),
-                                        2 => self.dock_mixer(ui),
-                                        3 => self.dock_transitions(ui),
-                                        _ => self.dock_controls(ui, &stats),
-                                    }
-                                });
-                            },
-                        );
-                    }
-                });
+                // Exact rects per dock: allocate_ui_with_layout expanded
+                // to content min-width and pushed Controls off-screen.
+                let area = ui.available_rect_before_wrap();
+                let widths = [0.16f32, 0.24, 0.26, 0.13, 0.21];
+                let usable = (area.width() - 24.0).max(0.0);
+                let mut x = area.min.x;
+                for (i, frac) in widths.iter().enumerate() {
+                    let w = usable * frac;
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(x, area.min.y),
+                        egui::vec2(w, area.height()),
+                    );
+                    x += w + 6.0;
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.set_clip_rect(rect);
+                    panel_frame().show(&mut child, |ui| {
+                        ui.set_min_height(196.0);
+                        ui.set_max_width((w - 16.0).max(0.0));
+                        match i {
+                            0 => self.dock_scenes(ui),
+                            1 => self.dock_sources(ui),
+                            2 => self.dock_mixer(ui),
+                            3 => self.dock_transitions(ui),
+                            _ => self.dock_controls(ui, &stats),
+                        }
+                    });
+                }
             });
 
         // ---------- central ----------
@@ -1505,7 +1569,9 @@ impl eframe::App for AdiStudio {
 impl AdiStudio {
     fn push_undo(&mut self) {
         self.undo_stack.push(self.profile.clone());
-        if self.undo_stack.len() > 50 { self.undo_stack.remove(0); }
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
         self.redo_stack.clear();
     }
     fn undo(&mut self) {
@@ -2426,10 +2492,14 @@ impl AdiStudio {
             "toggle_mute_desktop" => self.profile.desktop_muted = !self.profile.desktop_muted,
             "fill_source" => self.fit_source(true),
             "toggle_source_visible" => {
-                if let Some(s) = self.selected_mut() { s.visible = !s.visible; }
+                if let Some(s) = self.selected_mut() {
+                    s.visible = !s.visible;
+                }
             }
             "toggle_source_lock" => {
-                if let Some(s) = self.selected_mut() { s.locked = !s.locked; }
+                if let Some(s) = self.selected_mut() {
+                    s.locked = !s.locked;
+                }
             }
             "duplicate_source" => self.duplicate_source(),
             "remove_source" => self.delete_source(),
@@ -2441,7 +2511,11 @@ impl AdiStudio {
             "counter_decrement" => self.counter_value -= 1,
             "counter_reset" => self.counter_value = 0,
             "timer_toggle" => {
-                self.timer_started = if self.timer_started.is_some() { None } else { Some(Instant::now()) };
+                self.timer_started = if self.timer_started.is_some() {
+                    None
+                } else {
+                    Some(Instant::now())
+                };
             }
             "soundboard_stop_all" => audio::stop_soundboard(&self.audio_state),
             _ => {}
@@ -2453,12 +2527,26 @@ impl AdiStudio {
         if let Some(action) = self.binding_action.clone() {
             let captured = ctx.input(|i| {
                 for ev in &i.events {
-                    if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
-                        if *key == egui::Key::Escape { return Some(String::new()); }
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if *key == egui::Key::Escape {
+                            return Some(String::new());
+                        }
                         let mut parts = Vec::new();
-                        if modifiers.ctrl { parts.push("Ctrl".to_string()); }
-                        if modifiers.alt { parts.push("Alt".to_string()); }
-                        if modifiers.shift { parts.push("Shift".to_string()); }
+                        if modifiers.ctrl {
+                            parts.push("Ctrl".to_string());
+                        }
+                        if modifiers.alt {
+                            parts.push("Alt".to_string());
+                        }
+                        if modifiers.shift {
+                            parts.push("Shift".to_string());
+                        }
                         parts.push(format!("{key:?}"));
                         return Some(parts.join("+"));
                     }
@@ -2475,27 +2563,50 @@ impl AdiStudio {
         }
         // scene switch Ctrl+1..9 (fixed, like reference)
         let scene = ctx.input(|i| {
-            if !i.modifiers.ctrl { return None; }
-            [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5,
-             egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9]
-                .iter().position(|k| i.key_pressed(*k))
+            if !i.modifiers.ctrl {
+                return None;
+            }
+            [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ]
+            .iter()
+            .position(|k| i.key_pressed(*k))
         });
-        if let Some(idx) = scene { self.switch_scene(idx); }
+        if let Some(idx) = scene {
+            self.switch_scene(idx);
+        }
         // bindable actions
         let mut fired: Vec<String> = Vec::new();
         for (action, binding) in self.profile.hotkeys.clone() {
-            let Some((ctrl, alt, shift, key_name)) = extras::parse_hotkey(&binding) else { continue };
+            let Some((ctrl, alt, shift, key_name)) = extras::parse_hotkey(&binding) else {
+                continue;
+            };
             let pressed = ctx.input(|i| {
-                i.modifiers.ctrl == ctrl && i.modifiers.alt == alt && i.modifiers.shift == shift
-                    && i.events.iter().any(|ev| matches!(ev,
+                i.modifiers.ctrl == ctrl
+                    && i.modifiers.alt == alt
+                    && i.modifiers.shift == shift
+                    && i.events.iter().any(|ev| {
+                        matches!(ev,
                         egui::Event::Key { key, pressed: true, .. }
-                        if format!("{key:?}").to_uppercase() == key_name))
+                        if format!("{key:?}").to_uppercase() == key_name)
+                    })
             });
-            if pressed { fired.push(action); }
+            if pressed {
+                fired.push(action);
+            }
         }
-        for action in fired { self.run_hotkey_action(&action); }
+        for action in fired {
+            self.run_hotkey_action(&action);
+        }
     }
-
 }
 
 fn open_url(url: &str) {
@@ -2634,7 +2745,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.4");
+                    ui.heading("AdiStudio 1.0.5");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -2805,8 +2916,7 @@ impl AdiStudio {
             streaming: stats.streaming,
             recording: stats.recording,
         };
-        self.selftest_checks =
-            diagnostics::run_hardware(facts, &self.profile.record_dir.clone());
+        self.selftest_checks = diagnostics::run_hardware(facts, &self.profile.record_dir.clone());
         let manual = self
             .selftest_checks
             .iter()
@@ -2913,22 +3023,22 @@ impl AdiStudio {
             let st = self.live.state.lock().unwrap();
             (st.events.clone(), st.viewers, st.likes)
         };
-        if events.len() > self.last_event_len {
-            for ev in events.iter().skip(self.last_event_len) {
-                self.live_extras.observe(&ev.kind, &ev.user);
-                if self.profile.tts_enabled
-                    && matches!(ev.kind.as_str(), "gift" | "follow" | "chat")
-                {
-                    if self.tts.is_none() {
-                        self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
-                    }
-                    if let Some(tts) = &self.tts {
-                        tts.speak(&format!("{} {}", ev.user, ev.text));
-                    }
+        // Cursor on monotonic seq: ring caps at 300 so length-based
+        // cursor froze TTS/observe forever once full.
+        for ev in events.iter().filter(|e| e.seq > self.last_event_seq) {
+            self.live_extras.observe(&ev.kind, &ev.user);
+            if self.profile.tts_enabled && matches!(ev.kind.as_str(), "gift" | "follow" | "chat") {
+                if self.tts.is_none() {
+                    self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                }
+                if let Some(tts) = &self.tts {
+                    tts.speak(&format!("{} {}", ev.user, ev.text));
                 }
             }
         }
-        self.last_event_len = events.len();
+        if let Some(last) = events.last() {
+            self.last_event_seq = self.last_event_seq.max(last.seq);
+        }
         let gifts = events.iter().filter(|e| e.kind == "gift").count() as u64;
         extras::set_live_snapshot(extras::LiveSnapshot {
             chat: events
@@ -3012,8 +3122,12 @@ impl AdiStudio {
                     webremote::RemoteAction::SaveReplay => self.save_replay(),
                     webremote::RemoteAction::Transition => self.transition(),
                     webremote::RemoteAction::TogglePauseLive => self.pause_live = !self.pause_live,
-                    webremote::RemoteAction::ToggleStudioMode => self.studio_mode = !self.studio_mode,
-                    webremote::RemoteAction::SoundboardStopAll => audio::stop_soundboard(&self.audio_state),
+                    webremote::RemoteAction::ToggleStudioMode => {
+                        self.studio_mode = !self.studio_mode
+                    }
+                    webremote::RemoteAction::SoundboardStopAll => {
+                        audio::stop_soundboard(&self.audio_state)
+                    }
                     webremote::RemoteAction::CounterIncrement => self.counter_value += 1,
                     webremote::RemoteAction::SoundPad(i) => {
                         if let Some(pad) = self.profile.soundboard.get(i).cloned() {
@@ -5306,7 +5420,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.").size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.4");
+                        ui.heading("AdiStudio 1.0.5");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -5341,27 +5455,57 @@ impl AdiStudio {
 /// theme) when no matching font file exists; never fakes success.
 fn apply_named_font(ctx: &egui::Context, family: &str) -> bool {
     let family = family.trim();
-    if family.is_empty() { apply_theme(ctx); return true; }
+    if family.is_empty() {
+        apply_theme(ctx);
+        return true;
+    }
     let dirs: Vec<PathBuf> = if cfg!(windows) {
-        vec![PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts")]
+        vec![
+            PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()))
+                .join("Fonts"),
+        ]
     } else {
-        vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")]
+        vec![
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+        ]
     };
     let needle = family.to_lowercase().replace(' ', "");
     for dir in dirs {
         let mut stack = vec![dir];
         while let Some(d) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            let Ok(entries) = std::fs::read_dir(&d) else {
+                continue;
+            };
             for e in entries.flatten() {
                 let path = e.path();
-                if path.is_dir() { stack.push(path); continue; }
-                let name = path.file_stem().map(|n| n.to_string_lossy().to_lowercase().replace([' ', '-', '_'], "")).unwrap_or_default();
-                let ext_ok = path.extension().map(|x| ["ttf", "otf"].contains(&x.to_string_lossy().to_lowercase().as_str())).unwrap_or(false);
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path
+                    .file_stem()
+                    .map(|n| {
+                        n.to_string_lossy()
+                            .to_lowercase()
+                            .replace([' ', '-', '_'], "")
+                    })
+                    .unwrap_or_default();
+                let ext_ok = path
+                    .extension()
+                    .map(|x| ["ttf", "otf"].contains(&x.to_string_lossy().to_lowercase().as_str()))
+                    .unwrap_or(false);
                 if ext_ok && name.starts_with(&needle) {
                     if let Ok(bytes) = std::fs::read(&path) {
                         let mut fonts = egui::FontDefinitions::default();
-                        fonts.font_data.insert("user-ui".into(), egui::FontData::from_owned(bytes).into());
-                        fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "user-ui".into());
+                        fonts
+                            .font_data
+                            .insert("user-ui".into(), egui::FontData::from_owned(bytes).into());
+                        fonts
+                            .families
+                            .get_mut(&egui::FontFamily::Proportional)
+                            .unwrap()
+                            .insert(0, "user-ui".into());
                         ctx.set_fonts(fonts);
                         return true;
                     }
@@ -5411,11 +5555,25 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     if args.iter().any(|a| a == "--bench-encode") {
         // Honest encode measurement: software OpenH264 path timing +
         // process RSS. Hardware MF timing is laptop-only (probe lists it).
-        for preset in [OutputPreset::P720_30, OutputPreset::P720_60, OutputPreset::P1080_30, OutputPreset::P1080_60] {
+        for preset in [
+            OutputPreset::P720_30,
+            OutputPreset::P720_60,
+            OutputPreset::P1080_30,
+            OutputPreset::P1080_60,
+        ] {
             let (w, h) = preset.canvas_size(Orientation::Landscape);
-            let mut enc = match encode::Encoders::new(w, h, preset.fps, preset.recommended_video_bitrate_kbps(), 128) {
+            let mut enc = match encode::Encoders::new(
+                w,
+                h,
+                preset.fps,
+                preset.recommended_video_bitrate_kbps(),
+                128,
+            ) {
                 Ok(e) => e,
-                Err(e) => { println!("bench {}: FAIL {e}", preset.short_label()); continue; }
+                Err(e) => {
+                    println!("bench {}: FAIL {e}", preset.short_label());
+                    continue;
+                }
             };
             let mut frame = compose::Frame::solid(w, h, [30, 60, 90, 255]);
             let frames = preset.fps * 2;
@@ -5427,12 +5585,17 @@ fn cli_modes(args: &[String]) -> Option<i32> {
                 for y in 40..120usize {
                     for xx in x..x + 80 {
                         let idx = (y * w as usize + xx) * 4;
-                        frame.rgba[idx] = 220; frame.rgba[idx + 1] = 80; frame.rgba[idx + 2] = 40;
+                        frame.rgba[idx] = 220;
+                        frame.rgba[idx + 1] = 80;
+                        frame.rgba[idx + 2] = 40;
                     }
                 }
                 match enc.encode_video(&frame, (i as u64) * 1000 / preset.fps as u64, i == 0) {
                     Ok(out) => bytes += out.iter().map(|o| o.avcc.len()).sum::<usize>(),
-                    Err(e) => { println!("bench {}: FAIL {e}", preset.short_label()); break; }
+                    Err(e) => {
+                        println!("bench {}: FAIL {e}", preset.short_label());
+                        break;
+                    }
                 }
             }
             let secs = t0.elapsed().as_secs_f64();

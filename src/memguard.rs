@@ -25,7 +25,11 @@ impl MemSnapshot {
         self.available_bytes as f32 / self.total_bytes as f32
     }
     pub fn level(&self) -> GuardLevel {
-        level_for(self.available_bytes, self.available_ratio(), self.process_rss_bytes)
+        level_for(
+            self.available_bytes,
+            self.available_ratio(),
+            self.process_rss_bytes,
+        )
     }
 }
 
@@ -35,7 +39,8 @@ pub fn level_for(available_bytes: u64, available_ratio: f32, process_rss_bytes: 
     const MB: u64 = 1024 * 1024;
     if available_bytes < 512 * MB || available_ratio < 0.08 || process_rss_bytes > 1536 * MB {
         GuardLevel::Eco
-    } else if available_bytes < 1536 * MB || available_ratio < 0.20 || process_rss_bytes > 900 * MB {
+    } else if available_bytes < 1536 * MB || available_ratio < 0.20 || process_rss_bytes > 900 * MB
+    {
         GuardLevel::Reduced
     } else {
         GuardLevel::Normal
@@ -110,7 +115,11 @@ pub fn snapshot() -> MemSnapshot {
                     .map(|l| parse_kb(l.trim_start_matches("VmRSS:")))
             })
             .unwrap_or(0);
-        MemSnapshot { total_bytes: total, available_bytes: avail, process_rss_bytes: rss }
+        MemSnapshot {
+            total_bytes: total,
+            available_bytes: avail,
+            process_rss_bytes: rss,
+        }
     }
     #[cfg(windows)]
     {
@@ -155,7 +164,11 @@ fn windows_snapshot() -> MemSnapshot {
             0
         }
     };
-    MemSnapshot { total_bytes: total, available_bytes: avail, process_rss_bytes: rss }
+    MemSnapshot {
+        total_bytes: total,
+        available_bytes: avail,
+        process_rss_bytes: rss,
+    }
 }
 
 pub fn describe(s: &MemSnapshot) -> String {

@@ -108,11 +108,11 @@ mod win {
         _opt: f32,
     ) -> isize {
         match opcode {
-            1 => 2400,       // audioMasterVersion -> VST 2.4
-            15 => 48000,     // audioMasterGetSampleRate
-            16 => 512,       // audioMasterGetBlockSize
-            6 => 0,          // audioMasterGetTime (no transport)
-            36 => 1,         // audioMasterCanDo: accept
+            1 => 2400,   // audioMasterVersion -> VST 2.4
+            15 => 48000, // audioMasterGetSampleRate
+            16 => 512,   // audioMasterGetBlockSize
+            6 => 0,      // audioMasterGetTime (no transport)
+            36 => 1,     // audioMasterCanDo: accept
             _ => 0,
         }
     }
@@ -150,8 +150,7 @@ mod win {
             let main_proc = GetProcAddress(lib, PCSTR(b"VSTPluginMain\0".as_ptr()))
                 .or_else(|| GetProcAddress(lib, PCSTR(b"main\0".as_ptr())))
                 .ok_or("plug-in has no VSTPluginMain export (not a VST2 plug-in?)")?;
-            type PluginMain =
-                unsafe extern "C" fn(AudioMasterCallback) -> *mut AEffect;
+            type PluginMain = unsafe extern "C" fn(AudioMasterCallback) -> *mut AEffect;
             let plugin_main: PluginMain = std::mem::transmute(main_proc);
             let effect = plugin_main(audio_master);
             if effect.is_null() {
@@ -160,9 +159,7 @@ mod win {
             if (*effect).magic != i32::from_be_bytes(*b"VstP") {
                 return Err("plug-in AEffect magic mismatch (not VST2)".into());
             }
-            let dispatcher = (*effect)
-                .dispatcher
-                .ok_or("plug-in has no dispatcher")?;
+            let dispatcher = (*effect).dispatcher.ok_or("plug-in has no dispatcher")?;
             let mut name_buf = [0u8; 64];
             dispatcher(
                 effect,
@@ -194,8 +191,22 @@ mod win {
                 dispatcher(effect, EFF_GET_VST_VERSION, 0, 0, std::ptr::null_mut(), 0.0)
             );
             dispatcher(effect, EFF_OPEN, 0, 0, std::ptr::null_mut(), 0.0);
-            dispatcher(effect, EFF_SET_SAMPLE_RATE, 0, 0, std::ptr::null_mut(), 48000.0);
-            dispatcher(effect, EFF_SET_BLOCK_SIZE, 0, 512, std::ptr::null_mut(), 0.0);
+            dispatcher(
+                effect,
+                EFF_SET_SAMPLE_RATE,
+                0,
+                0,
+                std::ptr::null_mut(),
+                48000.0,
+            );
+            dispatcher(
+                effect,
+                EFF_SET_BLOCK_SIZE,
+                0,
+                512,
+                std::ptr::null_mut(),
+                0.0,
+            );
             dispatcher(effect, EFF_MAINS_CHANGED, 0, 1, std::ptr::null_mut(), 0.0);
             let _ = dispatcher(
                 effect,
@@ -234,7 +245,9 @@ mod win {
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    eprintln!("VST host: editor window unavailable ({e}); audio continues without editor");
+                    eprintln!(
+                        "VST host: editor window unavailable ({e}); audio continues without editor"
+                    );
                     None
                 }
             };
@@ -248,14 +261,7 @@ mod win {
                 0.0,
             );
             if let Some(hwnd) = hwnd {
-                dispatcher(
-                    effect,
-                    EFF_EDIT_OPEN,
-                    0,
-                    0,
-                    hwnd.0 as *mut c_void,
-                    0.0,
-                );
+                dispatcher(effect, EFF_EDIT_OPEN, 0, 0, hwnd.0 as *mut c_void, 0.0);
             }
             eprintln!("VST host: editor open; streaming PCM to AdiStudio");
 
@@ -271,10 +277,8 @@ mod win {
             const BLOCK: usize = 512;
             let mut in_bufs: Vec<Vec<f32>> = (0..num_in.max(1)).map(|_| vec![0.0; BLOCK]).collect();
             let mut out_bufs: Vec<Vec<f32>> = (0..num_out).map(|_| vec![0.0; BLOCK]).collect();
-            let mut in_ptrs: Vec<*mut f32> =
-                in_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
-            let mut out_ptrs: Vec<*mut f32> =
-                out_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+            let mut in_ptrs: Vec<*mut f32> = in_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
+            let mut out_ptrs: Vec<*mut f32> = out_bufs.iter_mut().map(|b| b.as_mut_ptr()).collect();
             let stdout = std::io::stdout();
             let mut sink = stdout.lock();
             let start = std::time::Instant::now();

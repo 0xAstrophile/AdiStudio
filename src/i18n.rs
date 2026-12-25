@@ -10,7 +10,11 @@ pub enum Lang {
 
 impl Lang {
     pub fn from_id(id: bool) -> Self {
-        if id { Lang::Id } else { Lang::En }
+        if id {
+            Lang::Id
+        } else {
+            Lang::En
+        }
     }
 }
 
@@ -25,8 +29,16 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("tools", "Tools", "Alat"),
     ("help", "Help", "Bantuan"),
     ("save_profile", "Save Profile", "Simpan Profil"),
-    ("export_profile", "Export Profile Backup...", "Ekspor cadangan profil..."),
-    ("import_profile", "Import Profile Backup...", "Impor cadangan profil..."),
+    (
+        "export_profile",
+        "Export Profile Backup...",
+        "Ekspor cadangan profil...",
+    ),
+    (
+        "import_profile",
+        "Import Profile Backup...",
+        "Impor cadangan profil...",
+    ),
     ("exit", "Exit", "Keluar"),
     ("add_scene", "Add Scene", "Tambah Scene"),
     ("duplicate_scene", "Duplicate Scene", "Duplikat Scene"),
@@ -40,17 +52,33 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("reset_zoom", "Reset Zoom", "Atur Ulang Zoom"),
     ("double_layout", "Double Layout", "Tata Letak Ganda"),
     ("soundboard", "Soundboard", "Soundboard"),
-    ("self_test", "Self-Test / Diagnostics", "Tes Mandiri / Diagnostik"),
+    (
+        "self_test",
+        "Self-Test / Diagnostics",
+        "Tes Mandiri / Diagnostik",
+    ),
     ("hardware_probe", "Hardware Probe", "Cek Perangkat Keras"),
-    ("open_recordings", "Open Recordings Folder", "Buka Folder Rekaman"),
+    (
+        "open_recordings",
+        "Open Recordings Folder",
+        "Buka Folder Rekaman",
+    ),
     ("refresh_devices", "Refresh Devices", "Segarkan perangkat"),
     ("viewer_wishes", "Viewer Wishes", "Viewer Wishes"),
     ("goody_bag", "Goody Bag (Local)", "Goody Bag (Lokal)"),
     ("live_summary", "LIVE Summary", "Ringkasan LIVE"),
     ("tutorial", "Tutorial", "Tutorial"),
-    ("extras", "Extras: Remote / Plugins / Cast / Guest", "Ekstra: Remote / Plugin / Cast / Tamu"),
+    (
+        "extras",
+        "Extras: Remote / Plugins / Cast / Guest",
+        "Ekstra: Remote / Plugin / Cast / Tamu",
+    ),
     ("save_replay", "Save Replay Clip", "Simpan Klip Replay"),
-    ("welcome_lang_scale", "Welcome / Language / UI Scale", "Selamat Datang / Bahasa / Skala UI"),
+    (
+        "welcome_lang_scale",
+        "Welcome / Language / UI Scale",
+        "Selamat Datang / Bahasa / Skala UI",
+    ),
     ("shortcuts", "Keyboard Shortcuts", "Pintasan Keyboard"),
     ("about", "About AdiStudio", "Tentang AdiStudio"),
     ("ready", "Ready", "Siap"),
@@ -82,7 +110,11 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("properties", "Properties", "Properti"),
     ("filters", "Filters", "Filter"),
     ("check_updates", "Check for Updates", "Cek Pembaruan"),
-    ("download_install_update", "Download & Install Update", "Unduh & Pasang Pembaruan"),
+    (
+        "download_install_update",
+        "Download & Install Update",
+        "Unduh & Pasang Pembaruan",
+    ),
     ("skip_version", "Skip this version", "Lewati versi ini"),
     ("memory_guard", "Memory Guard", "Penjaga Memori"),
     ("search_sources", "Search sources...", "Cari sumber..."),
@@ -102,10 +134,22 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ("extension_hub", "Extension Hub", "Extension Hub"),
     ("camera_devices", "Camera & Devices", "Kamera & Perangkat"),
     ("engine_updates", "Engine & Updates", "Engine dan pembaruan"),
-    ("auto_scene", "Auto-Scene Switcher...", "Ganti scene otomatis..."),
-    ("remote_api", "Remote Control API...", "API kendali jarak jauh..."),
+    (
+        "auto_scene",
+        "Auto-Scene Switcher...",
+        "Ganti scene otomatis...",
+    ),
+    (
+        "remote_api",
+        "Remote Control API...",
+        "API kendali jarak jauh...",
+    ),
     ("plugins_manager", "Plugins Manager...", "Kelola plugin..."),
-    ("live_diagnostics", "LIVE Diagnostics...", "Diagnostik LIVE..."),
+    (
+        "live_diagnostics",
+        "LIVE Diagnostics...",
+        "Diagnostik LIVE...",
+    ),
 ];
 
 pub fn t(lang: Lang, key: &str) -> &'static str {
@@ -139,7 +183,14 @@ mod tests {
     }
     #[test]
     fn core_labels_actually_translated() {
-        for k in ["file", "settings", "updates", "close", "start_streaming", "memory_guard"] {
+        for k in [
+            "file",
+            "settings",
+            "updates",
+            "close",
+            "start_streaming",
+            "memory_guard",
+        ] {
             assert_ne!(t(Lang::En, k), t(Lang::Id, k), "{k} not translated");
         }
     }

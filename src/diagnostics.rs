@@ -333,7 +333,12 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
         ),
     ));
     for item in ACCOUNT_ITEMS {
-        out.push(check(a, item, Status::Manual, "tick in Self-Test after testing on this laptop/account".into()));
+        out.push(check(
+            a,
+            item,
+            Status::Manual,
+            "tick in Self-Test after testing on this laptop/account".into(),
+        ));
     }
     out
 }
@@ -422,8 +427,10 @@ fn windows_ram_mb() -> f64 {
         let Ok(lib) = LoadLibraryA(windows::core::PCSTR(b"psapi.dll\0".as_ptr())) else {
             return 0.0;
         };
-        let Some(proc_) = GetProcAddress(lib, windows::core::PCSTR(b"GetProcessMemoryInfo\0".as_ptr()))
-        else {
+        let Some(proc_) = GetProcAddress(
+            lib,
+            windows::core::PCSTR(b"GetProcessMemoryInfo\0".as_ptr()),
+        ) else {
             return 0.0;
         };
         let f: unsafe extern "system" fn(
@@ -518,12 +525,7 @@ pub fn report_text(checks: &[Check], manual_done: &[bool]) -> String {
             }
             manual_idx += 1;
         }
-        s.push_str(&format!(
-            "{}  {} - {}\n",
-            status.label(),
-            c.name,
-            c.detail
-        ));
+        s.push_str(&format!("{}  {} - {}\n", status.label(), c.name, c.detail));
     }
     redact(&s)
 }
