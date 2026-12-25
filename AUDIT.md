@@ -772,3 +772,75 @@ decrypt roundtrip + wrong-key failure, SQLite fixtures
 sqlite3), column-name parse. cargo test: 79 passed, 0 failed,
 4 ignored. Real QR scan and real browser import still need proof on
 Ximena's laptop/account. Bar 100% NOT reached.
+
+## 1.0.7 — exactness phase: Extension Hub / phone popups / Live Feed settings / diagnostics (2026-12-26)
+
+Method: GAP_TABLE.md (every reference menu/dialog/setting/flow vs
+AdiStudio, exact/close/different/missing/unproven) from
+REFERENCE_DISSECTION + REFERENCE_INVENTORY + BINARY_AUDIT + current
+source. Clean-room only; no code/assets copied, reference binary not
+run, extracted material stays local audit.
+
+Implemented + server-proven:
+- Top quick bar like reference: Camera & Devices / Audio / LIVE
+  Widgets / Remote / Extension Hub / Tutorial / Docs (all wired).
+- Extension Hub separate dialog: 9 components with real detected
+  status (bundled scrcpy presence, camera count, embedded YuNet,
+  browser engine, plugin count, AirPlay receiver + Bonjour,
+  virtual camera), open/manage actions, refresh. Pure status logic
+  unit-tested (extension_components_status_from_facts).
+- Camera & Devices separate dialog: camera/capture-card list with
+  Add as Source + Refresh, five phone entries.
+- Five separate phone popups: Android USB, Android Wi-Fi (IP:port),
+  Direct USB Webcam Android 14+ (scrcpy --video-source=camera,
+  lens front/back, rotation 0/90/180/270, phone mic; pure arg
+  builder unit-tested), iPhone USB (honest proprietary limit +
+  Add Mobile Cast RTMP source), iPhone AirPlay (Bonjour Service
+  check via sc query parse unit-tested + Re-check, Start launches
+  user-installed receiver only, Disconnect/Putuskan kills exactly
+  the launched child process).
+- Live Feed: header V/L/G counts, All/Chat/Gifts/Activity filter
+  (predicate unit-tested, persisted), show-join toggle, event text
+  size, chat hint "Say something..." / "Katakan sesuatu...".
+- Live Feed Settings / LIVE Widgets dialog: filter, widgets
+  toggles, chatbox message limit, per-event alert sound (gift/
+  follow built-in pad into mix + Test), custom CSS field stored in
+  profile, TTS toggle + blocked-users list (enforced in tick,
+  unit-tested), pop-out always-on-top/opacity/click-through/
+  pinned join bar (persisted profile fields, serde defaults so old
+  profiles load).
+- LIVE Diagnostics sample ring: 1 sample/sec, 20 recent + 360
+  minute snapshots kept in memory, table in Self-Test window,
+  included in exported report; CPU/GPU unread shown "-" never fake
+  0% (status bar too). Ring caps unit-tested.
+- Profile fields +12 (live_feed_*, alert_sound_*, alert_custom_css,
+  tts_blocked_users, popout_*, pin_join_bar, chatbox_message_limit).
+
+Tests/build: cargo test 83 passed, 0 failed, 4 ignored (79 before
++ 4 new exactness tests). MSVC static-CRT release build via
+cargo-xwin (PE32+ GUI x64, no VCRUNTIME/MSVCP/api-ms-win-crt
+imports in strings check), version 1.0.7 everywhere. NSIS per-user
+installer with logo: app/AdiStudio-Setup.exe 18,175,572 bytes,
+SHA256 5b9e04e97a6a509cd854554ea8fffd7be29da2dfb51df6e1e9b0b330d80dba2c.
+Wine screenshots personally inspected, no tofu/overlap:
+screenshots/main-107.png (quick bar, filter, Say something...,
+CPU - GPU -), hub-107.png, camera-devices-107.png,
+phone-airplay-107.png (Bonjour honest status under Wine),
+livefeed-settings-107.png. Minor pre-existing: second Scenes
+template button truncated at this window width; Wine has no
+camera/scrcpy next to the exe so Hub honestly shows amber there
+(installed build bundles scrcpy).
+
+Still different / unproven (honest, GAP_TABLE.md): Boost in-app
+purchase, Viewer Wishes official gift bar, multi-guest platform
+invite, signing-protected writes, iPhone USB proprietary, AirPlay
+receiver not bundled (GPL), detached Studio Preview, host notices
+modal vs floating, dialog bodies partly English-only, default
+1280x720|30 vs reference 1920x1080|60 (preset exists). All
+laptop/account verification still pending: install/RAM/CPU, WGC/
+camera/WASAPI, QR + automatic Brave login, real LIVE
+chat/gift/alert/wishes/goal/pause/dual, phone cast physical
+(Android webcam lens/rotation/mic, AirPlay + Bonjour on her PC),
+virtual camera, MF hardware encode 1080p60 realtime, Self-Test
+report from her laptop. Bar 100% NOT reached; do not claim/notify
+100%. Not published/pushed in this pass (parent handles approval).

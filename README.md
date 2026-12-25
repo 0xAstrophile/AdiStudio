@@ -29,9 +29,23 @@ with the system Microsoft Edge in an isolated module (see below).
   dropped-frame and duration status. **Pause LIVE (local)** mutes audio
   and shows a pause screen without disconnecting.
 - **Live Feed panel** — chat, gifts, follows, likes and viewer counts
-  from your own LIVE, chat input, Alert Box overlay in the program
-  output, Viewer Wishes, plus stream health and an always-on-top
-  pop-out window.
+  from your own LIVE, All/Chat/Gifts/Activity filter, chat input
+  ("Say something..."), Alert Box overlay in the program output with
+  per-event alert sounds and custom CSS, Viewer Wishes, TTS with
+  blocked-users list, plus stream health and a pop-out window
+  (always-on-top pin, opacity, click-through, pinned join bar).
+- **Extension Hub + Camera & Devices (1.0.7)** — top quick bar
+  (Camera & Devices, Audio, LIVE Widgets, Remote, Extension Hub,
+  Tutorial, Docs); Extension Hub shows real component status
+  (bundled scrcpy, cameras, Face AR model, browser engine, plugins,
+  AirPlay receiver/Bonjour, virtual camera); Camera & Devices lists
+  cameras/capture cards and opens five separate phone popups:
+  Android USB, Android Wi-Fi, Direct USB Webcam (Android 14+,
+  lens/rotation/phone mic), iPhone USB (honest proprietary limit +
+  Mobile Cast RTMP alternative), iPhone AirPlay (Bonjour check +
+  Disconnect). LIVE Diagnostics keeps 20 recent samples + 360
+  minute snapshots (CPU/GPU shown as "-" when unread, never fake
+  0%) and includes them in the Self-Test report export.
 - **Sign In / Account / Manage Broadcast / Boost** — Login Otomatis
   dari Browser (imports your own TikTok session from your own
   Edge/Chrome/Brave/Firefox profile on this PC after explicit

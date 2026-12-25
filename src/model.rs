@@ -636,7 +636,42 @@ pub struct Profile {
     pub hotkeys: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub auto_adapt_enabled: bool,
+    /// Live Feed event filter: all | chat | gifts | activity
+    #[serde(default = "default_live_feed_filter")]
+    pub live_feed_filter: String,
+    /// Live Feed event text size in px
+    #[serde(default = "default_live_feed_font_px")]
+    pub live_feed_font_px: f32,
+    #[serde(default = "default_true")]
+    pub live_feed_show_join: bool,
+    /// Built-in soundboard pad played on gift ("" = off)
+    #[serde(default)]
+    pub alert_sound_gift: String,
+    /// Built-in soundboard pad played on follow ("" = off)
+    #[serde(default)]
+    pub alert_sound_follow: String,
+    /// Custom CSS for Alert Box / Chatbox overlays (subset, stored only)
+    #[serde(default)]
+    pub alert_custom_css: String,
+    /// Comma-separated usernames TTS must never read aloud
+    #[serde(default)]
+    pub tts_blocked_users: String,
+    /// Live Feed pop-out window options
+    #[serde(default = "default_popout_opacity")]
+    pub popout_opacity: f32,
+    #[serde(default = "default_true")]
+    pub popout_always_on_top: bool,
+    #[serde(default)]
+    pub popout_click_through: bool,
+    #[serde(default)]
+    pub pin_join_bar: bool,
+    #[serde(default = "default_chatbox_message_limit")]
+    pub chatbox_message_limit: u32,
 }
+pub fn default_live_feed_filter() -> String { "all".into() }
+pub fn default_live_feed_font_px() -> f32 { 11.5 }
+pub fn default_popout_opacity() -> f32 { 1.0 }
+pub fn default_chatbox_message_limit() -> u32 { 30 }
 pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
     crate::extras::default_hotkey_map()
 }
@@ -712,6 +747,18 @@ impl Default for Profile {
             ui_font_family: String::new(),
             hotkeys: default_hotkeys(),
             auto_adapt_enabled: false,
+            live_feed_filter: default_live_feed_filter(),
+            live_feed_font_px: default_live_feed_font_px(),
+            live_feed_show_join: true,
+            alert_sound_gift: String::new(),
+            alert_sound_follow: String::new(),
+            alert_custom_css: String::new(),
+            tts_blocked_users: String::new(),
+            popout_opacity: default_popout_opacity(),
+            popout_always_on_top: true,
+            popout_click_through: false,
+            pin_join_bar: false,
+            chatbox_message_limit: default_chatbox_message_limit(),
         };
         let mut main = Scene {
             name: "Main".into(),

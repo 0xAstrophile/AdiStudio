@@ -2211,6 +2211,7 @@ pub fn import_collection(path: &str, next_id: &mut u64) -> Result<(Vec<Scene>, S
 pub enum CastKind {
     AndroidUsb,
     AndroidWifi,
+    AndroidUsbWebcam,
     IphoneUsb,
     IphoneAirPlay,
 }
@@ -2219,6 +2220,7 @@ impl CastKind {
         match self {
             CastKind::AndroidUsb => "Android USB (scrcpy)",
             CastKind::AndroidWifi => "Android Wi-Fi (scrcpy)",
+            CastKind::AndroidUsbWebcam => "Direct USB Webcam (Android 14+)",
             CastKind::IphoneUsb => "iPhone USB",
             CastKind::IphoneAirPlay => "iPhone AirPlay",
         }
@@ -2297,36 +2299,200 @@ pub fn airplay_receiver_available() -> Option<String> {
     find_binary(&["uxplay", "rpiplay"])
 }
 
-/// Launch phone cast. scrcpy (Apache-2.0) opens its own window which
-/// AdiStudio then captures as a Window/Game source; audio forwards
-/// through scrcpy to the desktop output. Returns guidance text.
-pub fn launch_cast(kind: CastKind, wifi_addr: &str) -> Result<String, String> {
+/// Options for the Direct USB Webcam popup (scrcpy camera source).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CastOptions {
+    pub camera_back: bool,
+    pub rotation: u32, // 0/90/180/270
+    pub mic: bool,
+}
+impl Default for CastOptions {
+    fn default() -> Self {
+        Self { camera_back: true, rotation: 0, mic: false }
+    }
+}
+
+/// Pure scrcpy argument builder (unit-tested; no process spawned).
+pub fn cast_args(kind: CastKind, wifi_addr: &str, opts: CastOptions) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = vec![
+        "--window-title".into(),
+        "AdiStudio Phone Cast".into(),
+        "--stay-awake".into(),
+    ];
     match kind {
-        CastKind::AndroidUsb | CastKind::AndroidWifi => {
-            let scrcpy = scrcpy_available().ok_or(
-                "scrcpy not found. Install scrcpy (Apache-2.0, github.com/Genymobile/scrcpy) \
-                 or place scrcpy.exe next to AdiStudio, enable USB debugging on the phone, then retry.",
-            )?;
-            let mut cmd = std::process::Command::new(&scrcpy);
-            cmd.args([
-                "--window-title",
-                "AdiStudio Phone Cast",
-                "--audio-source=output",
-                "--stay-awake",
-            ]);
-            if kind == CastKind::AndroidWifi {
-                if wifi_addr.trim().is_empty() {
-                    return Err("Enter the phone IP:port for Wi-Fi cast (adb tcpip first)".into());
-                }
-                cmd.arg(format!("--tcpip={}", wifi_addr.trim()));
+        CastKind::AndroidUsb => {
+            args.push("--audio-source=output".into());
+        }
+        CastKind::AndroidWifi => {
+            if wifi_addr.trim().is_empty() {
+                return Err("Enter the phone IP:port for Wi-Fi cast (adb tcpip first)".into());
             }
-            cmd.spawn()
+            args.push("--audio-source=output".into());
+            args.push(format!("--tcpip={}", wifi_addr.trim()));
+        }
+        CastKind::AndroidUsbWebcam => {
+            // scrcpy camera source (Android 14+): phone acts as webcam.
+            args.push("--video-source=camera".into());
+            args.push(format!(
+                "--camera-facing={}",
+                if opts.camera_back { "back" } else { "front" }
+            ));
+            if opts.rotation % 360 != 0 {
+                args.push(format!("--orientation={}", opts.rotation % 360));
+            }
+            if opts.mic {
+                args.push("--audio-source=mic".into());
+            } else {
+                args.push("--no-audio".into());
+            }
+        }
+        CastKind::IphoneAirPlay | CastKind::IphoneUsb => {
+            return Err("not a scrcpy cast kind".into());
+        }
+    }
+    Ok(args)
+}
+
+/// Parse `sc query "Bonjour Service"` output (pure, unit-tested).
+pub fn parse_bonjour_sc_query(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.to_ascii_uppercase();
+        l.contains("STATE") && l.contains("RUNNING")
+    })
+}
+
+/// Bonjour is required for AirPlay discovery on Windows. Returns
+/// (running, human status). Never installs anything.
+pub fn bonjour_status() -> (bool, String) {
+    #[cfg(windows)]
+    {
+        match std::process::Command::new("sc")
+            .args(["query", "Bonjour Service"])
+            .output()
+        {
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if parse_bonjour_sc_query(&text) {
+                    (true, "Bonjour Service is running.".into())
+                } else if text.contains("1060") || text.to_ascii_lowercase().contains("does not exist") {
+                    (false, "Bonjour Service is not installed. Install Apple Bonjour (comes with iTunes / Bonjour Print Services), then retry AirPlay.".into())
+                } else {
+                    (false, "Bonjour Service is installed but not running. Start it in Windows Services, then retry AirPlay.".into())
+                }
+            }
+            Err(e) => (false, format!("Could not check Bonjour Service: {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        (false, "Bonjour check is Windows-only; on this OS use your system mDNS/Avahi service for AirPlay discovery.".into())
+    }
+}
+
+/// Live Feed filter predicate: all | chat | gifts | activity.
+pub fn live_feed_filter_matches(filter: &str, kind: &str, show_join: bool) -> bool {
+    if kind == "join" && !show_join {
+        return false;
+    }
+    match filter {
+        "chat" => kind == "chat",
+        "gifts" => kind == "gift",
+        "activity" => matches!(kind, "follow" | "join" | "like" | "share" | "system"),
+        _ => true, // "all" and unknown values show everything
+    }
+}
+
+/// TTS banned-words/users list: comma-separated, case-insensitive.
+pub fn tts_user_blocked(blocked_csv: &str, user: &str) -> bool {
+    let user = user.trim().to_ascii_lowercase();
+    !user.is_empty()
+        && blocked_csv
+            .split(',')
+            .any(|b| b.trim().to_ascii_lowercase() == user)
+}
+
+/// Extension Hub component status (pure from detected facts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionComponent {
+    pub name: &'static str,
+    pub status: String,
+    pub ready: bool,
+}
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ExtensionFacts {
+    pub scrcpy: bool,
+    pub cameras: usize,
+    pub face_model: bool,
+    pub browser_engine: bool,
+    pub plugins: usize,
+    pub airplay_receiver: bool,
+    pub bonjour: bool,
+    pub virtual_camera: bool,
+}
+pub fn extension_components(f: ExtensionFacts) -> Vec<ExtensionComponent> {
+    let c = |name, ready, status: String| ExtensionComponent { name, ready, status };
+    vec![
+        c("Mobile Casting (Android USB/Wi-Fi)", f.scrcpy,
+          if f.scrcpy { "Bundled scrcpy ready. No restart needed.".into() }
+          else { "Bundled scrcpy missing; reinstall AdiStudio or install scrcpy yourself.".into() }),
+        c("Direct USB Webcam (Android 14+)", f.scrcpy,
+          if f.scrcpy { "Uses bundled scrcpy camera source.".into() }
+          else { "Needs scrcpy (see Mobile Casting).".into() }),
+        c("iPhone AirPlay", f.airplay_receiver && f.bonjour,
+          match (f.airplay_receiver, f.bonjour) {
+              (true, true) => "Receiver + Bonjour ready.".into(),
+              (true, false) => "Receiver found; Bonjour not running (needed for discovery).".into(),
+              (false, _) => "No receiver installed. AirPlay receivers are GPL and cannot be bundled; install UxPlay yourself.".into(),
+          }),
+        c("Camera / Capture Card Support", f.cameras > 0,
+          format!("{} camera/capture device(s) detected.", f.cameras)),
+        c("Face AR Pack (YuNet)", f.face_model,
+          if f.face_model { "Bundled YuNet model ready.".into() }
+          else { "Face model missing from install; reinstall AdiStudio.".into() }),
+        c("Viewer Wishes", true,
+          "Local standings from real gifts + official panel handoff. No official gift-bar endpoint exists.".into()),
+        c("Browser Source Engine", f.browser_engine,
+          if f.browser_engine { "System Edge/Chrome found for Browser Source.".into() }
+          else { "No Edge/Chrome found; Browser Source needs one installed.".into() }),
+        c("Plugins", true,
+          format!("{} local plugin(s) installed (sandboxed).", f.plugins)),
+        c("Virtual Camera (Windows 11)", f.virtual_camera,
+          if f.virtual_camera { "Enabled in Controls.".into() }
+          else { "Off. Start it from Controls (Windows 11).".into() }),
+    ]
+}
+
+/// Launch phone cast and return the child so the UI can offer a real
+/// Disconnect (Putuskan) that stops exactly this process.
+/// scrcpy (Apache-2.0) opens its own window which AdiStudio then
+/// captures as a Window/Game source.
+pub fn launch_cast_child(
+    kind: CastKind,
+    wifi_addr: &str,
+    opts: CastOptions,
+) -> Result<(std::process::Child, String), String> {
+    match kind {
+        CastKind::AndroidUsb | CastKind::AndroidWifi | CastKind::AndroidUsbWebcam => {
+            let scrcpy = scrcpy_available().ok_or(
+                "scrcpy not found. Reinstall AdiStudio (scrcpy is bundled) or install \
+                 scrcpy (Apache-2.0, github.com/Genymobile/scrcpy), enable USB \
+                 debugging on the phone, then retry.",
+            )?;
+            let args = cast_args(kind, wifi_addr, opts)?;
+            let child = std::process::Command::new(&scrcpy)
+                .args(&args)
+                .spawn()
                 .map_err(|e| format!("scrcpy launch failed: {e}"))?;
-            Ok(
+            Ok((
+                child,
                 "scrcpy window opened. Add it as Window Capture / Game Capture source; \
-                phone audio plays to desktop output and is captured by Desktop Audio."
+                 phone audio plays to desktop output and is captured by Desktop Audio."
                     .into(),
-            )
+            ))
         }
         CastKind::IphoneAirPlay => {
             let rx = airplay_receiver_available().ok_or(
@@ -2334,15 +2500,16 @@ pub fn launch_cast(kind: CastKind, wifi_addr: &str) -> Result<String, String> {
                  cannot be bundled into AdiStudio; install UxPlay yourself, then retry. \
                  Or use Mobile Cast RTMP from a phone app.",
             )?;
-            std::process::Command::new(&rx)
+            let child = std::process::Command::new(&rx)
                 .args(["-n", "AdiStudio"])
                 .spawn()
                 .map_err(|e| format!("AirPlay receiver launch failed: {e}"))?;
-            Ok(
+            Ok((
+                child,
                 "AirPlay receiver started as 'AdiStudio'. On iPhone: Control Center > \
-                Screen Mirroring > AdiStudio. Capture its window as a source."
+                 Screen Mirroring > AdiStudio. Capture its window as a source."
                     .into(),
-            )
+            ))
         }
         CastKind::IphoneUsb => Err(
             "iPhone USB mirroring needs Apple's proprietary usbmux/QuickTime protocol; \
@@ -2350,6 +2517,10 @@ pub fn launch_cast(kind: CastKind, wifi_addr: &str) -> Result<String, String> {
                 .into(),
         ),
     }
+}
+
+pub fn launch_cast(kind: CastKind, wifi_addr: &str) -> Result<String, String> {
+    launch_cast_child(kind, wifi_addr, CastOptions::default()).map(|(_, msg)| msg)
 }
 
 // ================= Multi-guest + YouTube double =================
@@ -3541,5 +3712,74 @@ mod hotkey_tests {
             Some((false, false, false, "DELETE".into()))
         );
         assert_eq!(parse_hotkey(""), None);
+    }
+}
+
+#[cfg(test)]
+mod exactness_tests {
+    use super::*;
+
+    #[test]
+    fn cast_args_usb_wifi_webcam() {
+        let usb = cast_args(CastKind::AndroidUsb, "", CastOptions::default()).unwrap();
+        assert!(usb.iter().any(|a| a == "--audio-source=output"));
+        assert!(cast_args(CastKind::AndroidWifi, "  ", CastOptions::default()).is_err());
+        let wifi = cast_args(CastKind::AndroidWifi, "192.168.1.5:5555", CastOptions::default()).unwrap();
+        assert!(wifi.iter().any(|a| a == "--tcpip=192.168.1.5:5555"));
+        let cam = cast_args(
+            CastKind::AndroidUsbWebcam,
+            "",
+            CastOptions { camera_back: false, rotation: 90, mic: true },
+        )
+        .unwrap();
+        assert!(cam.iter().any(|a| a == "--video-source=camera"));
+        assert!(cam.iter().any(|a| a == "--camera-facing=front"));
+        assert!(cam.iter().any(|a| a == "--orientation=90"));
+        assert!(cam.iter().any(|a| a == "--audio-source=mic"));
+        let cam2 = cast_args(CastKind::AndroidUsbWebcam, "", CastOptions::default()).unwrap();
+        assert!(cam2.iter().any(|a| a == "--camera-facing=back"));
+        assert!(cam2.iter().any(|a| a == "--no-audio"));
+        assert!(!cam2.iter().any(|a| a.starts_with("--orientation")));
+        assert!(cast_args(CastKind::IphoneUsb, "", CastOptions::default()).is_err());
+    }
+
+    #[test]
+    fn bonjour_parse_and_live_feed_filter_and_tts_blocked() {
+        assert!(parse_bonjour_sc_query("STATE              : 4  RUNNING"));
+        assert!(!parse_bonjour_sc_query("STATE              : 1  STOPPED"));
+        assert!(!parse_bonjour_sc_query(""));
+        assert!(live_feed_filter_matches("all", "gift", true));
+        assert!(!live_feed_filter_matches("chat", "gift", true));
+        assert!(live_feed_filter_matches("gifts", "gift", true));
+        assert!(live_feed_filter_matches("activity", "follow", true));
+        assert!(!live_feed_filter_matches("activity", "chat", true));
+        assert!(!live_feed_filter_matches("all", "join", false));
+        assert!(tts_user_blocked("spammer, Bot99", "bot99"));
+        assert!(!tts_user_blocked("spammer", "viewer"));
+        assert!(!tts_user_blocked("", "viewer"));
+    }
+
+    #[test]
+    fn extension_components_status_from_facts() {
+        let none = extension_components(ExtensionFacts::default());
+        assert_eq!(none.len(), 9);
+        assert!(!none[0].ready && none[0].status.contains("missing"));
+        assert!(none[5].ready); // Viewer Wishes local always available
+        let all = extension_components(ExtensionFacts {
+            scrcpy: true,
+            cameras: 2,
+            face_model: true,
+            browser_engine: true,
+            plugins: 1,
+            airplay_receiver: true,
+            bonjour: true,
+            virtual_camera: true,
+        });
+        assert!(all.iter().all(|c| c.ready), "{all:?}");
+        let no_bonjour = extension_components(ExtensionFacts {
+            airplay_receiver: true,
+            ..Default::default()
+        });
+        assert!(!no_bonjour[2].ready && no_bonjour[2].status.contains("Bonjour"));
     }
 }

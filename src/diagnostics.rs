@@ -530,6 +530,76 @@ pub fn report_text(checks: &[Check], manual_done: &[bool]) -> String {
     redact(&s)
 }
 
+/// One LIVE diagnostics sample (reference: 20 recent + 360 minute
+/// snapshots kept in memory, also after LIVE ends). CPU/GPU are
+/// Option: unread values display as "-" never fake 0%.
+#[derive(Clone, Debug, Default)]
+pub struct DiagSample {
+    pub at_secs: u64,        // seconds since app start (sample clock)
+    pub encoder_fps: f32,
+    pub video_kbps: u32,
+    pub send_kbps: u32,
+    pub dropped: u64,
+    pub cpu_pct: Option<f32>,
+    pub gpu_pct: Option<f32>,
+    pub target: String,      // e.g. "1280x720@30 4628kbps"
+    pub event: String,
+}
+impl DiagSample {
+    pub fn cpu_label(&self) -> String {
+        self.cpu_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into())
+    }
+    pub fn gpu_label(&self) -> String {
+        self.gpu_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "-".into())
+    }
+    pub fn row(&self) -> String {
+        format!(
+            "{}s fps={:.0} video={}kbps send={}kbps drops={} cpu={} gpu={} target={} {}",
+            self.at_secs, self.encoder_fps, self.video_kbps, self.send_kbps,
+            self.dropped, self.cpu_label(), self.gpu_label(), self.target, self.event
+        )
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SampleRing {
+    pub recent: std::collections::VecDeque<DiagSample>, // cap 20, 1/sec
+    pub minute: std::collections::VecDeque<DiagSample>, // cap 360, 1/min
+    last_minute_at: Option<u64>,
+}
+impl SampleRing {
+    pub fn push(&mut self, sample: DiagSample) {
+        let take_minute = match self.last_minute_at {
+            None => true,
+            Some(t) => sample.at_secs >= t + 60,
+        };
+        if take_minute {
+            self.last_minute_at = Some(sample.at_secs);
+            self.minute.push_back(sample.clone());
+            while self.minute.len() > 360 {
+                self.minute.pop_front();
+            }
+        }
+        self.recent.push_back(sample);
+        while self.recent.len() > 20 {
+            self.recent.pop_front();
+        }
+    }
+    pub fn report_section(&self) -> String {
+        let mut s = format!(
+            "\n[LIVE Diagnostics samples: {} recent, {} minute snapshots]\n",
+            self.recent.len(),
+            self.minute.len()
+        );
+        for sample in &self.recent {
+            s.push_str(&sample.row());
+            s.push('\n');
+        }
+        s
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +623,36 @@ mod tests {
         assert!(!clean.contains("abc123"));
         assert!(!clean.contains("xyz"));
         assert!(clean.contains("ok line"));
+    }
+
+    #[test]
+    fn sample_ring_caps_20_and_360_and_unread_cpu_is_dash() {
+        let mut ring = SampleRing::default();
+        for sec in 0..400u64 {
+            ring.push(DiagSample {
+                at_secs: sec * 60,
+                encoder_fps: 30.0,
+                video_kbps: 4500,
+                send_kbps: 4628,
+                dropped: sec,
+                cpu_pct: None,
+                gpu_pct: None,
+                target: "1280x720@30 4628kbps".into(),
+                event: String::new(),
+            });
+        }
+        assert_eq!(ring.recent.len(), 20);
+        assert_eq!(ring.minute.len(), 360);
+        assert_eq!(ring.recent.back().unwrap().dropped, 399);
+        let row = ring.recent.back().unwrap().row();
+        assert!(row.contains("cpu=- gpu=-"), "{row}");
+        assert!(ring.report_section().contains("20 recent, 360 minute"));
+        // sub-minute samples do not add minute snapshots
+        let mut r2 = SampleRing::default();
+        for sec in 0..30u64 {
+            r2.push(DiagSample { at_secs: sec, ..Default::default() });
+        }
+        assert_eq!(r2.recent.len(), 20);
+        assert_eq!(r2.minute.len(), 1);
     }
 }

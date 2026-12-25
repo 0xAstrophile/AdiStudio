@@ -274,6 +274,22 @@ struct AdiStudio {
     undo_stack: Vec<Profile>,
     redo_stack: Vec<Profile>,
     binding_action: Option<String>,
+    // 1.0.7 exactness: Extension Hub / Camera & Devices / phone popups /
+    // Live Feed settings / diagnostics samples
+    show_extension_hub: bool,
+    show_camera_devices: bool,
+    phone_popup: Option<extras::CastKind>,
+    show_live_feed_settings: bool,
+    cast_child: Option<std::process::Child>,
+    cast_status: String,
+    cast_camera_back: bool,
+    cast_rotation: u32,
+    cast_mic: bool,
+    hub_facts: Option<extras::ExtensionFacts>,
+    bonjour_cache: Option<(bool, String)>,
+    diag_ring: diagnostics::SampleRing,
+    diag_started: Instant,
+    last_diag_sample: Instant,
     eco_mode: bool,
     last_dropped: u64,
     last_adapt_check: Instant,
@@ -400,6 +416,20 @@ impl AdiStudio {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             binding_action: None,
+            show_extension_hub: false,
+            show_camera_devices: false,
+            phone_popup: None,
+            show_live_feed_settings: false,
+            cast_child: None,
+            cast_status: String::new(),
+            cast_camera_back: true,
+            cast_rotation: 0,
+            cast_mic: false,
+            hub_facts: None,
+            bonjour_cache: None,
+            diag_ring: diagnostics::SampleRing::default(),
+            diag_started: Instant::now(),
+            last_diag_sample: Instant::now(),
             eco_mode: false,
             last_dropped: 0,
             last_adapt_check: Instant::now(),
@@ -1122,6 +1152,33 @@ impl eframe::App for AdiStudio {
         self.tick_extras();
 
         let stats = self.engine.stats.lock().unwrap().clone();
+        if self.last_diag_sample.elapsed() >= Duration::from_secs(1) {
+            self.last_diag_sample = Instant::now();
+            let (w, h) = self.profile.canvas_size();
+            self.diag_ring.push(diagnostics::DiagSample {
+                at_secs: self.diag_started.elapsed().as_secs(),
+                encoder_fps: stats.fps_actual,
+                video_kbps: self.profile.video_bitrate_kbps,
+                send_kbps: stats.stream_bitrate_kbps,
+                dropped: stats.dropped_frames,
+                cpu_pct: None,
+                gpu_pct: None,
+                target: format!(
+                    "{}x{}@{} {}kbps",
+                    w,
+                    h,
+                    self.profile.fps,
+                    self.profile.video_bitrate_kbps + self.profile.audio_bitrate_kbps
+                ),
+                event: if stats.streaming {
+                    "LIVE".into()
+                } else if stats.recording {
+                    "REC".into()
+                } else {
+                    String::new()
+                },
+            });
+        }
 
         // ---------- menu bar ----------
         egui::Panel::top("menubar")
@@ -1309,6 +1366,22 @@ impl eframe::App for AdiStudio {
                                 self.show_extras = true;
                                 ui.close();
                             }
+                            if ui.button(self.tr("extension_hub")).clicked() {
+                                self.show_extension_hub = true;
+                                ui.close();
+                            }
+                            if ui.button(self.tr("camera_devices")).clicked() {
+                                self.show_camera_devices = true;
+                                ui.close();
+                            }
+                            if ui.button("Live Feed Settings").clicked() {
+                                self.show_live_feed_settings = true;
+                                ui.close();
+                            }
+                            if ui.button("LIVE Diagnostics").clicked() {
+                                self.show_selftest = true;
+                                ui.close();
+                            }
                             if ui.button(self.tr("save_replay")).clicked() {
                                 self.save_replay();
                                 ui.close();
@@ -1341,6 +1414,41 @@ impl eframe::App for AdiStudio {
                         };
                         ui.label(egui::RichText::new(label).color(dot).size(12.0).strong());
                     });
+                });
+            });
+
+        // ---------- quick bar (reference: Camera & Devices / Audio /
+        // LIVE Widgets / Remote / Extension Hub / Tutorial / Docs) ----------
+        egui::Panel::top("quickbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(self.tr("camera_devices")).clicked() {
+                        self.show_camera_devices = true;
+                    }
+                    if ui.button(self.tr("audio")).clicked() {
+                        self.settings_tab = SettingsTab::Audio;
+                        self.show_settings = true;
+                    }
+                    if ui.button(self.tr("live_widgets")).clicked() {
+                        self.show_live_feed_settings = true;
+                    }
+                    if ui.button("Remote").clicked() {
+                        self.show_extras = true;
+                    }
+                    if ui.button(self.tr("extension_hub")).clicked() {
+                        self.show_extension_hub = true;
+                    }
+                    if ui.button(self.tr("tutorial")).clicked() {
+                        self.show_tutorial = true;
+                    }
+                    if ui.button("Docs").clicked() {
+                        open_url("https://github.com/0xAstrophile/AdiStudio#readme");
+                    }
                 });
             });
 
@@ -1401,7 +1509,7 @@ impl eframe::App for AdiStudio {
                         }
                         ui.label(
                             egui::RichText::new(format!(
-                                "Target {} kbps - {} FPS - Drops {} - Encoder {:.0}%",
+                                "Target {} kbps - {} FPS - Drops {} - Encoder {:.0}% - CPU - GPU -",
                                 self.profile.video_bitrate_kbps + self.profile.audio_bitrate_kbps,
                                 self.profile.fps,
                                 stats.dropped_frames,
@@ -2140,10 +2248,21 @@ impl AdiStudio {
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
                 ui.label(egui::RichText::new("Live Feed").color(TEXT).strong().size(14.0));
+                {
+                    let st = self.live.state.lock().unwrap();
+                    let gifts = st.events.iter().filter(|e| e.kind == "gift").count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "V {}  L {}  G {}",
+                            st.viewers, st.likes, gifts
+                        ))
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(self.tr("settings")).clicked() {
-                        self.settings_tab = SettingsTab::Stream;
-                        self.show_settings = true;
+                        self.show_live_feed_settings = true;
                     }
                     if ui.button("Pop out").on_hover_text("Open Live Feed in its own window").clicked() {
                         self.live_feed_popout = true;
@@ -2232,6 +2351,21 @@ impl AdiStudio {
                 }
             });
             ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for (value, label) in [
+                    ("all", "All"),
+                    ("chat", "Chat"),
+                    ("gifts", "Gifts"),
+                    ("activity", "Activity"),
+                ] {
+                    if ui
+                        .selectable_label(self.profile.live_feed_filter == value, label)
+                        .clicked()
+                    {
+                        self.profile.live_feed_filter = value.to_string();
+                    }
+                }
+            });
             ui.label(egui::RichText::new("Chat / gifts / follows").size(11.0).color(DIM).strong());
             egui::ScrollArea::vertical()
                 .id_salt("live_events")
@@ -2248,7 +2382,13 @@ impl AdiStudio {
                     for ev in &stats.events {
                         ui.label(egui::RichText::new(ev).size(11.0).color(DIM));
                     }
-                    for ev in &events {
+                    for ev in events.iter().filter(|ev| {
+                        extras::live_feed_filter_matches(
+                            &self.profile.live_feed_filter,
+                            &ev.kind,
+                            self.profile.live_feed_show_join,
+                        )
+                    }) {
                         let (color, prefix) = match ev.kind.as_str() {
                             "gift" => (AMBER, "Gift"),
                             "follow" => (GREEN, "Follow"),
@@ -2258,7 +2398,7 @@ impl AdiStudio {
                         };
                         ui.label(
                             egui::RichText::new(format!("[{prefix}] {}: {}", ev.user, ev.text))
-                                .size(11.5)
+                                .size(self.profile.live_feed_font_px)
                                 .color(color),
                         );
                     }
@@ -2311,7 +2451,11 @@ impl AdiStudio {
                 let resp = ui.add_sized(
                     [ui.available_width() - 64.0, 24.0],
                     egui::TextEdit::singleline(&mut self.chat_input)
-                        .hint_text("Send a message to your LIVE chat..."),
+                        .hint_text(if self.language_id {
+                            "Katakan sesuatu..."
+                        } else {
+                            "Say something..."
+                        }),
                 );
                 let send = ui.button("Send").clicked()
                     || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
@@ -2336,6 +2480,15 @@ impl AdiStudio {
                     }
                 }
             });
+            if self.profile.pin_join_bar {
+                if let Some(join) = events.iter().rev().find(|e| e.kind == "join") {
+                    ui.label(
+                        egui::RichText::new(format!("Joined: {}", join.user))
+                            .size(11.0)
+                            .color(GREEN),
+                    );
+                }
+            }
             ui.label(
                 egui::RichText::new(
                     "Unofficial connection to your own account. Platform may restrict unofficial clients; AdiStudio never claims this is safe.",
@@ -2668,18 +2821,35 @@ impl AdiStudio {
             let stats = stats.clone();
             let orient = self.profile.orientation;
             let fps = self.profile.fps;
+            let popout_opacity = self.profile.popout_opacity.clamp(0.3, 1.0);
+            let popout_top = self.profile.popout_always_on_top;
+            let popout_click = self.profile.popout_click_through;
             let mut close = false;
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("live-feed-popout"),
                 egui::ViewportBuilder::default()
                     .with_title("AdiStudio - Live Feed")
                     .with_inner_size([340.0, 520.0])
-                    .with_always_on_top(),
+                    .with_window_level(if popout_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    })
+                    .with_transparent(popout_opacity < 1.0),
                 |ui, _class| {
                     if ui.ctx().input(|i| i.viewport().close_requested()) {
                         close = true;
                     }
-                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::MousePassthrough(popout_click));
+                    let alpha = (popout_opacity * 255.0) as u8;
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(11, 14, 20, alpha))
+                                .inner_margin(egui::Margin::same(8)),
+                        )
+                        .show_inside(ui, |ui| {
                         ui.label(
                             egui::RichText::new("Live Feed")
                                 .color(TEXT)
@@ -2773,7 +2943,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.6");
+                    ui.heading("AdiStudio 1.0.7");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -2929,6 +3099,18 @@ impl AdiStudio {
         if self.show_selftest {
             self.selftest_window(ctx);
         }
+        if self.show_extension_hub {
+            self.extension_hub_dialog(ctx);
+        }
+        if self.show_camera_devices {
+            self.camera_devices_dialog(ctx);
+        }
+        if self.phone_popup.is_some() {
+            self.phone_popup_dialog(ctx);
+        }
+        if self.show_live_feed_settings {
+            self.live_feed_settings_dialog(ctx);
+        }
     }
 
     fn run_selftest(&mut self) {
@@ -2974,7 +3156,7 @@ impl AdiStudio {
                         let text = diagnostics::report_text(
                             &self.selftest_checks,
                             &self.selftest_manual,
-                        );
+                        ) + &self.diag_ring.report_section();
                         let dir = PathBuf::from(&self.profile.record_dir);
                         let _ = std::fs::create_dir_all(&dir);
                         let path = dir.join("AdiStudio-SelfTest.txt");
@@ -2992,6 +3174,34 @@ impl AdiStudio {
                 if !self.selftest_status.is_empty() {
                     ui.label(egui::RichText::new(&self.selftest_status).color(DIM).size(11.5));
                 }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "LIVE Diagnostics samples ({} recent / {} minute snapshots; CPU/GPU - = not read, never fake 0%)",
+                        self.diag_ring.recent.len(),
+                        self.diag_ring.minute.len()
+                    ))
+                    .strong()
+                    .color(TEXT)
+                    .size(12.0),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("diag_samples")
+                    .max_height(120.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.diag_ring.recent.is_empty() {
+                            ui.label("Samples appear once per second while AdiStudio runs.");
+                        }
+                        for sample in &self.diag_ring.recent {
+                            ui.label(
+                                egui::RichText::new(sample.row())
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(DIM),
+                            );
+                        }
+                    });
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut manual_idx = 0usize;
@@ -3055,7 +3265,23 @@ impl AdiStudio {
         // cursor froze TTS/observe forever once full.
         for ev in events.iter().filter(|e| e.seq > self.last_event_seq) {
             self.live_extras.observe(&ev.kind, &ev.user);
-            if self.profile.tts_enabled && matches!(ev.kind.as_str(), "gift" | "follow" | "chat") {
+            // Per-event alert sound (built-in pad, into the mix)
+            let pad = match ev.kind.as_str() {
+                "gift" => &self.profile.alert_sound_gift,
+                "follow" => &self.profile.alert_sound_follow,
+                _ => "",
+            };
+            if !pad.is_empty() {
+                let _ = audio::play_soundboard(
+                    &self.audio_state,
+                    &format!("builtin:{pad}"),
+                    0.8,
+                );
+            }
+            if self.profile.tts_enabled
+                && matches!(ev.kind.as_str(), "gift" | "follow" | "chat")
+                && !extras::tts_user_blocked(&self.profile.tts_blocked_users, &ev.user)
+            {
                 if self.tts.is_none() {
                     self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
                 }
@@ -3412,12 +3638,10 @@ impl AdiStudio {
                         ui.text_edit_singleline(&mut self.cast_addr);
                     });
                     ui.horizontal(|ui| {
-                        for kind in [extras::CastKind::AndroidUsb, extras::CastKind::AndroidWifi, extras::CastKind::IphoneAirPlay, extras::CastKind::IphoneUsb] {
+                        for kind in [extras::CastKind::AndroidUsb, extras::CastKind::AndroidWifi, extras::CastKind::AndroidUsbWebcam, extras::CastKind::IphoneAirPlay, extras::CastKind::IphoneUsb] {
                             if ui.button(kind.label()).clicked() {
-                                match extras::launch_cast(kind, &self.cast_addr) {
-                                    Ok(msg) => self.extras_status = msg,
-                                    Err(e) => self.extras_status = e,
-                                }
+                                self.phone_popup = Some(kind);
+                                self.bonjour_cache = None;
                             }
                         }
                     });
@@ -3459,6 +3683,473 @@ impl AdiStudio {
             });
         if !open {
             self.show_extras = false;
+        }
+    }
+
+
+    fn scrcpy_bundled_present(&self) -> bool {
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                for cand in [
+                    dir.join("scrcpy").join("scrcpy.exe"),
+                    dir.join("scrcpy.exe"),
+                    dir.join("scrcpy").join("scrcpy"),
+                    dir.join("scrcpy"),
+                ] {
+                    if cand.exists() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn extension_hub_dialog(&mut self, ctx: &egui::Context) {
+        if self.hub_facts.is_none() {
+            let plugins_dir = profile_path()
+                .parent()
+                .map(|p| p.join("plugins"))
+                .unwrap_or_else(|| PathBuf::from("plugins"));
+            self.hub_facts = Some(extras::ExtensionFacts {
+                scrcpy: self.scrcpy_bundled_present() || extras::scrcpy_available().is_some(),
+                cameras: capture::list_cameras().len(),
+                face_model: true, // YuNet model is embedded in the exe
+                browser_engine: browser::browser_engine_available(),
+                plugins: extras::scan_plugins(&plugins_dir)
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+                airplay_receiver: extras::airplay_receiver_available().is_some(),
+                bonjour: extras::bonjour_status().0,
+                virtual_camera: self.profile.virtual_camera,
+            });
+        }
+        let facts = self.hub_facts.unwrap();
+        let mut open = true;
+        let mut action: Option<&str> = None;
+        egui::Window::new(self.tr("extension_hub"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Components are bundled with AdiStudio or detected on this PC. \
+                         Nothing is downloaded silently and no restart is needed.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.separator();
+                for comp in extras::extension_components(facts) {
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            4.0,
+                            if comp.ready { GREEN } else { AMBER },
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(comp.name).strong().color(TEXT).size(12.5),
+                            );
+                            ui.label(egui::RichText::new(&comp.status).size(11.0).color(DIM));
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let label = match comp.name {
+                                    n if n.starts_with("Mobile Casting") => Some(("Open", "camera")),
+                                    n if n.starts_with("Direct USB") => Some(("Open", "webcam")),
+                                    n if n.starts_with("iPhone AirPlay") => Some(("Open", "airplay")),
+                                    n if n.starts_with("Camera") => Some(("Open", "camera")),
+                                    n if n.starts_with("Viewer Wishes") => Some(("Settings", "livefeed")),
+                                    n if n.starts_with("Plugins") => Some(("Manage", "extras")),
+                                    _ => None,
+                                };
+                                if let Some((label, act)) = label {
+                                    if ui.button(label).clicked() {
+                                        action = Some(act);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    ui.separator();
+                }
+                if ui.button("Refresh status").clicked() {
+                    action = Some("refresh");
+                }
+            });
+        match action {
+            Some("refresh") => self.hub_facts = None,
+            Some("camera") => self.show_camera_devices = true,
+            Some("webcam") => self.phone_popup = Some(extras::CastKind::AndroidUsbWebcam),
+            Some("airplay") => self.phone_popup = Some(extras::CastKind::IphoneAirPlay),
+            Some("livefeed") => self.show_live_feed_settings = true,
+            Some("extras") => self.show_extras = true,
+            _ => {}
+        }
+        if !open {
+            self.show_extension_hub = false;
+            self.hub_facts = None;
+        }
+    }
+
+    fn camera_devices_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut add_camera: Option<(String, String)> = None;
+        let mut popup: Option<extras::CastKind> = None;
+        let mut refresh = false;
+        egui::Window::new(self.tr("camera_devices"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Cameras / capture cards").strong().color(TEXT),
+                );
+                let cameras = capture::list_cameras();
+                if cameras.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No camera detected. Plug in a webcam/capture card, then Refresh.",
+                        )
+                        .size(11.5)
+                        .color(AMBER),
+                    );
+                }
+                for cam in &cameras {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&cam.name).size(12.0).color(TEXT));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button("Add as Source").clicked() {
+                                    add_camera = Some((cam.id.clone(), cam.name.clone()));
+                                }
+                            },
+                        );
+                    });
+                }
+                if ui.button(self.tr("refresh_devices")).clicked() {
+                    refresh = true;
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Phone cast").strong().color(TEXT));
+                for kind in [
+                    extras::CastKind::AndroidUsb,
+                    extras::CastKind::AndroidWifi,
+                    extras::CastKind::AndroidUsbWebcam,
+                    extras::CastKind::IphoneUsb,
+                    extras::CastKind::IphoneAirPlay,
+                ] {
+                    if ui.button(kind.label()).clicked() {
+                        popup = Some(kind);
+                    }
+                }
+                if !self.cast_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.cast_status).size(11.5).color(AMBER));
+                }
+            });
+        if refresh {
+            self.refresh_devices();
+        }
+        if let Some((id, name)) = add_camera {
+            let mut src = self.profile.new_source(SourceKind::Camera);
+            src.name = name;
+            src.device_id = id;
+            self.active_scene_mut().sources.push(src);
+            self.sync_providers();
+            self.notice = Some("Camera source added.".into());
+        }
+        if let Some(kind) = popup {
+            self.phone_popup = Some(kind);
+            self.bonjour_cache = None;
+        }
+        if !open {
+            self.show_camera_devices = false;
+        }
+    }
+
+    fn phone_popup_dialog(&mut self, ctx: &egui::Context) {
+        let kind = match self.phone_popup {
+            Some(k) => k,
+            None => return,
+        };
+        if kind == extras::CastKind::IphoneAirPlay && self.bonjour_cache.is_none() {
+            self.bonjour_cache = Some(extras::bonjour_status());
+        }
+        let mut open = true;
+        let mut launch = false;
+        let mut disconnect = false;
+        let mut add_mobile_cast = false;
+        let mut recheck_bonjour = false;
+        egui::Window::new(kind.label())
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                match kind {
+                    extras::CastKind::AndroidUsb => {
+                        ui.label("1. Enable USB debugging on the Android phone.");
+                        ui.label("2. Connect the USB data cable and approve the prompt on the phone.");
+                        ui.label("3. Start, then add the scrcpy window as Window/Game Capture.");
+                    }
+                    extras::CastKind::AndroidWifi => {
+                        ui.label("Phone and PC must be on the same Wi-Fi. First connect once by USB and run adb tcpip, or use the phone's wireless debugging address.");
+                        ui.horizontal(|ui| {
+                            ui.label("Phone IP:port");
+                            ui.text_edit_singleline(&mut self.cast_addr);
+                        });
+                    }
+                    extras::CastKind::AndroidUsbWebcam => {
+                        ui.label("Android 14+: the phone camera becomes a webcam over USB (scrcpy camera source). Enable USB debugging and approve on the phone.");
+                        ui.horizontal(|ui| {
+                            ui.label("Lens");
+                            if ui.selectable_label(self.cast_camera_back, "Back").clicked() {
+                                self.cast_camera_back = true;
+                            }
+                            if ui.selectable_label(!self.cast_camera_back, "Front").clicked() {
+                                self.cast_camera_back = false;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Rotation");
+                            for rot in [0u32, 90, 180, 270] {
+                                if ui
+                                    .selectable_label(
+                                        self.cast_rotation == rot,
+                                        format!("{rot}"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.cast_rotation = rot;
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.cast_mic, "Phone microphone");
+                    }
+                    extras::CastKind::IphoneUsb => {
+                        ui.label(
+                            egui::RichText::new(
+                                "iPhone USB mirroring needs Apple's proprietary usbmux/QuickTime protocol, which AdiStudio does not bundle or imitate. Use AirPlay, or publish RTMP from a phone app to Mobile Cast instead.",
+                            )
+                            .size(12.0)
+                            .color(AMBER),
+                        );
+                        if ui.button("Add Mobile Cast (RTMP) Source").clicked() {
+                            add_mobile_cast = true;
+                        }
+                    }
+                    extras::CastKind::IphoneAirPlay => {
+                        if let Some((running, status)) = &self.bonjour_cache {
+                            ui.label(
+                                egui::RichText::new(status)
+                                    .size(12.0)
+                                    .color(if *running { GREEN } else { AMBER }),
+                            );
+                        }
+                        if ui.button("Re-check Bonjour").clicked() {
+                            recheck_bonjour = true;
+                        }
+                        ui.label("On iPhone: Control Center > Screen Mirroring > AdiStudio (same Wi-Fi). AirPlay receivers are GPL, so AdiStudio only launches one you installed yourself (e.g. UxPlay).");
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if kind != extras::CastKind::IphoneUsb
+                        && ui.button("Start").clicked()
+                    {
+                        launch = true;
+                    }
+                    if self.cast_child.is_some() && ui.button("Disconnect / Putuskan").clicked() {
+                        disconnect = true;
+                    }
+                });
+                if !self.cast_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.cast_status).size(11.5).color(DIM));
+                }
+            });
+        if recheck_bonjour {
+            self.bonjour_cache = None;
+        }
+        if add_mobile_cast {
+            let src = self.profile.new_source(SourceKind::MobileCast);
+            self.active_scene_mut().sources.push(src);
+            self.sync_providers();
+            self.cast_status =
+                "Mobile Cast source added. Publish RTMP from your phone app to this PC (see source Properties).".into();
+        }
+        if disconnect {
+            if let Some(mut child) = self.cast_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.cast_status = "Disconnected.".into();
+            }
+        }
+        if launch {
+            if let Some(mut old) = self.cast_child.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            let opts = extras::CastOptions {
+                camera_back: self.cast_camera_back,
+                rotation: self.cast_rotation,
+                mic: self.cast_mic,
+            };
+            match extras::launch_cast_child(kind, &self.cast_addr.clone(), opts) {
+                Ok((child, msg)) => {
+                    self.cast_child = Some(child);
+                    self.cast_status = msg;
+                }
+                Err(e) => self.cast_status = e,
+            }
+        }
+        if !open {
+            self.phone_popup = None;
+        }
+    }
+
+    fn live_feed_settings_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Live Feed Settings / LIVE Widgets")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Event filter").strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        for (value, label) in [
+                            ("all", "All"),
+                            ("chat", "Chat"),
+                            ("gifts", "Gifts"),
+                            ("activity", "Activity"),
+                        ] {
+                            if ui
+                                .selectable_label(self.profile.live_feed_filter == value, label)
+                                .clicked()
+                            {
+                                self.profile.live_feed_filter = value.to_string();
+                            }
+                        }
+                    });
+                    ui.checkbox(&mut self.profile.live_feed_show_join, "Show join events");
+                    ui.horizontal(|ui| {
+                        ui.label("Event text size");
+                        ui.add(
+                            egui::Slider::new(&mut self.profile.live_feed_font_px, 9.0..=20.0)
+                                .suffix(" px"),
+                        );
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Widgets").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.alert_box, "Alert Box");
+                    ui.checkbox(
+                        &mut self.profile.viewer_wishes,
+                        "Viewer Wishes (local standings from real gifts)",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Chatbox messages");
+                        ui.add(
+                            egui::DragValue::new(&mut self.profile.chatbox_message_limit)
+                                .range(1..=200),
+                        );
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Alert sound per event").strong().color(TEXT));
+                    for (label, field) in [
+                        ("Gift sound", 0usize),
+                        ("Follow sound", 1usize),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            let current = if field == 0 {
+                                self.profile.alert_sound_gift.clone()
+                            } else {
+                                self.profile.alert_sound_follow.clone()
+                            };
+                            egui::ComboBox::from_id_salt(label)
+                                .selected_text(if current.is_empty() {
+                                    "Off".to_string()
+                                } else {
+                                    current.clone()
+                                })
+                                .show_ui(ui, |ui| {
+                                    let mut pick = |ui: &mut egui::Ui, value: &str, text: &str| {
+                                        if ui.selectable_label(current == value, text).clicked() {
+                                            if field == 0 {
+                                                self.profile.alert_sound_gift =
+                                                    value.to_string();
+                                            } else {
+                                                self.profile.alert_sound_follow =
+                                                    value.to_string();
+                                            }
+                                        }
+                                    };
+                                    pick(ui, "", "Off");
+                                    for pad in audio::BUILTIN_PADS {
+                                        pick(ui, pad, pad);
+                                    }
+                                });
+                            let test_pad = if field == 0 {
+                                self.profile.alert_sound_gift.clone()
+                            } else {
+                                self.profile.alert_sound_follow.clone()
+                            };
+                            if !test_pad.is_empty() && ui.button("Test").clicked() {
+                                let _ = audio::play_soundboard(
+                                    &self.audio_state,
+                                    &format!("builtin:{test_pad}"),
+                                    0.8,
+                                );
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Custom CSS (Alert Box / Chatbox)").strong().color(TEXT));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.profile.alert_custom_css)
+                            .desired_rows(4)
+                            .hint_text(".alert { color: #fff; }"),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Stored in your profile and applied to overlay styling where supported; it never leaves this PC.",
+                        )
+                        .size(11.0)
+                        .color(DIM),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud");
+                    ui.horizontal(|ui| {
+                        ui.label("Blocked users (comma separated)");
+                        ui.text_edit_singleline(&mut self.profile.tts_blocked_users);
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Pop-out window").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.popout_always_on_top, "Always on top / pin");
+                    ui.checkbox(
+                        &mut self.profile.popout_click_through,
+                        "Click-through (unlock here or Ctrl+Shift+L)",
+                    );
+                    ui.checkbox(&mut self.profile.pin_join_bar, "Pinned Join Bar");
+                    ui.horizontal(|ui| {
+                        ui.label("Opacity");
+                        ui.add(
+                            egui::Slider::new(&mut self.profile.popout_opacity, 0.3..=1.0),
+                        );
+                    });
+                    if ui.button("Pop out Live Feed").clicked() {
+                        self.live_feed_popout = true;
+                    }
+                });
+            });
+        if !open {
+            self.show_live_feed_settings = false;
         }
     }
 
@@ -5693,7 +6384,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.").size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.6");
+                        ui.heading("AdiStudio 1.0.7");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -6256,8 +6947,12 @@ fn main() -> eframe::Result {
     if let Some(code) = cli_modes(&args) {
         std::process::exit(code);
     }
-    let demo = args.iter().any(|a| a == "--demo" || a == "--demo-signin");
+    let demo = args.iter().any(|a| a.starts_with("--demo"));
     let demo_signin = args.iter().any(|a| a == "--demo-signin");
+    let demo_hub = args.iter().any(|a| a == "--demo-hub");
+    let demo_camera = args.iter().any(|a| a == "--demo-camera");
+    let demo_phone = args.iter().any(|a| a == "--demo-phone");
+    let demo_livefeed = args.iter().any(|a| a == "--demo-livefeed");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -6272,6 +6967,12 @@ fn main() -> eframe::Result {
             apply_theme(&cc.egui_ctx);
             let mut app = AdiStudio::new(demo);
             app.show_signin = demo_signin;
+            app.show_extension_hub = demo_hub;
+            app.show_camera_devices = demo_camera;
+            if demo_phone {
+                app.phone_popup = Some(extras::CastKind::IphoneAirPlay);
+            }
+            app.show_live_feed_settings = demo_livefeed;
             Ok(Box::new(app))
         }),
     )

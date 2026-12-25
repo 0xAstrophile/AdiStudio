@@ -1,42 +1,36 @@
-AdiStudio 1.0.4 — native Rust live studio for Windows (no Electron/WebView core)
+AdiStudio 1.0.7 — native Rust live studio for Windows (no Electron/WebView)
 
-New in 1.0.4 (from a static clean-room audit of the reference package):
-- Full English / Bahasa Indonesia UI: menus, docks, 9 Settings tabs,
-  Welcome/Tutorial; language + UI scale in Settings > General and
-  Welcome, persisted; system interface-font picker with Default.
-- Memory Guard: RAM/process monitoring, Low Power preview cap
-  10 FPS, Eco preview pause, preview scale/cache budgets under RAM
-  pressure. Output (record/stream) is never degraded by the guard.
-- Bindable hotkeys for 24 actions (click-to-bind, Clear, Reset),
-  undo/redo, Web Remote expanded to 12 token-protected actions.
-- Auto-adapt: optional preset step-down 1080p60 -> 1080p30 ->
-  720p60 -> 720p30 when frames drop while streaming/recording.
-- Auto-Trim black borders, capture-card detection with HDMI audio
-  hint, broadcast-loudness auto makeup gain.
-- Verified updater: Settings > Updates checks GitHub Releases and
-  only launches a downloaded installer after its SHA256 matches
-  this release's SHA256SUMS.txt. Skip-version supported.
-- Soundboard: 12 built-in pads synthesized by AdiStudio itself
-  (CC0, no third-party samples); replace any pad with your own file.
-- Plugin manifest schema: id/name/version/author/description/
-  kind/entry (plugin.json or manifest.json), sandboxed entry.
-- Portable zip with the same payload as the Setup installer,
-  SHA256SUMS.txt, and PROVENANCE.md. `--bench-encode` CLI for
-  honest encode/RSS measurement.
+Exactness phase vs the reference workspace (clean-room):
+- Top quick bar: Camera & Devices, Audio, LIVE Widgets, Remote,
+  Extension Hub, Tutorial, Docs.
+- Extension Hub dialog with real component status (bundled scrcpy,
+  cameras/capture cards, Face AR model, browser engine, plugins,
+  AirPlay receiver + Bonjour, virtual camera). Nothing downloads
+  silently, no restart needed.
+- Camera & Devices dialog + five separate phone popups: Android
+  USB, Android Wi-Fi, Direct USB Webcam (Android 14+, lens /
+  rotation / phone mic), iPhone USB (honest proprietary limit +
+  Mobile Cast RTMP alternative), iPhone AirPlay (Bonjour check +
+  Disconnect).
+- Live Feed: All/Chat/Gifts/Activity filter, header viewer/like/
+  gift counts, "Say something..." chat input, Live Feed Settings
+  with per-event alert sounds, custom CSS, TTS blocked users,
+  pop-out pin/opacity/click-through/pinned join bar.
+- LIVE Diagnostics: 20 recent samples + 360 minute snapshots in
+  Self-Test, included in the exported report; CPU/GPU shown as "-"
+  when unread, never fake 0%.
 
-Honest limits (unchanged):
+Honest limits:
 - Unofficial client: account restriction risk is real; your own
-  account only, session stays local (DPAPI on Windows), never sent
-  to third parties. No request signer is forged.
-- Boost purchase, official Viewer Wishes gift bar, platform
-  multi-guest invite and mid-live metadata have no lawful desktop
-  endpoint; AdiStudio shows the official handoff / honest error,
-  never a dummy.
-- Real LIVE/account/hardware behaviour (capture, webcam/capture
-  card, WASAPI, hardware encoder, RAM/CPU, QR login, chat/gifts,
-  dual output, mobile cast) must be verified on your laptop —
-  see LAPTOP_TEST.md and Tools > Self-Test. 100% exact-match is
-  not claimed yet.
+  account only, session stays local (DPAPI), never sent to third
+  parties. Boost purchase / Viewer Wishes gift bar / multi-guest
+  invite stay on official surfaces (no lawful native endpoint);
+  iPhone USB mirroring is proprietary; AirPlay receivers are GPL
+  and only launched if you installed one yourself.
+- Real QR scan, automatic browser login, LIVE chat/gifts, phone
+  cast, capture/camera/audio and RAM/CPU must be verified on your
+  laptop/account (Tools > Self-Test). 100% exact-match is not
+  claimed yet.
 
-Assets: AdiStudio-Setup.exe, AdiStudio-Portable.zip, SHA256SUMS.txt,
-PROVENANCE.md. Verify downloads against SHA256SUMS.txt.
+Installer: AdiStudio-Setup.exe, 18,175,572 bytes,
+SHA256 5b9e04e97a6a509cd854554ea8fffd7be29da2dfb51df6e1e9b0b330d80dba2c
