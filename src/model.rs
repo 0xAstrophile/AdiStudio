@@ -231,6 +231,10 @@ pub enum SourceKind {
     Group,
     NestedScene,
     Browser,
+    Chatbox,
+    Counter,
+    Guest,
+    PluginOverlay,
 }
 impl SourceKind {
     pub fn label(&self) -> &'static str {
@@ -248,9 +252,13 @@ impl SourceKind {
             SourceKind::Group => "Group",
             SourceKind::NestedScene => "Scene",
             SourceKind::Browser => "Browser Source",
+            SourceKind::Chatbox => "Chatbox Overlay",
+            SourceKind::Counter => "Counter & Timer",
+            SourceKind::Guest => "Guest Feed (Multi-Guest)",
+            SourceKind::PluginOverlay => "Plugin Overlay",
         }
     }
-    pub fn all() -> [SourceKind; 13] {
+    pub fn all() -> [SourceKind; 17] {
         [
             SourceKind::DisplayCapture,
             SourceKind::WindowCapture,
@@ -263,6 +271,10 @@ impl SourceKind {
             SourceKind::Group,
             SourceKind::NestedScene,
             SourceKind::Browser,
+            SourceKind::Chatbox,
+            SourceKind::Counter,
+            SourceKind::Guest,
+            SourceKind::PluginOverlay,
             SourceKind::Text,
             SourceKind::Color,
         ]
@@ -277,6 +289,8 @@ impl SourceKind {
                 | SourceKind::Media
                 | SourceKind::MobileCast
                 | SourceKind::Browser
+                | SourceKind::Guest
+                | SourceKind::PluginOverlay
         )
     }
 }
@@ -360,14 +374,35 @@ pub struct Source {
     pub beauty_brighten: f32,
     #[serde(default)]
     pub beauty_warmth: f32,
+    /// Face AR style (camera/media sources)
+    #[serde(default)]
+    pub face_ar: crate::extras::FaceArStyle,
+    /// chatbox/browser CSS preset
+    #[serde(default)]
+    pub css_preset: crate::extras::CssPreset,
+    /// counter label / plugin name / guest name reuse
+    #[serde(default)]
+    pub counter_label: String,
 }
 
-pub fn default_true() -> bool { true }
-pub fn default_one() -> f32 { 1.0 }
-pub fn default_chroma_color() -> [u8; 3] { [0, 255, 0] }
-pub fn default_similarity() -> f32 { 0.35 }
-pub fn default_smoothness() -> f32 { 0.10 }
-pub fn default_border_color() -> [u8; 3] { [47, 107, 255] }
+pub fn default_true() -> bool {
+    true
+}
+pub fn default_one() -> f32 {
+    1.0
+}
+pub fn default_chroma_color() -> [u8; 3] {
+    [0, 255, 0]
+}
+pub fn default_similarity() -> f32 {
+    0.35
+}
+pub fn default_smoothness() -> f32 {
+    0.10
+}
+pub fn default_border_color() -> [u8; 3] {
+    [47, 107, 255]
+}
 
 impl Source {
     pub fn new(id: u64, kind: SourceKind, n: usize) -> Self {
@@ -424,6 +459,9 @@ impl Source {
             beauty_smooth: 0.0,
             beauty_brighten: 0.0,
             beauty_warmth: 0.0,
+            face_ar: crate::extras::FaceArStyle::Off,
+            css_preset: crate::extras::CssPreset::Default,
+            counter_label: String::new(),
         }
     }
 }
@@ -528,6 +566,47 @@ pub struct Profile {
     pub viewer_wishes: bool,
     #[serde(default)]
     pub virtual_camera: bool,
+    /// recording container: mp4 | mkv | flv
+    #[serde(default = "default_record_format")]
+    pub record_format: String,
+    /// multi-track recording (mix + mic + desktop + extras tracks)
+    #[serde(default)]
+    pub multitrack: bool,
+    /// replay buffer seconds (0 = off)
+    #[serde(default)]
+    pub replay_secs: u32,
+    /// YouTube double stream (key is session-only, never persisted)
+    #[serde(default)]
+    pub youtube_enabled: bool,
+    /// encoder preference: auto | hardware | software
+    #[serde(default = "default_encoder_pref")]
+    pub encoder_pref: String,
+    #[serde(default)]
+    pub pro_audio: crate::extras::ProAudio,
+    #[serde(default)]
+    pub tts_enabled: bool,
+    #[serde(default)]
+    pub web_remote_enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub web_remote_port: u16,
+    #[serde(default)]
+    pub auto_scene_enabled: bool,
+    #[serde(default)]
+    pub auto_scene_rules: Vec<crate::extras::AutoSceneRule>,
+    #[serde(default)]
+    pub reastream_enabled: bool,
+    #[serde(default)]
+    pub reastream_identifier: String,
+}
+
+pub fn default_record_format() -> String {
+    "mp4".into()
+}
+pub fn default_encoder_pref() -> String {
+    "auto".into()
+}
+pub fn default_remote_port() -> u16 {
+    8765
 }
 
 impl Default for Profile {
@@ -563,6 +642,19 @@ impl Default for Profile {
             alert_box: true,
             viewer_wishes: true,
             virtual_camera: false,
+            record_format: default_record_format(),
+            multitrack: false,
+            replay_secs: 0,
+            youtube_enabled: false,
+            encoder_pref: default_encoder_pref(),
+            pro_audio: crate::extras::ProAudio::default(),
+            tts_enabled: false,
+            web_remote_enabled: false,
+            web_remote_port: default_remote_port(),
+            auto_scene_enabled: false,
+            auto_scene_rules: Vec::new(),
+            reastream_enabled: false,
+            reastream_identifier: String::new(),
         };
         let mut main = Scene {
             name: "Main".into(),
@@ -709,10 +801,7 @@ mod tests {
         p.dual_output = true;
         let warning = p.output_load_warning().expect("dual 1080p60 must warn");
         assert!(warning.contains("9.0x"), "{warning}");
-        assert_eq!(
-            p.output_preset().load(true),
-            OutputLoad::VeryHeavy
-        );
+        assert_eq!(p.output_preset().load(true), OutputLoad::VeryHeavy);
         // applying a preset must not clobber the user's bitrate
         assert_eq!(p.video_bitrate_kbps, 4500);
         assert_eq!(
@@ -753,7 +842,10 @@ mod tests {
     fn preset_parse_and_labels() {
         assert_eq!(OutputPreset::parse("1080p60"), Some(OutputPreset::P1080_60));
         assert_eq!(OutputPreset::parse("720p@30"), Some(OutputPreset::P720_30));
-        assert_eq!(OutputPreset::parse(" 1080P30 "), Some(OutputPreset::P1080_30));
+        assert_eq!(
+            OutputPreset::parse(" 1080P30 "),
+            Some(OutputPreset::P1080_30)
+        );
         assert_eq!(OutputPreset::parse("4k60"), None);
         assert_eq!(
             OutputPreset::P1080_60.label(Orientation::Portrait),

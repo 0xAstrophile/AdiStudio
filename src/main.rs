@@ -13,14 +13,18 @@ mod capture_windows;
 mod compose;
 mod encode;
 mod engine;
+mod extras;
 mod ingest;
 mod media;
+mod mfenc;
 mod model;
 mod mp4;
+mod mux;
 mod platform;
 mod probe;
 mod rtmp;
 mod vcam;
+mod webremote;
 
 use capture::Providers;
 use compose::ImageCache;
@@ -208,6 +212,21 @@ struct AdiStudio {
     language_id: bool,
     source_search: String,
     group_child_kind: SourceKind,
+    // 1.0.2 extras
+    show_extras: bool,
+    live_extras: extras::LiveExtras,
+    tts: Option<extras::TtsQueue>,
+    web_remote: Option<webremote::WebRemote>,
+    reastream_rx: Option<extras::ReaStreamReceiver>,
+    counter_value: i64,
+    timer_started: Option<Instant>,
+    last_event_len: usize,
+    youtube_key: String,
+    cast_addr: String,
+    auto_rule_window: String,
+    auto_rule_scene: String,
+    last_auto_check: Instant,
+    extras_status: String,
 }
 
 impl AdiStudio {
@@ -291,6 +310,20 @@ impl AdiStudio {
             language_id: false,
             source_search: String::new(),
             group_child_kind: SourceKind::Text,
+            show_extras: false,
+            live_extras: extras::LiveExtras::default(),
+            tts: None,
+            web_remote: None,
+            reastream_rx: None,
+            counter_value: 0,
+            timer_started: None,
+            last_event_len: 0,
+            youtube_key: String::new(),
+            cast_addr: String::new(),
+            auto_rule_window: String::new(),
+            auto_rule_scene: String::new(),
+            last_auto_check: Instant::now(),
+            extras_status: String::new(),
         };
         app.sync_providers();
         app
@@ -381,7 +414,7 @@ impl AdiStudio {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = dir.join(format!("AdiStudio-{secs}.mp4"));
+        let path = dir.join(format!("AdiStudio-{secs}.{}", self.profile.record_format));
         self.engine.send(EngineCmd::StartRecord(path));
     }
 
@@ -398,9 +431,24 @@ impl AdiStudio {
                     Some("Enter the Server URL and stream key from your platform first.".into());
                 return;
             }
+            let youtube = if self.profile.youtube_enabled {
+                match extras::validate_youtube_key(&self.youtube_key) {
+                    Ok(()) => Some((
+                        extras::youtube_rtmp_url().to_string(),
+                        self.youtube_key.clone(),
+                    )),
+                    Err(e) => {
+                        self.notice = Some(e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             self.engine.send(EngineCmd::StartStream {
                 url: self.profile.rtmp_url.clone(),
                 key: self.stream_key.clone(),
+                youtube,
             });
         }
     }
@@ -456,7 +504,12 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> eg
     let painter = ui.painter();
     let bg = if resp.hovered() { PANEL } else { PANEL2 };
     painter.rect_filled(rect, 4.0, bg);
-    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
     let color = if active { AMBER } else { TEXT };
     let stroke = egui::Stroke::new(1.6, color);
     let c = rect.center();
@@ -473,34 +526,66 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> eg
             painter.circle_filled(c, 2.4, color);
             if icon == Icon::EyeOff {
                 painter.line_segment(
-                    [egui::pos2(c.x - 8.0, c.y + 6.0), egui::pos2(c.x + 8.0, c.y - 6.0)],
+                    [
+                        egui::pos2(c.x - 8.0, c.y + 6.0),
+                        egui::pos2(c.x + 8.0, c.y - 6.0),
+                    ],
                     egui::Stroke::new(1.8, RED),
                 );
             }
         }
         Icon::Lock | Icon::Unlock => {
-            let body = egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), egui::vec2(11.0, 8.0));
+            let body =
+                egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), egui::vec2(11.0, 8.0));
             painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
             painter.circle_filled(egui::pos2(c.x, c.y + 2.5), 1.8, color);
             let shackle: Vec<egui::Pos2> = (0..=10)
                 .map(|i| {
                     let t = std::f32::consts::PI + i as f32 / 10.0 * std::f32::consts::PI;
-                    let lift = if icon == Icon::Unlock && i > 5 { -2.5 } else { 0.0 };
+                    let lift = if icon == Icon::Unlock && i > 5 {
+                        -2.5
+                    } else {
+                        0.0
+                    };
                     egui::pos2(c.x + t.cos() * 4.0, c.y - 1.5 + t.sin() * 4.0 + lift)
                 })
                 .collect();
             painter.add(egui::Shape::line(shackle, stroke));
         }
         Icon::Plus => {
-            painter.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], stroke);
-            painter.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)],
+                stroke,
+            );
         }
         Icon::Trash => {
-            painter.line_segment([egui::pos2(c.x - 6.0, c.y - 4.0), egui::pos2(c.x + 6.0, c.y - 4.0)], stroke);
-            painter.line_segment([egui::pos2(c.x - 2.0, c.y - 7.0), egui::pos2(c.x + 2.0, c.y - 7.0)], stroke);
-            let body = egui::Rect::from_min_max(egui::pos2(c.x - 4.5, c.y - 3.0), egui::pos2(c.x + 4.5, c.y + 7.0));
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 6.0, c.y - 4.0),
+                    egui::pos2(c.x + 6.0, c.y - 4.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.0, c.y - 7.0),
+                    egui::pos2(c.x + 2.0, c.y - 7.0),
+                ],
+                stroke,
+            );
+            let body = egui::Rect::from_min_max(
+                egui::pos2(c.x - 4.5, c.y - 3.0),
+                egui::pos2(c.x + 4.5, c.y + 7.0),
+            );
             painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment([egui::pos2(c.x, c.y - 1.0), egui::pos2(c.x, c.y + 5.0)], stroke);
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 1.0), egui::pos2(c.x, c.y + 5.0)],
+                stroke,
+            );
         }
         Icon::Gear => {
             painter.circle_stroke(c, 4.0, stroke);
@@ -889,6 +974,7 @@ impl eframe::App for AdiStudio {
             self.last_save = Instant::now();
         }
         self.hotkeys(ctx);
+        self.tick_extras();
 
         let stats = self.engine.stats.lock().unwrap().clone();
 
@@ -1056,6 +1142,17 @@ impl eframe::App for AdiStudio {
                             }
                             if ui.button("Tutorial").clicked() {
                                 self.show_tutorial = true;
+                                ui.close();
+                            }
+                            if ui
+                                .button("Extras: Remote / Plugins / Cast / Guest")
+                                .clicked()
+                            {
+                                self.show_extras = true;
+                                ui.close();
+                            }
+                            if ui.button("Save Replay Clip").clicked() {
+                                self.save_replay();
                                 ui.close();
                             }
                             if ui.button("Welcome / Language / UI Scale").clicked() {
@@ -1534,7 +1631,8 @@ impl AdiStudio {
         };
         self.selected_source = scene.sources.last().map(|s| s.id);
         self.sync_providers();
-        self.notice = Some("Template applied. Pick the game window and camera in Properties.".into());
+        self.notice =
+            Some("Template applied. Pick the game window and camera in Properties.".into());
     }
 
     fn dock_sources(&mut self, ui: &mut egui::Ui) {
@@ -1767,10 +1865,18 @@ impl AdiStudio {
                 _ => "Sign In".into(),
             };
             if ui
-                .add_sized([ui.available_width() * 0.52, 24.0], egui::Button::new(account_label))
+                .add_sized(
+                    [ui.available_width() * 0.52, 24.0],
+                    egui::Button::new(account_label),
+                )
                 .clicked()
             {
-                if self.session.as_ref().map(|s| s.is_logged_in()).unwrap_or(false) {
+                if self
+                    .session
+                    .as_ref()
+                    .map(|s| s.is_logged_in())
+                    .unwrap_or(false)
+                {
                     self.show_account = true;
                 } else {
                     self.show_signin = true;
@@ -1790,7 +1896,10 @@ impl AdiStudio {
                 "Start Virtual Camera"
             };
             if ui
-                .add_sized([ui.available_width() * 0.62, 24.0], egui::Button::new(vcam_label))
+                .add_sized(
+                    [ui.available_width() * 0.62, 24.0],
+                    egui::Button::new(vcam_label),
+                )
                 .clicked()
             {
                 if vcam::is_enabled() {
@@ -2375,7 +2484,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.1");
+                    ui.heading("AdiStudio 1.0.2");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -2412,7 +2521,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.label("Profile JSON path:");
+                    ui.label("Profile / OBS / Streamlabs / .ttls file path:");
                     ui.text_edit_singleline(&mut self.import_path);
                     ui.horizontal(|ui| {
                         if ui.button("Import").clicked() {
@@ -2420,6 +2529,19 @@ impl AdiStudio {
                                 .map_err(|e| e.to_string())
                                 .and_then(|t| {
                                     serde_json::from_str::<Profile>(&t).map_err(|e| e.to_string())
+                                })
+                                .or_else(|_| {
+                                    let mut next = self.profile.next_id;
+                                    extras::import_collection(self.import_path.trim(), &mut next)
+                                        .map(|(scenes, kind)| {
+                                            let mut p = self.profile.clone();
+                                            p.scenes = scenes;
+                                            p.active_scene = 0;
+                                            p.next_id = next;
+                                            self.notice =
+                                                Some(format!("Imported {kind} collection."));
+                                            p
+                                        })
                                 }) {
                                 Ok(mut p) => {
                                     if p.scenes.is_empty() {
@@ -2512,6 +2634,288 @@ impl AdiStudio {
         if self.show_live_summary {
             self.live_summary_dialog(ctx);
         }
+        if self.show_extras {
+            self.extras_window(ctx);
+        }
+    }
+
+    fn save_replay(&mut self) {
+        let dir = PathBuf::from(&self.profile.record_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("AdiStudio-replay-{secs}.mp4"));
+        let want = if self.profile.replay_secs == 0 {
+            30
+        } else {
+            self.profile.replay_secs
+        };
+        self.engine.send(EngineCmd::SaveReplay { secs: want, path });
+        self.notice = Some("Saving replay clip...".into());
+    }
+
+    fn tick_extras(&mut self) {
+        // live snapshot for chatbox/counter sources + pin/viewer/TTS
+        let (events, viewers, likes) = {
+            let st = self.live.state.lock().unwrap();
+            (st.events.clone(), st.viewers, st.likes)
+        };
+        if events.len() > self.last_event_len {
+            for ev in events.iter().skip(self.last_event_len) {
+                self.live_extras.observe(&ev.kind, &ev.user);
+                if self.profile.tts_enabled
+                    && matches!(ev.kind.as_str(), "gift" | "follow" | "chat")
+                {
+                    if self.tts.is_none() {
+                        self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                    }
+                    if let Some(tts) = &self.tts {
+                        tts.speak(&format!("{} {}", ev.user, ev.text));
+                    }
+                }
+            }
+        }
+        self.last_event_len = events.len();
+        let gifts = events.iter().filter(|e| e.kind == "gift").count() as u64;
+        extras::set_live_snapshot(extras::LiveSnapshot {
+            chat: events
+                .iter()
+                .filter(|e| e.kind == "chat" || e.kind == "gift" || e.kind == "follow")
+                .map(|e| (e.user.clone(), e.text.clone()))
+                .collect(),
+            viewers,
+            likes,
+            gifts,
+            pinned: self.live_extras.pinned.clone(),
+            counter_value: self.counter_value,
+            counter_label: "WINSTRIKE".into(),
+            timer_started: self.timer_started,
+            timer_label: "Timer".into(),
+        });
+        // auto-scene switcher (1s poll, Windows foreground window)
+        if self.profile.auto_scene_enabled
+            && self.last_auto_check.elapsed() > Duration::from_secs(1)
+        {
+            self.last_auto_check = Instant::now();
+            let title = extras::foreground_window_title();
+            if !title.is_empty() {
+                if let Some(scene_name) =
+                    extras::auto_scene_match(&self.profile.auto_scene_rules, &title)
+                {
+                    if let Some(idx) = self
+                        .profile
+                        .scenes
+                        .iter()
+                        .position(|s| s.name == scene_name)
+                    {
+                        if idx != self.profile.active_scene {
+                            self.switch_scene(idx);
+                        }
+                    }
+                }
+            }
+        }
+        // web remote service lifecycle + actions
+        if self.profile.web_remote_enabled && self.web_remote.is_none() {
+            match webremote::WebRemote::start(self.profile.web_remote_port) {
+                Ok(r) => {
+                    self.extras_status = format!("Web Remote: {}", r.url());
+                    self.web_remote = Some(r);
+                }
+                Err(e) => {
+                    self.extras_status = e;
+                    self.profile.web_remote_enabled = false;
+                }
+            }
+        }
+        if !self.profile.web_remote_enabled && self.web_remote.is_some() {
+            if let Some(r) = self.web_remote.take() {
+                r.stop();
+            }
+        }
+        if let Some(remote) = &self.web_remote {
+            {
+                let stats = self.engine.stats.lock().unwrap();
+                let mut st = remote.state.lock().unwrap();
+                st.scenes = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+                st.active_scene = self.profile.active_scene;
+                st.streaming = stats.streaming;
+                st.recording = stats.recording;
+                st.mic_muted = self.profile.mic_muted;
+                st.desktop_muted = self.profile.desktop_muted;
+                st.viewers = viewers;
+            }
+            for action in remote.drain_actions() {
+                match action {
+                    webremote::RemoteAction::SwitchScene(i) => self.switch_scene(i),
+                    webremote::RemoteAction::ToggleMicMute => {
+                        self.profile.mic_muted = !self.profile.mic_muted
+                    }
+                    webremote::RemoteAction::ToggleDesktopMute => {
+                        self.profile.desktop_muted = !self.profile.desktop_muted
+                    }
+                    webremote::RemoteAction::ToggleRecord => self.toggle_record(),
+                    webremote::RemoteAction::ToggleStream => self.toggle_stream(),
+                    webremote::RemoteAction::SaveReplay => self.save_replay(),
+                    webremote::RemoteAction::Transition => self.transition(),
+                    webremote::RemoteAction::SoundPad(i) => {
+                        if let Some(pad) = self.profile.soundboard.get(i).cloned() {
+                            let _ =
+                                audio::play_soundboard(&self.audio_state, &pad.path, pad.volume);
+                        }
+                    }
+                }
+            }
+        }
+        // ReaStream receiver lifecycle
+        if self.profile.reastream_enabled && self.reastream_rx.is_none() {
+            match extras::ReaStreamReceiver::start(
+                extras::REASTREAM_PORT,
+                self.profile.reastream_identifier.clone(),
+                self.audio_state.clone(),
+            ) {
+                Ok(rx) => self.reastream_rx = Some(rx),
+                Err(e) => {
+                    self.extras_status = e;
+                    self.profile.reastream_enabled = false;
+                }
+            }
+        }
+        if !self.profile.reastream_enabled && self.reastream_rx.is_some() {
+            if let Some(rx) = self.reastream_rx.take() {
+                rx.stop();
+            }
+        }
+    }
+
+    fn extras_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Extras: Remote / Plugins / Cast / Guest")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Web Remote / Local API").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.web_remote_enabled, "Enable Web Remote (phone browser, token QR)");
+                    if let Some(remote) = &self.web_remote {
+                        ui.label(egui::RichText::new(remote.url()).size(11.5).color(GREEN));
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Counter & Timer").strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        if ui.button("-1").clicked() { self.counter_value -= 1; }
+                        ui.label(format!("WINSTRIKE {}", self.counter_value));
+                        if ui.button("+1").clicked() { self.counter_value += 1; }
+                        if ui.button("Reset").clicked() { self.counter_value = 0; }
+                        if ui.button(if self.timer_started.is_some() { "Stop Timer" } else { "Start Timer" }).clicked() {
+                            self.timer_started = if self.timer_started.is_some() { None } else { Some(Instant::now()) };
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Pin Comment + Viewers").strong().color(TEXT));
+                    if let Some((u, t)) = self.live_extras.pinned.clone() {
+                        ui.label(format!("Pinned: {u}: {t}"));
+                        if ui.button("Unpin").clicked() { self.live_extras.unpin(); }
+                    }
+                    ui.label(egui::RichText::new(format!(
+                        "Recent viewers ({}): {}",
+                        self.live_extras.viewers_seen.len(),
+                        self.live_extras.viewers_seen.join(", ")
+                    )).size(11.5).color(DIM));
+                    let last_chat = {
+                        let st = self.live.state.lock().unwrap();
+                        st.events.iter().rev().find(|e| e.kind == "chat").map(|e| (e.user.clone(), e.text.clone()))
+                    };
+                    if let Some((u, t)) = last_chat {
+                        if ui.button(format!("Pin latest chat ({u})")).clicked() {
+                            self.live_extras.pin(&u, &t);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Plugins (local, sandboxed)").strong().color(TEXT));
+                    let plugins_dir = profile_path().parent().map(|p| p.join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"));
+                    ui.label(egui::RichText::new(format!("Folder: {}", plugins_dir.display())).size(11.0).color(DIM));
+                    if ui.button("Install Example Clock Plugin").clicked() {
+                        match extras::install_example_plugin(&plugins_dir) {
+                            Ok(_) => self.extras_status = "Example plugin installed.".into(),
+                            Err(e) => self.extras_status = e,
+                        }
+                    }
+                    match extras::scan_plugins(&plugins_dir) {
+                        Ok(plugins) => {
+                            for plugin in plugins {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{} v{} ({})", plugin.manifest.name, plugin.manifest.version, plugin.manifest.kind));
+                                    if ui.button("Add as Source").clicked() {
+                                        let mut src = self.profile.new_source(SourceKind::PluginOverlay);
+                                        src.name = plugin.manifest.name.clone();
+                                        src.media_path = plugin.entry_path.display().to_string();
+                                        self.active_scene_mut().sources.push(src);
+                                        self.sync_providers();
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => { ui.label(egui::RichText::new(e).color(AMBER).size(11.5)); }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Mobile Cast (scrcpy / AirPlay)").strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        ui.label("Phone IP:port (Wi-Fi)");
+                        ui.text_edit_singleline(&mut self.cast_addr);
+                    });
+                    ui.horizontal(|ui| {
+                        for kind in [extras::CastKind::AndroidUsb, extras::CastKind::AndroidWifi, extras::CastKind::IphoneAirPlay, extras::CastKind::IphoneUsb] {
+                            if ui.button(kind.label()).clicked() {
+                                match extras::launch_cast(kind, &self.cast_addr) {
+                                    Ok(msg) => self.extras_status = msg,
+                                    Err(e) => self.extras_status = e,
+                                }
+                            }
+                        }
+                    });
+                    ui.label(egui::RichText::new("scrcpy is Apache-2.0 (install separately or place next to AdiStudio). AirPlay receivers are GPL and are only launched if you installed one yourself.").size(11.0).color(DIM));
+                    ui.separator();
+                    ui.label(egui::RichText::new("Multi-Guest").strong().color(TEXT));
+                    ui.label(egui::RichText::new(extras::guest_invite_text(&extras::local_ip())).size(11.5).color(DIM));
+                    if ui.button("Add Guest Feed Source").clicked() {
+                        let mut src = self.profile.new_source(SourceKind::Guest);
+                        src.name = "Guest".into();
+                        src.device_id = extras::GUEST_RTMP_PORT.to_string();
+                        self.active_scene_mut().sources.push(src);
+                        self.sync_providers();
+                    }
+                    ui.label(egui::RichText::new("Platform co-host invite has no verified lawful endpoint; guest feed above is real RTMP. Invite errors are shown honestly, never faked.").size(11.0).color(DIM));
+                    ui.separator();
+                    ui.label(egui::RichText::new("Auto-Scene Switcher").strong().color(TEXT));
+                    ui.checkbox(&mut self.profile.auto_scene_enabled, "Switch scene by foreground window title");
+                    ui.horizontal(|ui| {
+                        ui.label("Window contains");
+                        ui.text_edit_singleline(&mut self.auto_rule_window);
+                        ui.label("Scene");
+                        ui.text_edit_singleline(&mut self.auto_rule_scene);
+                        if ui.button("Add Rule").clicked() {
+                            self.profile.auto_scene_rules.push(extras::AutoSceneRule {
+                                window_contains: self.auto_rule_window.clone(),
+                                scene_name: self.auto_rule_scene.clone(),
+                            });
+                        }
+                    });
+                    for rule in self.profile.auto_scene_rules.clone() {
+                        ui.label(egui::RichText::new(format!("\"{}\" -> {}", rule.window_contains, rule.scene_name)).size(11.5).color(DIM));
+                    }
+                    if !self.extras_status.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(&self.extras_status).size(11.5).color(AMBER));
+                    }
+                });
+            });
+        if !open {
+            self.show_extras = false;
+        }
     }
 
     fn welcome_dialog(&mut self, ctx: &egui::Context) {
@@ -2521,7 +2925,11 @@ impl AdiStudio {
             .collapsible(false)
             .default_width(420.0)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Language / Bahasa").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new("Language / Bahasa")
+                        .strong()
+                        .color(TEXT),
+                );
                 ui.horizontal(|ui| {
                     if ui.radio(!self.language_id, "English").clicked() {
                         self.language_id = false;
@@ -2544,7 +2952,10 @@ impl AdiStudio {
                 ui.horizontal(|ui| {
                     for scale in [1.0f32, 1.1, 1.25, 1.5] {
                         if ui
-                            .radio((self.ui_scale - scale).abs() < 0.01, format!("{}%", (scale * 100.0) as i32))
+                            .radio(
+                                (self.ui_scale - scale).abs() < 0.01,
+                                format!("{}%", (scale * 100.0) as i32),
+                            )
                             .clicked()
                         {
                             self.ui_scale = scale;
@@ -3266,7 +3677,13 @@ impl AdiStudio {
                     if ui.button("Cancel").clicked() {
                         self.show_add_source = false;
                     }
-                    let can_add = match self.add_kind { SourceKind::MobileCast => true, _ => !self.add_kind.is_capture() || !self.add_device_id.trim().is_empty() };
+                    let can_add = match self.add_kind {
+                        SourceKind::MobileCast
+                        | SourceKind::Guest
+                        | SourceKind::Chatbox
+                        | SourceKind::Counter => true,
+                        _ => !self.add_kind.is_capture() || !self.add_device_id.trim().is_empty(),
+                    };
                     if ui
                         .add_enabled(
                             can_add,
@@ -3285,7 +3702,7 @@ impl AdiStudio {
                             SourceKind::Image | SourceKind::ImageSlideshow => {
                                 src.image_path = self.add_device_id.trim().to_string();
                             }
-                            SourceKind::Media | SourceKind::Browser => {
+                            SourceKind::Media | SourceKind::Browser | SourceKind::PluginOverlay => {
                                 src.media_path = self.add_device_id.trim().to_string();
                             }
                             SourceKind::NestedScene => {
@@ -3602,6 +4019,18 @@ impl AdiStudio {
                             if let Some(s) = self.selected_mut() { s.scene_ref = scene_ref; }
                         }
                     }
+                    SourceKind::Chatbox => {
+                        ui.label(egui::RichText::new("Shows latest LIVE chat with pinned comment. CSS preset in Filters.").size(11.5).color(DIM));
+                    }
+                    SourceKind::Counter => {
+                        ui.label(egui::RichText::new("WINSTRIKE counter + timer. Control in Tools > Extras.").size(11.5).color(DIM));
+                    }
+                    SourceKind::Guest => {
+                        ui.label(egui::RichText::new(format!("Guest publishes RTMP to {}", extras::guest_invite_text(&extras::local_ip()))).size(11.5).color(DIM));
+                    }
+                    SourceKind::PluginOverlay => {
+                        ui.label(egui::RichText::new(format!("Plugin entry: {}", src.media_path)).size(11.5).color(DIM));
+                    }
                 }
                 ui.add_space(6.0);
                 let mut opacity = src.opacity;
@@ -3757,6 +4186,38 @@ impl AdiStudio {
                         }
                     }
                 });
+                ui.separator();
+                ui.label(egui::RichText::new("Face AR (camera/media)").strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    for style in extras::FaceArStyle::all() {
+                        if ui.radio(src.face_ar == style, style.label()).clicked() {
+                            if let Some(s) = self.selected_mut() {
+                                s.face_ar = style;
+                            }
+                        }
+                    }
+                });
+                ui.label(egui::RichText::new("Built-in face detection, no model download. Works best front-facing with good light.").size(11.0).color(DIM));
+                ui.separator();
+                ui.label(egui::RichText::new("Chatbox CSS Preset").strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    for preset in extras::CssPreset::all() {
+                        if ui.radio(src.css_preset == preset, preset.label()).clicked() {
+                            if let Some(s) = self.selected_mut() {
+                                s.css_preset = preset;
+                            }
+                        }
+                    }
+                });
+                let mut counter_label = src.counter_label.clone();
+                ui.horizontal(|ui| {
+                    ui.label("Counter label");
+                    if ui.text_edit_singleline(&mut counter_label).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.counter_label = counter_label;
+                        }
+                    }
+                });
                 if ui.button("Reset Filters").clicked() {
                     if let Some(s) = self.selected_mut() {
                         s.brightness = 0.0;
@@ -3889,6 +4350,12 @@ impl AdiStudio {
                         if let Some(err) = &stats.last_error {
                             ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
                         }
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("YouTube Double Stream").strong().color(TEXT));
+                        ui.checkbox(&mut self.profile.youtube_enabled, "Also stream to YouTube (second RTMP output)");
+                        ui.label(egui::RichText::new("YouTube stream key (session only)").size(11.5).color(DIM));
+                        ui.add(egui::TextEdit::singleline(&mut self.youtube_key).password(true));
+                        ui.label(egui::RichText::new("Uses rtmp://a.rtmp.youtube.com/live2 with your own key from YouTube Studio.").size(11.0).color(DIM));
                     }
                     SettingsTab::Output => {
                         ui.label(egui::RichText::new("Recording").strong().color(TEXT));
@@ -3939,6 +4406,33 @@ impl AdiStudio {
                                 .size(11.0)
                                 .color(DIM),
                         );
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Format / Tracks / Replay / Encoder").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.label("Record format");
+                            for fmt in ["mp4", "mkv", "flv"] {
+                                if ui.radio(self.profile.record_format == fmt, fmt.to_uppercase()).clicked() {
+                                    self.profile.record_format = fmt.into();
+                                }
+                            }
+                        });
+                        ui.checkbox(&mut self.profile.multitrack, "Multi-track recording (mix + mic + desktop + extras; MKV/MP4)");
+                        ui.horizontal(|ui| {
+                            ui.label("Replay buffer seconds (0=off)");
+                            ui.add(egui::DragValue::new(&mut self.profile.replay_secs).range(0..=300).speed(5));
+                            if ui.button("Save Replay Clip").clicked() {
+                                self.save_replay();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Encoder");
+                            for (v, label) in [("auto", "Auto (hardware first)"), ("hardware", "Hardware MF"), ("software", "Software OpenH264")] {
+                                if ui.radio(self.profile.encoder_pref == v, label).clicked() {
+                                    self.profile.encoder_pref = v.into();
+                                }
+                            }
+                        });
+                        ui.label(egui::RichText::new("Hardware = Windows Media Foundation NVENC/QSV/AMF when present, OpenH264 fallback. Applies next output start.").size(11.0).color(DIM));
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("Dual Output (landscape + portrait)").strong().color(TEXT));
                         ui.checkbox(
@@ -4054,6 +4548,60 @@ impl AdiStudio {
                                 );
                             }
                         }
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Pro Audio Expert + Ducking").strong().color(TEXT));
+                        ui.checkbox(&mut self.profile.pro_audio.enabled, "Enable mic chain (gain/gate/EQ/compressor/limiter)");
+                        {
+                            let pa = &mut self.profile.pro_audio;
+                            ui.horizontal(|ui| {
+                                ui.label("Gain dB");
+                                ui.add(egui::DragValue::new(&mut pa.gain_db).range(-30.0..=30.0).speed(0.5));
+                                ui.label("Gate dB");
+                                ui.add(egui::DragValue::new(&mut pa.gate_threshold_db).range(-80.0..=0.0).speed(0.5));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Comp dB");
+                                ui.add(egui::DragValue::new(&mut pa.comp_threshold_db).range(-60.0..=0.0).speed(0.5));
+                                ui.label("Ratio");
+                                ui.add(egui::DragValue::new(&mut pa.comp_ratio).range(1.0..=20.0).speed(0.1));
+                                ui.label("Makeup dB");
+                                ui.add(egui::DragValue::new(&mut pa.comp_makeup_db).range(0.0..=24.0).speed(0.5));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Limiter dB");
+                                ui.add(egui::DragValue::new(&mut pa.limiter_ceiling_db).range(-12.0..=0.0).speed(0.1));
+                                ui.label("EQ L/M/H dB");
+                                ui.add(egui::DragValue::new(&mut pa.eq_low_db).range(-15.0..=15.0).speed(0.5));
+                                ui.add(egui::DragValue::new(&mut pa.eq_mid_db).range(-15.0..=15.0).speed(0.5));
+                                ui.add(egui::DragValue::new(&mut pa.eq_high_db).range(-15.0..=15.0).speed(0.5));
+                            });
+                            ui.checkbox(&mut pa.ducking_enabled, "Sidechain ducking (desktop dips while you talk)");
+                            ui.horizontal(|ui| {
+                                ui.label("Duck amount dB");
+                                ui.add(egui::DragValue::new(&mut pa.ducking_amount_db).range(-30.0..=0.0).speed(0.5));
+                                ui.label("Threshold dB");
+                                ui.add(egui::DragValue::new(&mut pa.ducking_threshold_db).range(-60.0..=0.0).speed(0.5));
+                            });
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("ReaStream DAW Receiver").strong().color(TEXT));
+                        ui.checkbox(&mut self.profile.reastream_enabled, "Receive DAW audio over UDP 58775 into mixer");
+                        ui.horizontal(|ui| {
+                            ui.label("Identifier");
+                            ui.text_edit_singleline(&mut self.profile.reastream_identifier);
+                        });
+                        ui.label(egui::RichText::new("Packet format is not publicly documented by Cockos; AdiStudio accepts ReaStream-style UDP. If your DAW does not connect, route via desktop/per-app audio.").size(11.0).color(DIM));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
+                        ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud (Windows SAPI voice, into mix)");
+                        if ui.button("Test TTS").clicked() {
+                            if self.tts.is_none() {
+                                self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                            }
+                            if let Some(tts) = &self.tts {
+                                tts.speak("AdiStudio text to speech test");
+                            }
+                        }
                         let (mic_err, desk_err) = {
                             let st = self.audio_state.lock().unwrap();
                             (st.mic.error.clone(), st.desktop.error.clone())
@@ -4139,7 +4687,7 @@ impl AdiStudio {
                     }
                     SettingsTab::Updates => {
                         ui.label(egui::RichText::new("Updates").strong().color(TEXT));
-                        ui.label("AdiStudio 1.0.1. Updates are published as GitHub Releases on 0xAstrophile/AdiStudio.");
+                        ui.label("AdiStudio 1.0.2. Updates are published as GitHub Releases on 0xAstrophile/AdiStudio.");
                         if ui.button("Check for Updates (GitHub Releases)").clicked() {
                             open_url("https://github.com/0xAstrophile/AdiStudio/releases");
                         }
@@ -4167,7 +4715,7 @@ impl AdiStudio {
                         }
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.1");
+                        ui.heading("AdiStudio 1.0.2");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -4241,6 +4789,29 @@ fn cli_modes(args: &[String]) -> Option<i32> {
         }
         return Some(0);
     }
+    if let Some(pos) = args.iter().position(|a| a == "--browser-audio-test") {
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        let audio_state = audio::new_shared();
+        let mut providers = Providers::new();
+        providers.set_audio(audio_state.clone());
+        providers.sync_cfg(&[(
+            7,
+            capture::ProviderConfig {
+                kind: SourceKind::Browser,
+                media_path: url,
+                ..Default::default()
+            },
+        )]);
+        std::thread::sleep(Duration::from_secs(8));
+        let packets = browser::BROWSER_AUDIO_PACKETS.load(std::sync::atomic::Ordering::SeqCst);
+        let peak = audio_state.lock().unwrap().browser.peak;
+        let err = providers
+            .state(7)
+            .and_then(|st| st.lock().unwrap().error.clone());
+        println!("browser-audio packets={packets} peak={peak:.3} error={err:?}");
+        providers.stop_all();
+        return Some(if packets > 0 && peak > 0.01 { 0 } else { 1 });
+    }
     if let Some(pos) = args.iter().position(|a| a == "--capture-test") {
         let out = args
             .get(pos + 1)
@@ -4288,7 +4859,10 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     if let Some(pos) = args.iter().position(|a| a == "--media-test") {
         // --media-test <file.mp4> <out.png>: play media source, capture frame+audio
         let file = args.get(pos + 1).cloned().unwrap_or_default();
-        let out = args.get(pos + 2).cloned().unwrap_or_else(|| "media.png".into());
+        let out = args
+            .get(pos + 2)
+            .cloned()
+            .unwrap_or_else(|| "media.png".into());
         if let Ok(f) = media::Mp4File::open(&file) {
             eprintln!(
                 "media tracks video={:?} audio_samples={:?} asc={:?}",
@@ -4432,7 +5006,9 @@ fn cli_modes(args: &[String]) -> Option<i32> {
         std::thread::sleep(Duration::from_millis(800));
         let frame = providers.frames().get(&9).cloned();
         let audio_peak = audio_state.lock().unwrap().media.peak;
-        let err = providers.state(9).and_then(|st| st.lock().unwrap().error.clone());
+        let err = providers
+            .state(9)
+            .and_then(|st| st.lock().unwrap().error.clone());
         drop(client);
         providers.stop_all();
         match frame {
@@ -4465,6 +5041,12 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     if args.iter().any(|a| a == "--dual") {
         profile.dual_output = true;
     }
+    if args.iter().any(|a| a == "--multitrack") {
+        profile.multitrack = true;
+    }
+    if args.iter().any(|a| a == "--replay") {
+        profile.replay_secs = 30;
+    }
     if let Some(preset) = args
         .iter()
         .position(|a| a == "--preset")
@@ -4493,7 +5075,11 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     if let Some(pos) = stream {
         let url = args.get(pos + 1).cloned().unwrap_or_default();
         let key = args.get(pos + 2).cloned().unwrap_or_default();
-        engine.send(EngineCmd::StartStream { url, key });
+        let youtube = args
+            .iter()
+            .position(|a| a == "--youtube")
+            .and_then(|p| Some((args.get(p + 1)?.clone(), args.get(p + 2)?.clone())));
+        engine.send(EngineCmd::StartStream { url, key, youtube });
     }
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(secs) {
@@ -4523,6 +5109,25 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     );
     for ev in &stats.events {
         println!("event: {ev}");
+    }
+    if args.iter().any(|a| a == "--replay") {
+        if let Some(pos) = args.iter().position(|a| a == "--replay-path") {
+            if let Some(path) = args.get(pos + 1) {
+                engine.send(EngineCmd::SaveReplay {
+                    secs: 3,
+                    path: PathBuf::from(path),
+                });
+                std::thread::sleep(Duration::from_millis(600));
+                let stats = engine.stats.lock().unwrap().clone();
+                println!(
+                    "replay_buffered={:.1}s error={:?}",
+                    stats.replay_buffered_secs, stats.last_error
+                );
+                for ev in &stats.events {
+                    println!("event: {ev}");
+                }
+            }
+        }
     }
     engine.shutdown();
     audio_capture.stop();

@@ -163,3 +163,29 @@ A: [ ] 90 baris di atas masing-masing ADA dengan screenshot+tes, atau dinyatakan
 B (laptop/akun Ximena saja): [ ] install di laptop kentang RAM/CPU idle/preview/LIVE; [ ] WGC display/window/game, webcam/capture card HDMI, WASAPI mic/desktop/per-app; [ ] QR scan+browser login+switch account; [ ] Manage Broadcast create room eligibility+judul/kategori/tag; [ ] LIVE nyata chat/gift/follow/like/viewer/chat send/alert/wishes/pin/goody bag/highlight/boost; [ ] Pause LIVE saat LIVE; [ ] Dual LIVE dua orientasi+YouTube double; [ ] mobile cast Android USB/Wi-Fi+scrcpy phone camera+iPhone AirPlay/USB; [ ] virtual camera muncul di Camera/Chrome/Zoom; [ ] browser source widget nyata; [ ] multi-guest/goody bag resmi bila eligible; [ ] sesi panjang stabil+diagnostics copy report.
 
 Kesimpulan jujur saat ini menurut AUDIT: inti studio+platform wiring sudah banyak, tapi item ⭐ di atas membuat klaim "sama persis 100%" **belum** sah.
+
+## Status fase 1.0.2 (2026-12-25)
+
+Per item yang sebelumnya BELUM/BEDA (detail bukti di AUDIT.md +
+RESEARCH_102.md):
+
+- PERSIS TERBUKTI (server): Web Remote/API token; Plugins lokal +
+  contoh clock; Replay buffer; Auto-scene (logika); Multi-track MKV;
+  Record MKV/FLV; Import OBS/Streamlabs/.ttls; YouTube double RTMP
+  (tes lokal); Pro-audio expert + ducking; Pin comment + viewer
+  list (lokal dari event nyata); Preset CSS + Chatbox/Counter
+  source; Guest feed RTMP.
+- ADA TAPI BEDA: Face AR (deteksi bawaan tanpa model ML, akurasi di
+  bawah MediaPipe); ReaStream (format/port Cockos tidak
+  terdokumentasi publik, receiver UDP sendiri); scrcpy (dijalankan
+  bila terinstal user, belum dibundel) / AirPlay (receiver GPL
+  tidak dibundel); Multi-guest platform (tidak ada endpoint invite
+  lawful terverifikasi); Boost (handoff web resmi); Viewer Wishes
+  (lokal, bukan gift bar resmi); Signing (endpoint terproteksi bisa
+  menolak); Metadata mid-live (tidak terdokumentasi); Audio browser
+  source (media element saja); Hardware encoder MF (compile
+  terbukti, GPU nyata laptop); Backend MF media (compile saja);
+  TTS (SAPI Windows, server tanpa engine = error jujur).
+- HANYA LAPTOP-AKUN: semua verifikasi hardware/akun/LIVE nyata
+  (lihat AUDIT.md). Bar 100% BELUM tercapai; jangan klaim/kabari
+  sebagai 100%.

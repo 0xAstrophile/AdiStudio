@@ -206,8 +206,13 @@ pub fn wasapi_loopback(state: SharedAudio, stop: Arc<AtomicBool>, app_pid: u32) 
     let (name, mut client) = if app_pid != 0 {
         match AudioClient::new_application_loopback_client(app_pid, true) {
             Ok(c) => (format!("App audio (pid {app_pid})"), c),
-            Err(e) => return fail(&state, format!(
-                "Per-app audio capture unavailable for pid {app_pid} (needs Windows 11): {e}")),
+            Err(e) => {
+                return fail(
+                    &state,
+                    format!(
+                "Per-app audio capture unavailable for pid {app_pid} (needs Windows 11): {e}"),
+                )
+            }
         }
     } else {
         let enumerator = match DeviceEnumerator::new() {

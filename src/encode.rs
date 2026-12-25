@@ -194,6 +194,40 @@ impl Encoders {
     }
 }
 
+/// Standalone AAC encoder for extra multi-track recording buses.
+pub struct AacTrackEncoder {
+    audio: AacLcEncoder,
+    buffer: Vec<i16>,
+}
+
+impl AacTrackEncoder {
+    pub fn new(audio_kbps: u32) -> Result<Self, String> {
+        let cfg = AacLcEncoderConfig::new(48_000, 2, audio_kbps.max(32) * 1000)
+            .map_err(|e| format!("AAC config failed: {e}"))?;
+        Ok(Self {
+            audio: AacLcEncoder::new(cfg).map_err(|e| format!("AAC init failed: {e}"))?,
+            buffer: Vec::new(),
+        })
+    }
+    pub fn encode(&mut self, pcm: &[f32]) -> Result<Vec<Vec<u8>>, String> {
+        for s in pcm {
+            self.buffer.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        let mut out = Vec::new();
+        while self.buffer.len() >= 1024 * 2 {
+            let chunk: Vec<i16> = self.buffer.drain(..1024 * 2).collect();
+            if let Some(au) = self
+                .audio
+                .push_frame_i16_raw(&chunk)
+                .map_err(|e| format!("AAC encode failed: {e}"))?
+            {
+                out.push(au);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

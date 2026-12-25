@@ -87,14 +87,27 @@ impl Lut {
         let mut data = Vec::new();
         for line in text.lines() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') { continue; }
-            if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
-                size = rest.trim().parse().map_err(|_| "bad LUT_3D_SIZE".to_string())?;
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line.starts_with("TITLE") || line.starts_with("DOMAIN") || line.starts_with("LUT_1D") { continue; }
-            let parts: Vec<f32> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if parts.len() == 3 { data.push([parts[0], parts[1], parts[2]]); }
+            if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
+                size = rest
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad LUT_3D_SIZE".to_string())?;
+                continue;
+            }
+            if line.starts_with("TITLE") || line.starts_with("DOMAIN") || line.starts_with("LUT_1D")
+            {
+                continue;
+            }
+            let parts: Vec<f32> = line
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if parts.len() == 3 {
+                data.push([parts[0], parts[1], parts[2]]);
+            }
         }
         if size < 2 || data.len() != size * size * size {
             return Err(format!("LUT size {size} but {} entries", data.len()));
@@ -138,12 +151,18 @@ pub fn lut_for(path: &str) -> Option<Arc<Lut>> {
     use std::sync::Mutex;
     static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Option<Arc<Lut>>>>> =
         std::sync::OnceLock::new();
-    if path.is_empty() { return None; }
+    if path.is_empty() {
+        return None;
+    }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = cache.lock().unwrap();
-    if let Some(v) = map.get(path) { return v.clone(); }
-    let loaded = std::fs::read_to_string(path).ok()
-        .and_then(|t| Lut::parse(&t).ok()).map(Arc::new);
+    if let Some(v) = map.get(path) {
+        return v.clone();
+    }
+    let loaded = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| Lut::parse(&t).ok())
+        .map(Arc::new);
     map.insert(path.to_owned(), loaded.clone());
     loaded
 }
@@ -151,12 +170,17 @@ pub fn lut_for(path: &str) -> Option<Arc<Lut>> {
 /// Chroma key alpha multiplier: 0 at the key color, 1 beyond
 /// similarity+smoothness (distance in normalized RGB, scaled like OBS).
 pub fn chroma_alpha(rgb: [f32; 3], src: &Source) -> f32 {
-    if !src.chroma_enabled { return 1.0; }
-    let key = [src.chroma_color[0] as f32 / 255.0,
-               src.chroma_color[1] as f32 / 255.0,
-               src.chroma_color[2] as f32 / 255.0];
+    if !src.chroma_enabled {
+        return 1.0;
+    }
+    let key = [
+        src.chroma_color[0] as f32 / 255.0,
+        src.chroma_color[1] as f32 / 255.0,
+        src.chroma_color[2] as f32 / 255.0,
+    ];
     // weight green less for green-screen, use chroma-plane distance
-    let d = ((rgb[0] - key[0]).powi(2) + (rgb[1] - key[1]).powi(2) + (rgb[2] - key[2]).powi(2)).sqrt()
+    let d = ((rgb[0] - key[0]).powi(2) + (rgb[1] - key[1]).powi(2) + (rgb[2] - key[2]).powi(2))
+        .sqrt()
         / 3.0f32.sqrt();
     let sim = src.chroma_similarity.clamp(0.0, 1.0);
     let smooth = src.chroma_smoothness.clamp(0.001, 1.0);
@@ -164,7 +188,11 @@ pub fn chroma_alpha(rgb: [f32; 3], src: &Source) -> f32 {
 }
 
 fn apply_filters(px: &mut [f32; 4], src: &Source) {
-    if src.brightness == 0.0 && src.contrast == 1.0 && src.saturation == 1.0 && src.lut_path.is_empty() {
+    if src.brightness == 0.0
+        && src.contrast == 1.0
+        && src.saturation == 1.0
+        && src.lut_path.is_empty()
+    {
         return;
     }
     for c in px.iter_mut().take(3) {
@@ -189,7 +217,9 @@ fn apply_filters(px: &mut [f32; 4], src: &Source) {
         if let Some(lut) = lut_for(&src.lut_path) {
             let mapped = lut.sample([px[0], px[1], px[2]]);
             let k = src.lut_strength.clamp(0.0, 1.0);
-            for c in 0..3 { px[c] = px[c] * (1.0 - k) + mapped[c] * k; }
+            for c in 0..3 {
+                px[c] = px[c] * (1.0 - k) + mapped[c] * k;
+            }
         }
     }
 }
@@ -257,8 +287,20 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
                 let r = src.rounded_corners.clamp(0.0, 0.5) * dw.min(dh);
                 let lx = xx as f32 + 0.5 - dx;
                 let ly = yy as f32 + 0.5 - dy;
-                let cx = if lx < r { r } else if lx > dw - r { dw - r } else { lx };
-                let cy = if ly < r { r } else if ly > dh - r { dh - r } else { ly };
+                let cx = if lx < r {
+                    r
+                } else if lx > dw - r {
+                    dw - r
+                } else {
+                    lx
+                };
+                let cy = if ly < r {
+                    r
+                } else if ly > dh - r {
+                    dh - r
+                } else {
+                    ly
+                };
                 let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
                 if dist > r {
                     corner_a = 0.0;
@@ -293,7 +335,9 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
 
 /// Alert Box overlay drawn into program output (gift/follow alerts).
 pub fn draw_alert(dst: &mut Frame, text: &str) {
-    if text.is_empty() { return; }
+    if text.is_empty() {
+        return;
+    }
     let mut src = crate::model::Source::new(0, SourceKind::Text, 0);
     src.text = text.to_owned();
     src.font_size = 44.0;
@@ -303,7 +347,12 @@ pub fn draw_alert(dst: &mut Frame, text: &str) {
     let banner = Frame::solid(2, 2, [10, 12, 20, 200]);
     let mut banner_src = crate::model::Source::new(0, SourceKind::Color, 0);
     banner_src.opacity = 0.78;
-    blit(dst, &banner, (w * 0.18, h * 0.06, w * 0.64, h * 0.11), &banner_src);
+    blit(
+        dst,
+        &banner,
+        (w * 0.18, h * 0.06, w * 0.64, h * 0.11),
+        &banner_src,
+    );
     draw_text(dst, &src, (w * 0.20, h * 0.075, w * 0.60, h * 0.08), h);
 }
 
@@ -374,7 +423,14 @@ pub fn render_scene(
     capture_frames: &HashMap<u64, Arc<Frame>>,
     images: &mut ImageCache,
 ) -> Frame {
-    render_scene_in(scene, std::slice::from_ref(scene), width, height, capture_frames, images)
+    render_scene_in(
+        scene,
+        std::slice::from_ref(scene),
+        width,
+        height,
+        capture_frames,
+        images,
+    )
 }
 
 /// Render a scene at an output preset's canvas size for one orientation.
@@ -403,7 +459,14 @@ pub fn render_scene_in(
     images: &mut ImageCache,
 ) -> Frame {
     let mut dst = Frame::solid(width, height, [8, 9, 14, 255]);
-    render_sources(&scene.sources, all_scenes, &mut dst, capture_frames, images, 0);
+    render_sources(
+        &scene.sources,
+        all_scenes,
+        &mut dst,
+        capture_frames,
+        images,
+        0,
+    );
     dst
 }
 
@@ -415,10 +478,14 @@ fn render_sources(
     images: &mut ImageCache,
     depth: usize,
 ) {
-    if depth > 8 { return; }
+    if depth > 8 {
+        return;
+    }
     let (width, height) = (dst.width, dst.height);
     for src in sources {
-        if !src.visible { continue; }
+        if !src.visible {
+            continue;
+        }
         let rect = (
             src.x * width as f32,
             src.y * height as f32,
@@ -449,18 +516,35 @@ fn render_sources(
             | SourceKind::Camera
             | SourceKind::Media
             | SourceKind::MobileCast
-            | SourceKind::Browser => {
+            | SourceKind::Browser
+            | SourceKind::Guest
+            | SourceKind::PluginOverlay => {
                 if let Some(img) = capture_frames.get(&src.id) {
-                    blit(dst, img, rect, src);
+                    if src.face_ar != crate::extras::FaceArStyle::Off {
+                        let mut framed = (**img).clone();
+                        crate::extras::apply_face_ar(&mut framed, src.face_ar);
+                        blit(dst, &framed, rect, src);
+                    } else {
+                        blit(dst, img, rect, src);
+                    }
                 }
             }
+            SourceKind::Chatbox => draw_chatbox(dst, src, rect),
+            SourceKind::Counter => draw_counter(dst, src, rect),
             SourceKind::Group => {
                 // render children into a transparent temp at group size, then
                 // blit with the group's own opacity/filters/chroma
                 let gw = (rect.2.round() as u32).clamp(2, 3840);
                 let gh = (rect.3.round() as u32).clamp(2, 3840);
                 let mut temp = Frame::new(gw, gh);
-                render_sources(&src.children, all_scenes, &mut temp, capture_frames, images, depth + 1);
+                render_sources(
+                    &src.children,
+                    all_scenes,
+                    &mut temp,
+                    capture_frames,
+                    images,
+                    depth + 1,
+                );
                 blit(dst, &temp, rect, src);
             }
             SourceKind::NestedScene => {
@@ -468,7 +552,14 @@ fn render_sources(
                     let gw = (rect.2.round() as u32).clamp(2, 3840);
                     let gh = (rect.3.round() as u32).clamp(2, 3840);
                     let mut temp = Frame::new(gw, gh);
-                    render_sources(&nested.sources, all_scenes, &mut temp, capture_frames, images, depth + 1);
+                    render_sources(
+                        &nested.sources,
+                        all_scenes,
+                        &mut temp,
+                        capture_frames,
+                        images,
+                        depth + 1,
+                    );
                     blit(dst, &temp, rect, src);
                 }
             }
@@ -518,12 +609,7 @@ pub fn blend(a: &Frame, b: &Frame, t: f32) -> Frame {
 }
 
 /// Scene transition frame. t in 0..1: 0 = old scene, 1 = new scene.
-pub fn transition_frame(
-    kind: crate::model::TransitionKind,
-    a: &Frame,
-    b: &Frame,
-    t: f32,
-) -> Frame {
+pub fn transition_frame(kind: crate::model::TransitionKind, a: &Frame, b: &Frame, t: f32) -> Frame {
     use crate::model::TransitionKind as K;
     let t = t.clamp(0.0, 1.0);
     match kind {
@@ -696,38 +782,64 @@ mod tests {
         assert_eq!(chroma_alpha([0.0, 1.0, 0.0], &src), 0.0);
         assert_eq!(chroma_alpha([1.0, 0.0, 0.0], &src), 1.0);
         // green frame over red background keys out completely
-        let mut scene = crate::model::Scene { name: "t".into(), sources: vec![] };
+        let mut scene = crate::model::Scene {
+            name: "t".into(),
+            sources: vec![],
+        };
         let mut bg = p.new_source(SourceKind::Color);
         bg.color = [200, 0, 0];
         scene.sources.push(bg);
-        src.x = 0.0; src.y = 0.0; src.w = 1.0; src.h = 1.0;
+        src.x = 0.0;
+        src.y = 0.0;
+        src.w = 1.0;
+        src.h = 1.0;
         let id = src.id;
         scene.sources.push(src);
         let mut frames = HashMap::new();
         frames.insert(id, Arc::new(Frame::solid(16, 16, [0, 255, 0, 255])));
         let mut cache = ImageCache::new();
         let f = render_scene(&scene, 64, 64, &frames, &mut cache);
-        assert_eq!(&f.rgba[0..3], &[200, 0, 0], "chroma green must reveal background");
+        assert_eq!(
+            &f.rgba[0..3],
+            &[200, 0, 0],
+            "chroma green must reveal background"
+        );
         // identity LUT size 2 + invert-ish LUT
-        let lut = Lut::parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+        let lut =
+            Lut::parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")
+                .unwrap();
         let out = lut.sample([0.25, 0.5, 0.75]);
-        assert!((out[0] - 0.25).abs() < 0.01 && (out[1] - 0.5).abs() < 0.01 && (out[2] - 0.75).abs() < 0.01, "{out:?}");
+        assert!(
+            (out[0] - 0.25).abs() < 0.01
+                && (out[1] - 0.5).abs() < 0.01
+                && (out[2] - 0.75).abs() < 0.01,
+            "{out:?}"
+        );
     }
 
     #[test]
     fn group_and_nested_scene_render() {
         let mut p = Profile::default();
-        let mut inner = crate::model::Scene { name: "Inner".into(), sources: vec![] };
+        let mut inner = crate::model::Scene {
+            name: "Inner".into(),
+            sources: vec![],
+        };
         let mut c = p.new_source(SourceKind::Color);
         c.color = [0, 0, 220];
         inner.sources.push(c);
-        let mut main = crate::model::Scene { name: "Main".into(), sources: vec![] };
+        let mut main = crate::model::Scene {
+            name: "Main".into(),
+            sources: vec![],
+        };
         let mut bg = p.new_source(SourceKind::Color);
         bg.color = [10, 10, 10];
         main.sources.push(bg);
         // group with a red child covering left half of group
         let mut group = p.new_source(SourceKind::Group);
-        group.x = 0.0; group.y = 0.0; group.w = 0.5; group.h = 1.0;
+        group.x = 0.0;
+        group.y = 0.0;
+        group.w = 0.5;
+        group.h = 1.0;
         let mut child = p.new_source(SourceKind::Color);
         child.color = [220, 0, 0];
         group.children.push(child);
@@ -735,7 +847,10 @@ mod tests {
         // nested scene on right half
         let mut nested = p.new_source(SourceKind::NestedScene);
         nested.scene_ref = "Inner".into();
-        nested.x = 0.5; nested.y = 0.0; nested.w = 0.5; nested.h = 1.0;
+        nested.x = 0.5;
+        nested.y = 0.0;
+        nested.w = 0.5;
+        nested.h = 1.0;
         main.sources.push(nested);
         let scenes = vec![main.clone(), inner];
         let mut cache = ImageCache::new();
@@ -745,4 +860,90 @@ mod tests {
         assert_eq!(&f.rgba[left..left + 3], &[220, 0, 0], "group child");
         assert_eq!(&f.rgba[right..right + 3], &[0, 0, 220], "nested scene");
     }
+}
+
+/// Chatbox overlay source: latest real Live Feed chat with CSS preset.
+fn draw_chatbox(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    let snap = crate::extras::live_snapshot();
+    let (bg, name_c, text_c, accent) = src.css_preset.colors();
+    let (dx, dy, dw, dh) = rect;
+    let rows = 6usize;
+    let row_h = dh / rows as f32;
+    let start = snap.chat.len().saturating_sub(rows);
+    let mut lines: Vec<(String, String, bool)> = Vec::new();
+    if let Some((u, t)) = &snap.pinned {
+        lines.push((format!("PIN {u}"), t.clone(), true));
+    }
+    for (u, t) in snap.chat.iter().skip(start) {
+        lines.push((u.clone(), t.clone(), false));
+    }
+    for (i, (user, text, pinned)) in lines.iter().take(rows).enumerate() {
+        let y = dy + i as f32 * row_h;
+        let card = Frame::solid(2, 2, bg);
+        let mut card_src = crate::model::Source::new(0, SourceKind::Color, 0);
+        card_src.opacity = src.opacity;
+        blit(dst, &card, (dx, y + 2.0, dw, row_h - 4.0), &card_src);
+        let bar = Frame::solid(2, 2, if *pinned { [250, 204, 21, 255] } else { accent });
+        blit(dst, &bar, (dx, y + 2.0, 5.0, row_h - 4.0), &card_src);
+        let mut ts = crate::model::Source::new(0, SourceKind::Text, 0);
+        ts.text = format!("{user}: {text}");
+        ts.font_size = (row_h * 0.62).clamp(18.0, 72.0);
+        ts.text_color = [text_c[0], text_c[1], text_c[2]];
+        let _ = name_c;
+        draw_text(
+            dst,
+            &ts,
+            (dx + 12.0, y, dw - 16.0, row_h),
+            dst.height as f32,
+        );
+    }
+    if lines.is_empty() {
+        let mut ts = crate::model::Source::new(0, SourceKind::Text, 0);
+        ts.text = "Chatbox: waiting for LIVE chat".into();
+        ts.font_size = 34.0;
+        ts.text_color = [148, 163, 184];
+        draw_text(dst, &ts, rect, dst.height as f32);
+    }
+}
+
+/// Counter & Timer source (WINSTRIKE / countdown / stopwatch style).
+fn draw_counter(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    let snap = crate::extras::live_snapshot();
+    let label = if !src.counter_label.is_empty() {
+        src.counter_label.clone()
+    } else if !snap.counter_label.is_empty() {
+        snap.counter_label.clone()
+    } else {
+        "WINSTRIKE".into()
+    };
+    let timer = snap
+        .timer_started
+        .map(|t| {
+            let secs = t.elapsed().as_secs();
+            format!(
+                "{:02}:{:02}:{:02}",
+                secs / 3600,
+                (secs / 60) % 60,
+                secs % 60
+            )
+        })
+        .unwrap_or_else(|| "00:00:00".into());
+    let mut ts = crate::model::Source::new(0, SourceKind::Text, 0);
+    ts.text = format!("{label} {}\n{timer}", snap.counter_value);
+    ts.font_size = src.font_size.max(40.0);
+    ts.text_color = src.text_color;
+    draw_text(dst, &ts, rect, dst.height as f32);
+}
+
+/// RGBA -> NV12 (Y plane + interleaved UV) for Media Foundation
+/// hardware encoders.
+pub fn rgba_to_nv12(frame: &Frame) -> Vec<u8> {
+    let (y, u, v) = rgba_to_yuv420(frame);
+    let mut out = Vec::with_capacity(y.len() + u.len() * 2);
+    out.extend_from_slice(&y);
+    for i in 0..u.len() {
+        out.push(u[i]);
+        out.push(v[i]);
+    }
+    out
 }

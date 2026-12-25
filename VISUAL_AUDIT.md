@@ -104,3 +104,12 @@ phase remains the visual evidence and must be regenerated on Windows.
 Known visual differences vs reference remain listed in
 RESOLUTION_VISUAL_GAP.md (dock/Live Feed density, readout placement,
 Controls row layout, status bar CPU/GPU).
+
+## 1.0.2 screenshot (2026-12-25)
+Wine/Xvfb toolchain restored on server (Xvfb :99 + ffmpeg x11grab).
+screenshots/next-main.png inspected personally: menu bar, canvas +
+Live Feed, zoom/Scale to Window readout 1280x720|30FPS, five docks,
+pictogram icons, no tofu/overlap/truncated text in the main window.
+Controls dock right edge is clipped by the Wine window frame in the
+capture (window wider than frame), not by app layout. New Extras
+window and Settings additions follow the same panel palette/labels.

@@ -202,11 +202,15 @@ fn handle_publisher(
         let mut csid = (b0[0] & 0x3f) as u32;
         if csid == 0 {
             let mut b = [0u8; 1];
-            if io.read_exact(&mut b).is_err() { break; }
+            if io.read_exact(&mut b).is_err() {
+                break;
+            }
             csid = 64 + b[0] as u32;
         } else if csid == 1 {
             let mut b = [0u8; 2];
-            if io.read_exact(&mut b).is_err() { break; }
+            if io.read_exact(&mut b).is_err() {
+                break;
+            }
             csid = 64 + b[0] as u32 + 256 * b[1] as u32;
         }
         let entry = states.entry(csid).or_insert(ChunkState {
@@ -220,7 +224,9 @@ fn handle_publisher(
         match fmt {
             0 => {
                 let mut h = [0u8; 11];
-                if io.read_exact(&mut h).is_err() { break; }
+                if io.read_exact(&mut h).is_err() {
+                    break;
+                }
                 entry.timestamp = u32::from_be_bytes([0, h[0], h[1], h[2]]);
                 entry.msg_len = u32::from_be_bytes([0, h[3], h[4], h[5]]) as usize;
                 entry.msg_type = h[6];
@@ -230,7 +236,9 @@ fn handle_publisher(
             }
             1 => {
                 let mut h = [0u8; 7];
-                if io.read_exact(&mut h).is_err() { break; }
+                if io.read_exact(&mut h).is_err() {
+                    break;
+                }
                 let delta = u32::from_be_bytes([0, h[0], h[1], h[2]]);
                 entry.timestamp = entry.timestamp.wrapping_add(delta);
                 entry.msg_len = u32::from_be_bytes([0, h[3], h[4], h[5]]) as usize;
@@ -240,7 +248,9 @@ fn handle_publisher(
             }
             2 => {
                 let mut h = [0u8; 3];
-                if io.read_exact(&mut h).is_err() { break; }
+                if io.read_exact(&mut h).is_err() {
+                    break;
+                }
                 let delta = u32::from_be_bytes([0, h[0], h[1], h[2]]);
                 entry.timestamp = entry.timestamp.wrapping_add(delta);
                 entry.buf.clear();
@@ -250,7 +260,9 @@ fn handle_publisher(
         }
         if ext_ts {
             let mut h = [0u8; 4];
-            if io.read_exact(&mut h).is_err() { break; }
+            if io.read_exact(&mut h).is_err() {
+                break;
+            }
             entry.timestamp = u32::from_be_bytes(h);
         }
         if entry.msg_len > 16 * 1024 * 1024 {
@@ -259,7 +271,9 @@ fn handle_publisher(
         let want = (entry.msg_len - entry.buf.len()).min(chunk_size);
         if want > 0 {
             let mut buf = vec![0u8; want];
-            if io.read_exact(&mut buf).is_err() { break; }
+            if io.read_exact(&mut buf).is_err() {
+                break;
+            }
             entry.buf.extend_from_slice(&buf);
         }
         if entry.buf.len() < entry.msg_len {
@@ -287,8 +301,18 @@ fn handle_publisher(
                         let mut p = Vec::new();
                         amf_string(&mut p, "_result");
                         amf_number(&mut p, 1.0);
-                        amf_object(&mut p, &[("fmsVer", "FMS/3,0,1,123"), ("capabilities", "31")]);
-                        amf_object(&mut p, &[("level", "status"), ("code", "NetConnection.Connect.Success"), ("description", "Connection succeeded.")]);
+                        amf_object(
+                            &mut p,
+                            &[("fmsVer", "FMS/3,0,1,123"), ("capabilities", "31")],
+                        );
+                        amf_object(
+                            &mut p,
+                            &[
+                                ("level", "status"),
+                                ("code", "NetConnection.Connect.Success"),
+                                ("description", "Connection succeeded."),
+                            ],
+                        );
                         let _ = send_message(&mut io, 3, 0, 0, 20, &p, 4096);
                     }
                     Some("createStream") => {
@@ -305,7 +329,14 @@ fn handle_publisher(
                         amf_string(&mut p, "onStatus");
                         amf_number(&mut p, 0.0);
                         amf_null(&mut p);
-                        amf_object(&mut p, &[("level", "status"), ("code", "NetStream.Publish.Start"), ("description", "Publishing started.")]);
+                        amf_object(
+                            &mut p,
+                            &[
+                                ("level", "status"),
+                                ("code", "NetStream.Publish.Start"),
+                                ("description", "Publishing started."),
+                            ],
+                        );
                         let _ = send_message(&mut io, 8, 0, 1, 20, &p, 4096);
                         let mut st = state.lock().unwrap();
                         st.error = None;
@@ -316,7 +347,10 @@ fn handle_publisher(
                         amf_string(&mut p, "onFCPublish");
                         amf_number(&mut p, 0.0);
                         amf_null(&mut p);
-                        amf_object(&mut p, &[("level", "status"), ("code", "NetStream.Publish.Start")]);
+                        amf_object(
+                            &mut p,
+                            &[("level", "status"), ("code", "NetStream.Publish.Start")],
+                        );
                         let _ = send_message(&mut io, 3, 0, 0, 20, &p, 4096);
                     }
                     _ => {}
@@ -338,7 +372,9 @@ fn handle_publisher(
                             let n_sps = (c[5] & 0x1f) as usize;
                             let mut pos = 6;
                             for _ in 0..n_sps {
-                                if pos + 2 > c.len() { break; }
+                                if pos + 2 > c.len() {
+                                    break;
+                                }
                                 let l = u16::from_be_bytes([c[pos], c[pos + 1]]) as usize;
                                 pos += 2;
                                 if track.sps.is_empty() && pos + l <= c.len() {
@@ -350,7 +386,9 @@ fn handle_publisher(
                                 let n_pps = c[pos] as usize;
                                 pos += 1;
                                 for _ in 0..n_pps {
-                                    if pos + 2 > c.len() { break; }
+                                    if pos + 2 > c.len() {
+                                        break;
+                                    }
                                     let l = u16::from_be_bytes([c[pos], c[pos + 1]]) as usize;
                                     pos += 2;
                                     if track.pps.is_empty() && pos + l <= c.len() {

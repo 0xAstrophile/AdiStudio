@@ -44,7 +44,14 @@ pub struct MediaControl {
     pub seek_to: Option<f64>,
 }
 impl Default for MediaControl {
-    fn default() -> Self { Self { playing: true, loop_: true, volume: 1.0, seek_to: None } }
+    fn default() -> Self {
+        Self {
+            playing: true,
+            loop_: true,
+            volume: 1.0,
+            seek_to: None,
+        }
+    }
 }
 pub type SharedMediaControl = Arc<Mutex<MediaControl>>;
 
@@ -120,14 +127,30 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
 }
 
 pub fn start_provider(kind: SourceKind, device_id: &str) -> Provider {
-    start_provider_cfg(&ProviderConfig { kind, device_id: device_id.to_owned(), media_playing: true, media_loop: true, media_volume: 1.0, ..Default::default() }, crate::audio::new_shared())
+    start_provider_cfg(
+        &ProviderConfig {
+            kind,
+            device_id: device_id.to_owned(),
+            media_playing: true,
+            media_loop: true,
+            media_volume: 1.0,
+            ..Default::default()
+        },
+        crate::audio::new_shared(),
+    )
 }
 
-pub fn start_provider_cfg(cfg: &ProviderConfig, audio_state: crate::audio::SharedAudio) -> Provider {
+pub fn start_provider_cfg(
+    cfg: &ProviderConfig,
+    audio_state: crate::audio::SharedAudio,
+) -> Provider {
     let kind = cfg.kind;
     let device_id = cfg.device_id.clone();
     let control: SharedMediaControl = Arc::new(Mutex::new(MediaControl {
-        playing: cfg.media_playing, loop_: cfg.media_loop, volume: cfg.media_volume, seek_to: None,
+        playing: cfg.media_playing,
+        loop_: cfg.media_loop,
+        volume: cfg.media_volume,
+        seek_to: None,
     }));
     let browser_control: crate::browser::SharedBrowserControl =
         Arc::new(Mutex::new(crate::browser::BrowserControl::default()));
@@ -160,19 +183,32 @@ pub fn start_provider_cfg(cfg: &ProviderConfig, audio_state: crate::audio::Share
                 run_media(state, stop, &path, control, audio_state);
             }))
         }
-        SourceKind::MobileCast => {
+        SourceKind::MobileCast | SourceKind::Guest => {
             let state = state.clone();
             let stop = stop.clone();
-            let port: u16 = device_id.parse().unwrap_or(1935);
+            let port: u16 = device_id.parse().unwrap_or(if kind == SourceKind::Guest {
+                crate::extras::GUEST_RTMP_PORT
+            } else {
+                1935
+            });
             let volume = cfg.media_volume;
             Some(std::thread::spawn(move || {
                 crate::ingest::run_ingest(state, stop, port, audio_state, volume);
             }))
         }
-        SourceKind::Browser => {
+        SourceKind::Browser | SourceKind::PluginOverlay => {
             let state = state.clone();
             let stop = stop.clone();
-            let url = cfg.media_path.clone();
+            let raw = cfg.media_path.clone();
+            // plugin overlay entry is a local html file -> file:// URL
+            let url = if kind == SourceKind::PluginOverlay
+                && !raw.starts_with("http")
+                && !raw.starts_with("file:")
+            {
+                format!("file:///{}", raw.replace('\\', "/").trim_start_matches('/'))
+            } else {
+                raw
+            };
             let bctl = browser_control.clone();
             Some(std::thread::spawn(move || {
                 let cfg = crate::browser::BrowserConfig {
@@ -180,6 +216,7 @@ pub fn start_provider_cfg(cfg: &ProviderConfig, audio_state: crate::audio::Share
                     transparent: true,
                     ..Default::default()
                 };
+                crate::browser::set_browser_audio_sink(audio_state.clone());
                 crate::browser::run_browser_cfg(state, stop, &cfg, Some(bctl));
             }))
         }
@@ -329,14 +366,21 @@ impl Providers {
         }
         for (id, cfg) in wanted {
             let restart = match self.map.get(id) {
-                Some(p) => p.kind != cfg.kind || p.device_id != cfg.device_id || p.media_path != cfg.media_path,
+                Some(p) => {
+                    p.kind != cfg.kind
+                        || p.device_id != cfg.device_id
+                        || p.media_path != cfg.media_path
+                }
                 None => true,
             };
             if restart {
                 if let Some(p) = self.map.remove(id) {
                     p.stop();
                 }
-                let audio = self.audio_state.clone().unwrap_or_else(crate::audio::new_shared);
+                let audio = self
+                    .audio_state
+                    .clone()
+                    .unwrap_or_else(crate::audio::new_shared);
                 self.map.insert(*id, start_provider_cfg(cfg, audio));
             } else if let Some(p) = self.map.get(id) {
                 let mut ctl = p.control.lock().unwrap();
@@ -348,9 +392,22 @@ impl Providers {
         self.publish_registry();
     }
     pub fn sync(&mut self, wanted: &[(u64, SourceKind, String)]) {
-        let cfgs: Vec<(u64, ProviderConfig)> = wanted.iter().map(|(id, kind, dev)| {
-            (*id, ProviderConfig { kind: *kind, device_id: dev.clone(), media_playing: true, media_loop: true, media_volume: 1.0, ..Default::default() })
-        }).collect();
+        let cfgs: Vec<(u64, ProviderConfig)> = wanted
+            .iter()
+            .map(|(id, kind, dev)| {
+                (
+                    *id,
+                    ProviderConfig {
+                        kind: *kind,
+                        device_id: dev.clone(),
+                        media_playing: true,
+                        media_loop: true,
+                        media_volume: 1.0,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         self.sync_cfg(&cfgs);
     }
     pub fn media_control(&self, id: u64) -> Option<SharedMediaControl> {

@@ -6,7 +6,8 @@ use crate::capture::SharedProvider;
 use crate::compose::{self, Frame, ImageCache};
 use crate::encode::Encoders;
 use crate::model::{Orientation, OutputPreset, Profile, Scene, TransitionKind};
-use crate::mp4::{Mp4Muxer, Sample};
+use crate::mp4::Sample;
+use crate::mux::{RecordFormat, TrackMuxer};
 use crate::rtmp::{self, RtmpClient};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,6 +45,8 @@ pub struct EngineStats {
     pub output_width: u32,
     pub output_height: u32,
     pub output_fps: u32,
+    pub encoder_name: String,
+    pub replay_buffered_secs: f32,
 }
 
 pub type SharedStats = Arc<Mutex<EngineStats>>;
@@ -53,8 +56,16 @@ pub type SharedProviders = Arc<Mutex<HashMap<u64, SharedProvider>>>;
 pub enum EngineCmd {
     StartRecord(PathBuf),
     StopRecord,
-    StartStream { url: String, key: String },
+    StartStream {
+        url: String,
+        key: String,
+        youtube: Option<(String, String)>,
+    },
     StopStream,
+    SaveReplay {
+        secs: u32,
+        path: PathBuf,
+    },
     Shutdown,
 }
 
@@ -122,7 +133,14 @@ struct Output {
     fps: u32,
     started: Instant,
     frame_index: u64,
-    muxer: Option<Mp4Muxer>,
+    muxer: Option<TrackMuxer>,
+    youtube: Option<RtmpClient>,
+    youtube_headers_sent: bool,
+    replay: crate::extras::ReplayBuffer,
+    replay_asc: Vec<u8>,
+    track_encoders: Vec<crate::encode::AacTrackEncoder>,
+    hw_encoder: Option<crate::mfenc::MfH264Encoder>,
+    encoder_name: String,
     record_path: Option<PathBuf>,
     rtmp: Option<RtmpClient>,
     headers_sent: bool,
@@ -146,6 +164,23 @@ impl Output {
             profile.video_bitrate_kbps,
             profile.audio_bitrate_kbps,
         )?;
+        let (hw_encoder, encoder_name) = if profile.encoder_pref != "software" {
+            match crate::mfenc::MfH264Encoder::new(
+                width,
+                height,
+                preset.fps,
+                profile.video_bitrate_kbps,
+                None,
+            ) {
+                Ok(hw) => {
+                    let name = format!("{} (Media Foundation hardware)", hw.name());
+                    (Some(hw), name)
+                }
+                Err(_) => (None, "OpenH264 (software fallback)".into()),
+            }
+        } else {
+            (None, "OpenH264 (software)".into())
+        };
         Ok(Self {
             orientation,
             preset,
@@ -156,6 +191,13 @@ impl Output {
             started: Instant::now(),
             frame_index: 0,
             muxer: None,
+            youtube: None,
+            youtube_headers_sent: false,
+            replay: crate::extras::ReplayBuffer::new(profile.replay_secs.max(30)),
+            replay_asc: Vec::new(),
+            track_encoders: Vec::new(),
+            hw_encoder,
+            encoder_name,
             record_path: None,
             rtmp: None,
             headers_sent: false,
@@ -198,7 +240,11 @@ fn dual_record_path(path: &PathBuf, orientation: Orientation) -> PathBuf {
         Orientation::Landscape => "landscape",
         Orientation::Portrait => "portrait",
     };
-    path.with_file_name(format!("{stem}-{suffix}.mp4"))
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_string())
+        .unwrap_or_else(|| "mp4".into());
+    path.with_file_name(format!("{stem}-{suffix}.{ext}"))
 }
 
 fn ensure_output(
@@ -250,6 +296,7 @@ fn run_engine(
     let mut last_program_scene: Option<usize> = None;
     // (orientation, dual, preset) the running outputs were built for
     let mut last_output_cfg: Option<(Orientation, bool, OutputPreset)> = None;
+    let mut pro_chain = crate::extras::ProChain::new(crate::extras::ProAudio::default());
 
     while running.load(Ordering::SeqCst) {
         loop {
@@ -321,7 +368,7 @@ fn run_engine(
                     let mut st = stats.lock().unwrap();
                     st.dual_recording = false;
                 }
-                Ok(EngineCmd::StartStream { url, key }) => {
+                Ok(EngineCmd::StartStream { url, key, youtube }) => {
                     let profile = config.lock().unwrap().profile.clone();
                     ensure_output(&mut outputs, &profile, profile.orientation, &stats);
                     if profile.dual_output {
@@ -348,7 +395,9 @@ fn run_engine(
                         } else {
                             continue;
                         };
-                        match rtmp::parse_url(&u, &k).and_then(|parsed| RtmpClient::connect(&parsed)) {
+                        match rtmp::parse_url(&u, &k)
+                            .and_then(|parsed| RtmpClient::connect(&parsed))
+                        {
                             Ok(client) => {
                                 out.rtmp = Some(client);
                                 out.headers_sent = false;
@@ -373,6 +422,28 @@ fn run_engine(
                             }
                         }
                     }
+                    if let Some((yt_url, yt_key)) = &youtube {
+                        if let Some(out) = outputs
+                            .iter_mut()
+                            .find(|o| o.orientation == profile.orientation)
+                        {
+                            if out.youtube.is_none() {
+                                match rtmp::parse_url(yt_url, yt_key)
+                                    .and_then(|parsed| RtmpClient::connect(&parsed))
+                                {
+                                    Ok(client) => {
+                                        out.youtube = Some(client);
+                                        out.youtube_headers_sent = false;
+                                        log_event(&stats, "YouTube double stream connected".into());
+                                    }
+                                    Err(e) => {
+                                        stats.lock().unwrap().last_error =
+                                            Some(format!("YouTube stream failed: {e}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     {
                         let mut st = stats.lock().unwrap();
                         st.streaming = any_streaming;
@@ -382,11 +453,55 @@ fn run_engine(
                             st.last_error = None;
                         }
                     }
-                    outputs.retain(|o| o.rtmp.is_some() || o.record_path.is_some() || o.muxer.is_some());
+                    outputs.retain(|o| {
+                        o.rtmp.is_some()
+                            || o.youtube.is_some()
+                            || o.record_path.is_some()
+                            || o.muxer.is_some()
+                    });
+                }
+                Ok(EngineCmd::SaveReplay { secs, path }) => {
+                    let profile = config.lock().unwrap().profile.clone();
+                    ensure_output(&mut outputs, &profile, profile.orientation, &stats);
+                    match outputs
+                        .iter_mut()
+                        .find(|o| o.orientation == profile.orientation)
+                    {
+                        Some(out) => {
+                            let asc = if out.replay_asc.is_empty() {
+                                out.encoders.asc().to_vec()
+                            } else {
+                                out.replay_asc.clone()
+                            };
+                            match out
+                                .replay
+                                .save_last(secs, &path, out.width, out.height, out.fps, &asc)
+                            {
+                                Ok(bytes) => log_event(
+                                    &stats,
+                                    format!(
+                                        "Replay clip saved: {} ({:.1} MB)",
+                                        path.display(),
+                                        bytes as f64 / 1e6
+                                    ),
+                                ),
+                                Err(e) => {
+                                    stats.lock().unwrap().last_error =
+                                        Some(format!("Replay save failed: {e}"))
+                                }
+                            }
+                        }
+                        None => {
+                            stats.lock().unwrap().last_error =
+                                Some("Replay buffer not running yet".into())
+                        }
+                    }
                 }
                 Ok(EngineCmd::StopStream) => {
                     for out in outputs.iter_mut() {
                         out.rtmp = None;
+                        out.youtube = None;
+                        out.youtube_headers_sent = false;
                         out.headers_sent = false;
                     }
                     {
@@ -396,7 +511,9 @@ fn run_engine(
                         st.stream_bitrate_kbps = 0;
                     }
                     log_event(&stats, "Stream stopped".into());
-                    outputs.retain(|o| o.record_path.is_some() || o.muxer.is_some());
+                    outputs.retain(|o| {
+                        o.record_path.is_some() || o.muxer.is_some() || o.youtube.is_some()
+                    });
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -407,13 +524,23 @@ fn run_engine(
         }
 
         if outputs.is_empty() {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
+            let profile = config.lock().unwrap().profile.clone();
+            if profile.replay_secs > 0 {
+                ensure_output(&mut outputs, &profile, profile.orientation, &stats);
+            }
+            if outputs.is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         }
 
         let cfg = config.lock().unwrap().clone();
         let profile = &cfg.profile;
-        let output_cfg = (profile.orientation, profile.dual_output, profile.output_preset());
+        let output_cfg = (
+            profile.orientation,
+            profile.dual_output,
+            profile.output_preset(),
+        );
         if last_output_cfg.is_some() && last_output_cfg != Some(output_cfg) {
             finish_outputs(&mut outputs, &stats);
             log_event(
@@ -445,9 +572,9 @@ fn run_engine(
             }
             last_program_scene = Some(cfg.program_scene);
         }
-        let transition_t = transition.as_ref().map(|(_, started, dur)| {
-            started.elapsed().as_millis() as f32 / *dur as f32
-        });
+        let transition_t = transition
+            .as_ref()
+            .map(|(_, started, dur)| started.elapsed().as_millis() as f32 / *dur as f32);
         if transition_t.map(|t| t >= 1.0).unwrap_or(false) {
             transition = None;
         }
@@ -470,9 +597,8 @@ fn run_engine(
         // audio drained once, encoded into every output
         let primary_started = outputs[0].started;
         let audio_frames = {
-            let target =
-                (primary_started.elapsed().as_millis() as u64 * audio::SAMPLE_RATE as u64 / 1000)
-                    as usize;
+            let target = (primary_started.elapsed().as_millis() as u64 * audio::SAMPLE_RATE as u64
+                / 1000) as usize;
             let already = outputs[0].audio_fed_samples as usize;
             target
                 .saturating_sub(already)
@@ -481,19 +607,22 @@ fn run_engine(
         for out in outputs.iter_mut() {
             out.audio_fed_samples += audio_frames as u64;
         }
-        let pcm = if cfg.pause_live {
-            let _ = audio::drain_mixed(&audio, audio_frames, 0.0, true, 0.0, true);
-            vec![0f32; audio_frames * 2]
+        pro_chain.cfg = profile.pro_audio.clone();
+        let tracks = if cfg.pause_live {
+            let _ = audio::drain_tracks(&audio, audio_frames, 0.0, true, 0.0, true, &mut pro_chain);
+            vec![vec![0f32; audio_frames * 2]; 4]
         } else {
-            audio::drain_mixed(
+            audio::drain_tracks(
                 &audio,
                 audio_frames,
                 profile.mic_volume,
                 profile.mic_muted,
                 profile.desktop_volume,
                 profile.desktop_muted,
+                &mut pro_chain,
             )
         };
+        let pcm = tracks[0].clone();
 
         let encode_start = Instant::now();
         for out in outputs.iter_mut() {
@@ -538,14 +667,38 @@ fn run_engine(
                 crate::vcam::publish_frame(&frame);
             }
             let force_key = out.frame_index % (out.fps as u64 * 2) == 0;
-            match out.encoders.encode_video(&frame, pts_ms, force_key) {
+            let video_result = if let Some(hw) = out.hw_encoder.as_mut() {
+                let nv12 = compose::rgba_to_nv12(&frame);
+                match hw.encode_nv12(&nv12, pts_ms, force_key) {
+                    Ok(list) if !list.is_empty() => Ok(list),
+                    Ok(_) => Ok(Vec::new()),
+                    Err(e) => {
+                        // hardware path failed mid-stream: fall back
+                        out.hw_encoder = None;
+                        out.encoder_name = "OpenH264 (software fallback)".into();
+                        stats.lock().unwrap().last_error =
+                            Some(format!("Hardware encoder failed ({e}); using software"));
+                        out.encoders.encode_video(&frame, pts_ms, true)
+                    }
+                }
+            } else {
+                out.encoders.encode_video(&frame, pts_ms, force_key)
+            };
+            match video_result {
                 Ok(encoded_list) => {
                     for enc in encoded_list {
                         if out.muxer.is_none() {
                             if let Some(path) = out.record_path.clone() {
-                                let spool = path.with_extension("mp4.spool");
-                                match Mp4Muxer::new(
-                                    spool,
+                                let format =
+                                    RecordFormat::from_path(&path).unwrap_or(RecordFormat::Mp4);
+                                let extra = if profile.multitrack && format == RecordFormat::Mkv {
+                                    3
+                                } else {
+                                    0
+                                };
+                                match TrackMuxer::new(
+                                    path.clone(),
+                                    format,
                                     out.width,
                                     out.height,
                                     out.fps,
@@ -554,6 +707,7 @@ fn run_engine(
                                     out.encoders.asc().to_vec(),
                                     audio::SAMPLE_RATE,
                                     2,
+                                    extra,
                                 ) {
                                     Ok(m) => out.muxer = Some(m),
                                     Err(e) => {
@@ -596,12 +750,44 @@ fn run_engine(
                                 }
                             }
                         }
+                        if out.youtube.is_some() && !out.youtube_headers_sent {
+                            let asc = out.encoders.asc().to_vec();
+                            if let Some(client) = out.youtube.as_mut() {
+                                if client
+                                    .send_avc_header(&enc.sps, &enc.pps)
+                                    .and_then(|_| client.send_aac_header(&asc))
+                                    .is_ok()
+                                {
+                                    out.youtube_headers_sent = true;
+                                }
+                            }
+                        }
+                        if let Some(client) = out.youtube.as_mut() {
+                            if out.youtube_headers_sent
+                                && client
+                                    .send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
+                                    .is_err()
+                            {
+                                out.youtube = None;
+                                out.youtube_headers_sent = false;
+                                stats.lock().unwrap().last_error =
+                                    Some("YouTube stream disconnected".into());
+                            }
+                        }
+                        out.replay_asc = out.encoders.asc().to_vec();
+                        out.replay.push(crate::extras::ReplaySample {
+                            video_avcc: enc.avcc.clone(),
+                            sps: enc.sps.clone(),
+                            pps: enc.pps.clone(),
+                            keyframe: enc.keyframe,
+                            audio_aac: Vec::new(),
+                            pts_ms: enc.pts_ms,
+                        });
                         stats.lock().unwrap().encoded_frames += 1;
                     }
                 }
                 Err(e) => {
-                    stats.lock().unwrap().last_error =
-                        Some(format!("Video encoder error: {e}"));
+                    stats.lock().unwrap().last_error = Some(format!("Video encoder error: {e}"));
                     stats.lock().unwrap().dropped_frames += 1;
                 }
             }
@@ -611,12 +797,16 @@ fn run_engine(
                         let pts_ms = out.audio_pts_samples * 1000 / audio::SAMPLE_RATE as u64;
                         out.audio_pts_samples += 1024;
                         if let Some(muxer) = out.muxer.as_mut() {
-                            let _ = muxer.add_audio(&Sample {
-                                data: au.clone(),
-                                pts_ms,
-                                keyframe: true,
-                            });
+                            let _ = muxer.add_audio(
+                                0,
+                                &Sample {
+                                    data: au.clone(),
+                                    pts_ms,
+                                    keyframe: true,
+                                },
+                            );
                         }
+                        out.replay.push_audio(au.clone(), pts_ms);
                         if let Some(client) = out.rtmp.as_mut() {
                             if out.headers_sent {
                                 if let Err(e) = client.send_audio(&au, pts_ms as u32) {
@@ -625,11 +815,42 @@ fn run_engine(
                                 }
                             }
                         }
+                        if let Some(client) = out.youtube.as_mut() {
+                            if out.youtube_headers_sent {
+                                let _ = client.send_audio(&au, pts_ms as u32);
+                            }
+                        }
                     }
                 }
                 Err(e) => {
-                    stats.lock().unwrap().last_error =
-                        Some(format!("Audio encoder error: {e}"));
+                    stats.lock().unwrap().last_error = Some(format!("Audio encoder error: {e}"));
+                }
+            }
+            if profile.multitrack && out.muxer.is_some() {
+                while out.track_encoders.len() < 3 {
+                    match crate::encode::AacTrackEncoder::new(profile.audio_bitrate_kbps) {
+                        Ok(e) => out.track_encoders.push(e),
+                        Err(_) => break,
+                    }
+                }
+                for (i, track_pcm) in tracks.iter().skip(1).enumerate() {
+                    if let Some(enc) = out.track_encoders.get_mut(i) {
+                        if let Ok(aus) = enc.encode(track_pcm) {
+                            for au in aus {
+                                if let Some(muxer) = out.muxer.as_mut() {
+                                    let _ = muxer.add_audio(
+                                        i + 1,
+                                        &Sample {
+                                            data: au,
+                                            pts_ms: out.audio_pts_samples * 1000
+                                                / audio::SAMPLE_RATE as u64,
+                                            keyframe: true,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             out.frame_index += 1;
@@ -639,6 +860,8 @@ fn run_engine(
             st.output_width = outputs[0].width;
             st.output_height = outputs[0].height;
             st.output_fps = outputs[0].fps;
+            st.encoder_name = outputs[0].encoder_name.clone();
+            st.replay_buffered_secs = outputs[0].replay.buffered_secs();
             if st.recording {
                 st.record_secs = outputs[0].started.elapsed().as_secs();
             }
@@ -663,7 +886,13 @@ fn run_engine(
             stats.lock().unwrap().dropped_frames +=
                 (elapsed.as_micros() as u64 / frame_dur.as_micros() as u64).saturating_sub(1);
         }
-        outputs.retain(|o| o.muxer.is_some() || o.record_path.is_some() || o.rtmp.is_some());
+        outputs.retain(|o| {
+            o.muxer.is_some()
+                || o.record_path.is_some()
+                || o.rtmp.is_some()
+                || o.youtube.is_some()
+                || profile.replay_secs > 0
+        });
     }
     finish_outputs(&mut outputs, &stats);
 }
@@ -694,7 +923,7 @@ fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
 fn finish_recording(out: &mut Output, stats: &SharedStats) {
     if let Some(muxer) = out.muxer.take() {
         if let Some(path) = out.record_path.take() {
-            match muxer.finalize(&path) {
+            match muxer.finalize() {
                 Ok(bytes) => {
                     log_event(
                         stats,

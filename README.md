@@ -50,6 +50,18 @@ with the system Microsoft Edge in an isolated module (see below).
   `%APPDATA%\AdiStudio\profile.json`, with export/import.
 - **Hardware probe** — displays, windows, cameras, audio devices and an
   encoder self-test in Settings → About.
+- **1.0.2 extras** — Face AR (built-in detection: Glow/Glasses/
+  Sticker/Elongate), pro-audio expert chain (gate/EQ/compressor/
+  limiter) + sidechain ducking, ReaStream-style DAW UDP receiver,
+  Web Remote/API (token QR, phone browser), local sandboxed Plugins
+  with example clock overlay, Replay Buffer, Auto-Scene Switcher,
+  multi-track MKV recording (mix/mic/desktop/extras), MP4/MKV/FLV
+  recording, TTS (Windows SAPI), pin comment + viewer list, chatbox
+  CSS presets (Comic Pop/Royal Gold/Signal HUD) + Counter & Timer
+  source, OBS/Streamlabs/.ttls import, scrcpy/AirPlay mobile cast
+  launchers, guest RTMP feed, YouTube double stream, Media
+  Foundation hardware encoder (NVENC/QSV/AMF) with OpenH264 fallback,
+  and browser-source page audio into the mixer.
 
 ## Streaming to TikTok (or anywhere)
 

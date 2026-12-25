@@ -25,6 +25,12 @@ pub struct AudioState {
     pub soundboard: Channel,
     /// media file + mobile cast audio
     pub media: Channel,
+    /// ReaStream DAW receiver (UDP)
+    pub reastream: Channel,
+    /// browser source page audio
+    pub browser: Channel,
+    /// TTS voice
+    pub tts: Channel,
 }
 
 pub type SharedAudio = Arc<Mutex<AudioState>>;
@@ -77,8 +83,14 @@ pub fn drain_mixed(
             ch.ring.pop_front();
         }
     }
-    for which in 0..2 {
-        let ch = if which == 0 { &mut st.soundboard } else { &mut st.media };
+    for which in 0..5 {
+        let ch = match which {
+            0 => &mut st.soundboard,
+            1 => &mut st.media,
+            2 => &mut st.reastream,
+            3 => &mut st.browser,
+            _ => &mut st.tts,
+        };
         let avail = (ch.ring.len() / 2).min(frames);
         for i in 0..avail * 2 {
             let s = ch.ring.pop_front().unwrap_or(0.0);
@@ -93,15 +105,105 @@ pub fn drain_mixed(
 
 /// Queue decoded media/mobile-cast audio (48 kHz stereo) into the mix.
 pub fn push_media_audio(state: &SharedAudio, stereo: &[f32]) {
-    if stereo.is_empty() { return; }
+    if stereo.is_empty() {
+        return;
+    }
     let mut st = state.lock().unwrap();
     push_samples(&mut st.media, stereo);
     st.media.running = true;
 }
 
+pub fn push_reastream_audio(state: &SharedAudio, stereo: &[f32]) {
+    if stereo.is_empty() {
+        return;
+    }
+    let mut st = state.lock().unwrap();
+    push_samples(&mut st.reastream, stereo);
+    st.reastream.running = true;
+}
+
+pub fn push_browser_audio(state: &SharedAudio, stereo: &[f32]) {
+    if stereo.is_empty() {
+        return;
+    }
+    let mut st = state.lock().unwrap();
+    push_samples(&mut st.browser, stereo);
+    st.browser.running = true;
+}
+
+pub fn push_tts_audio(state: &SharedAudio, stereo: &[f32]) {
+    if stereo.is_empty() {
+        return;
+    }
+    let mut st = state.lock().unwrap();
+    push_samples(&mut st.tts, stereo);
+    st.tts.running = true;
+}
+
+/// Drain per-track PCM for multi-track recording:
+/// [mix, mic, desktop, media+soundboard+extras]. The mix track is the
+/// same signal that goes to stream; extra tracks are isolated buses.
+/// NOTE: this consumes the rings; engine uses it instead of
+/// drain_mixed when multi-track recording is on.
+pub fn drain_tracks(
+    state: &SharedAudio,
+    frames: usize,
+    mic_gain: f32,
+    mic_muted: bool,
+    desktop_gain: f32,
+    desktop_muted: bool,
+    pro: &mut crate::extras::ProChain,
+) -> Vec<Vec<f32>> {
+    let mut st = state.lock().unwrap();
+    let take = |ch: &mut Channel, gain: f32, muted: bool| -> Vec<f32> {
+        let mut out = vec![0f32; frames * 2];
+        let avail = (ch.ring.len() / 2).min(frames);
+        for i in 0..avail * 2 {
+            let s = ch.ring.pop_front().unwrap_or(0.0);
+            if !muted {
+                out[i] = s * gain;
+            }
+        }
+        let max = (SAMPLE_RATE as usize) / 2 * 2;
+        while ch.ring.len() > max {
+            ch.ring.pop_front();
+        }
+        out
+    };
+    let mut mic = take(&mut st.mic, mic_gain, mic_muted);
+    let mut desktop = take(&mut st.desktop, desktop_gain, desktop_muted);
+    let mut extras = vec![0f32; frames * 2];
+    for which in 0..5 {
+        let part = {
+            let ch = match which {
+                0 => &mut st.soundboard,
+                1 => &mut st.media,
+                2 => &mut st.reastream,
+                3 => &mut st.browser,
+                _ => &mut st.tts,
+            };
+            take(ch, 1.0, false)
+        };
+        for (o, v) in extras.iter_mut().zip(part) {
+            *o += v;
+        }
+    }
+    drop(st);
+    // pro-audio chain on mic + ducking on desktop (real mix path)
+    let mic_peak = pro.process_mic(&mut mic);
+    pro.duck_desktop(&mut desktop, mic_peak);
+    let mut mix = vec![0f32; frames * 2];
+    for i in 0..frames * 2 {
+        mix[i] = (mic[i] + desktop[i] + extras[i]).clamp(-1.0, 1.0);
+    }
+    vec![mix, mic, desktop, extras]
+}
+
 /// One-shot linear resample of interleaved stereo to another rate.
 pub fn resample_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if src_rate == dst_rate || src_rate == 0 { return input.to_vec(); }
+    if src_rate == dst_rate || src_rate == 0 {
+        return input.to_vec();
+    }
     let frames = input.len() / 2;
     let out_frames = (frames as u64 * dst_rate as u64 / src_rate as u64) as usize;
     let mut out = Vec::with_capacity(out_frames * 2);
@@ -301,7 +403,12 @@ impl AudioCapture {
     pub fn start(state: SharedAudio, mic_device: &str, desktop_device: &str) -> Self {
         Self::start_with_app(state, mic_device, desktop_device, 0)
     }
-    pub fn start_with_app(state: SharedAudio, mic_device: &str, desktop_device: &str, app_pid: u32) -> Self {
+    pub fn start_with_app(
+        state: SharedAudio,
+        mic_device: &str,
+        desktop_device: &str,
+        app_pid: u32,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         // microphone via cpal

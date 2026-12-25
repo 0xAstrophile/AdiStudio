@@ -12,9 +12,11 @@
 //! written from scratch on `std` networking (no new dependency);
 //! it only ever talks to 127.0.0.1 on an ephemeral port.
 //!
-//! Honest limits: page audio is not captured (CDP screencast is
-//! video-only; OBS routes browser audio through a virtual device,
-//! which AdiStudio does not install). Killing the source kills the
+//! Page audio: media elements are captured in-page via
+//! captureStream + ScriptProcessor and POSTed as float32 PCM to a
+//! loopback listener that feeds the mixer browser channel. WebAudio
+//! graphs that never touch a media element may not be captured.
+//! Killing the source kills the
 //! browser process we spawned; on Windows a Job Object would also
 //! reap renderer grandchildren if the main process hangs — that
 //! needs the `Win32_System_JobObjects` windows-crate feature, which
@@ -124,6 +126,112 @@ fn url_ok(url: &str) -> bool {
         || url.starts_with("https://")
         || url.starts_with("file://")
         || url == "about:blank"
+}
+
+static AUDIO_SINK: Mutex<Option<crate::audio::SharedAudio>> = Mutex::new(None);
+static AUDIO_PORT: AtomicU64 = AtomicU64::new(0);
+pub static BROWSER_AUDIO_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+/// Register the mixer sink for browser page audio (capture.rs).
+pub fn set_browser_audio_sink(audio: crate::audio::SharedAudio) {
+    *AUDIO_SINK.lock().unwrap() = Some(audio);
+    ensure_audio_listener();
+}
+
+fn ensure_audio_listener() -> u16 {
+    let existing = AUDIO_PORT.load(Ordering::SeqCst);
+    if existing != 0 {
+        return existing as u16;
+    }
+    let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+        return 0;
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    AUDIO_PORT.store(port as u64, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 16384];
+                // read headers then body per Content-Length
+                let mut header_end = None;
+                while header_end.is_none() {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            raw.extend_from_slice(&chunk[..n]);
+                            header_end =
+                                raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let header_end = header_end.unwrap();
+                let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        (k.trim().eq_ignore_ascii_case("content-length"))
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while raw.len() - header_end < content_len {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let body = &raw[header_end..(header_end + content_len).min(raw.len())];
+                if body.len() >= 8 && body.len() % 4 == 0 {
+                    let samples: Vec<f32> = body
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .filter(|s| s.is_finite())
+                        .collect();
+                    if let Some(sink) = AUDIO_SINK.lock().unwrap().clone() {
+                        crate::audio::push_browser_audio(&sink, &samples);
+                        BROWSER_AUDIO_PACKETS.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    port
+}
+
+/// JS injected after load: capture every media element's audio and
+/// stream float32 stereo PCM to the loopback listener. Elements are
+/// muted after capture so audio does not double through speakers.
+fn audio_hook_js(_port: u16) -> String {
+    format!(
+        r#"(()=>{{if(window.__adiAudio)return;window.__adiAudio=1;
+        const ctx=new (window.AudioContext||window.webkitAudioContext)({{sampleRate:48000}});
+        const seen=new WeakSet();ctx.resume();setInterval(()=>ctx.resume(),500);if(window.adiAudio)window.adiAudio('DIAG:'+ctx.state);
+        function hook(el){{if(seen.has(el))return;seen.add(el);
+          try{{const stream=el.captureStream?el.captureStream():el.mozCaptureStream();
+          const src=ctx.createMediaStreamSource(stream);
+          const proc=ctx.createScriptProcessor(4096,2,2);
+          proc.onaudioprocess=e=>{{const l=e.inputBuffer.getChannelData(0);
+            const r=e.inputBuffer.numberOfChannels>1?e.inputBuffer.getChannelData(1):l;
+            const out=new Float32Array(l.length*2);
+            for(let i=0;i<l.length;i++){{out[i*2]=l[i];out[i*2+1]=r[i];}}
+            const bytes=new Uint8Array(out.buffer);let bin='';
+            for(let i=0;i<bytes.length;i+=8192){{bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));}}
+            if(window.adiAudio)window.adiAudio(btoa(bin));}};
+          const mute=ctx.createGain();mute.gain.value=0;src.connect(proc);proc.connect(mute);mute.connect(ctx.destination);
+          if(el.paused)el.play().catch(()=>{{}});}}catch(err){{if(window.adiAudio)window.adiAudio('DIAGERR:'+err);}}}}
+        function scan(){{document.querySelectorAll('audio,video').forEach(hook);}}
+        scan();setInterval(scan,1000);
+        new MutationObserver(scan).observe(document.documentElement,{{childList:true,subtree:true}});
+        }})()"#
+    )
 }
 
 /// Original API (capture.rs calls this): 1280x720, 30 fps cap.
@@ -239,7 +347,6 @@ fn run_session(
         "--no-default-browser-check",
         "--disable-extensions",
         "--hide-scrollbars",
-        "--mute-audio",
         "--autoplay-policy=no-user-gesture-required",
         "--force-device-scale-factor=1",
         "--disable-background-timer-throttling",
@@ -374,6 +481,11 @@ fn session_inner(
     }
     let mut cdp = Cdp::connect(&ws_url)?;
     cdp.call("Page.enable", serde_json::json!({}))?;
+    let _ = cdp.call("Runtime.enable", serde_json::json!({}));
+    let _ = cdp.call(
+        "Runtime.addBinding",
+        serde_json::json!({ "name": "adiAudio" }),
+    );
     // Headless pages start unfocused/backgrounded; screencast
     // refuses ("Not attached to an active page") until activated.
     let _ = cdp.call("Page.bringToFront", serde_json::json!({}));
@@ -533,6 +645,13 @@ fn session_inner(
                 }
             }
             "Page.loadEventFired" => {
+                let port = ensure_audio_listener();
+                if port != 0 {
+                    let _ = cdp.send(
+                        "Runtime.evaluate",
+                        serde_json::json!({ "expression": audio_hook_js(port) }),
+                    );
+                }
                 if !cfg.custom_css.trim().is_empty() {
                     let css = serde_json::to_string(&cfg.custom_css).unwrap_or_default();
                     let expr = format!(
@@ -544,6 +663,30 @@ fn session_inner(
                         "Runtime.evaluate",
                         serde_json::json!({ "expression": expr }),
                     );
+                }
+            }
+            "Runtime.bindingCalled" => {
+                let params = msg.get("params").cloned().unwrap_or_default();
+                if params.get("name").and_then(|v| v.as_str()) == Some("adiAudio") {
+                    if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
+                        if payload.starts_with("DIAG") {
+                            if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
+                                eprintln!("[browser-audio] {payload}");
+                            }
+                        } else if let Some(bytes) = base64_decode(payload) {
+                            if bytes.len() >= 8 && bytes.len() % 4 == 0 {
+                                let samples: Vec<f32> = bytes
+                                    .chunks_exact(4)
+                                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                                    .filter(|s| s.is_finite())
+                                    .collect();
+                                if let Some(sink) = AUDIO_SINK.lock().unwrap().clone() {
+                                    crate::audio::push_browser_audio(&sink, &samples);
+                                    BROWSER_AUDIO_PACKETS.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             "Inspector.targetCrashed" => {

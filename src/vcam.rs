@@ -101,11 +101,8 @@ pub fn start() -> Result<String, String> {
                 u32,
                 *mut *mut core::ffi::c_void,
             ) -> windows::core::HRESULT;
-            let proc = GetProcAddress(
-                lib,
-                windows::core::s!("MFCreateVirtualCamera"),
-            )
-            .ok_or("MFCreateVirtualCamera not available on this Windows version.")?;
+            let proc = GetProcAddress(lib, windows::core::s!("MFCreateVirtualCamera"))
+                .ok_or("MFCreateVirtualCamera not available on this Windows version.")?;
             let create: CreateFn = std::mem::transmute(proc);
             let name = HSTRING::from("AdiStudio");
             let clsid = HSTRING::from(VCAM_CLSID);
@@ -126,8 +123,7 @@ pub fn start() -> Result<String, String> {
                     "Virtual camera could not start (needs Windows 11 and AdiStudio installed with the virtual camera component): {e}"
                 )
             })?;
-            let cam: IMFVirtualCamera =
-                windows::core::Interface::from_raw(cam_ptr);
+            let cam: IMFVirtualCamera = windows::core::Interface::from_raw(cam_ptr);
             cam.Start(None)
                 .map_err(|e| format!("Virtual camera start failed: {e}"))?;
             *VCAM.lock().unwrap() = Some(SendCam(cam));

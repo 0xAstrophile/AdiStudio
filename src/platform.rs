@@ -77,9 +77,7 @@ pub fn session_path() -> PathBuf {
 fn protect(data: &[u8]) -> Vec<u8> {
     #[cfg(windows)]
     {
-        use windows::Win32::Security::Cryptography::{
-            CryptProtectData, CRYPT_INTEGER_BLOB,
-        };
+        use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
         unsafe {
             let input = CRYPT_INTEGER_BLOB {
                 cbData: data.len() as u32,
@@ -87,14 +85,11 @@ fn protect(data: &[u8]) -> Vec<u8> {
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
             if CryptProtectData(&input, None, None, None, None, 0, &mut output).is_ok() {
-                let out = std::slice::from_raw_parts(
-                    output.pbData,
-                    output.cbData as usize,
-                )
-                .to_vec();
-                windows::Win32::Foundation::LocalFree(Some(
-                    windows::Win32::Foundation::HLOCAL(output.pbData as *mut _),
-                ));
+                let out =
+                    std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    output.pbData as *mut _,
+                )));
                 return out;
             }
         }
@@ -109,9 +104,7 @@ fn protect(data: &[u8]) -> Vec<u8> {
 fn unprotect(data: &[u8]) -> Vec<u8> {
     #[cfg(windows)]
     {
-        use windows::Win32::Security::Cryptography::{
-            CryptUnprotectData, CRYPT_INTEGER_BLOB,
-        };
+        use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
         unsafe {
             let input = CRYPT_INTEGER_BLOB {
                 cbData: data.len() as u32,
@@ -119,14 +112,11 @@ fn unprotect(data: &[u8]) -> Vec<u8> {
             };
             let mut output = CRYPT_INTEGER_BLOB::default();
             if CryptUnprotectData(&input, None, None, None, None, 0, &mut output).is_ok() {
-                let out = std::slice::from_raw_parts(
-                    output.pbData,
-                    output.cbData as usize,
-                )
-                .to_vec();
-                windows::Win32::Foundation::LocalFree(Some(
-                    windows::Win32::Foundation::HLOCAL(output.pbData as *mut _),
-                ));
+                let out =
+                    std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    output.pbData as *mut _,
+                )));
                 return out;
             }
         }
@@ -189,8 +179,8 @@ pub fn https_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
-    let tcp = TcpStream::connect((host, 443))
-        .map_err(|e| format!("Could not connect to {host}: {e}"))?;
+    let tcp =
+        TcpStream::connect((host, 443)).map_err(|e| format!("Could not connect to {host}: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut roots = rustls::RootCertStore::empty();
@@ -198,8 +188,8 @@ pub fn https_request(
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|_| "Invalid host")?;
+    let server_name =
+        rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| "Invalid host")?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS setup failed: {e}"))?;
     let mut io = rustls::StreamOwned::new(conn, tcp);
@@ -216,7 +206,8 @@ pub fn https_request(
     io.write_all(req.as_bytes())
         .map_err(|e| format!("Request failed: {e}"))?;
     if let Some(b) = body {
-        io.write_all(b).map_err(|e| format!("Request failed: {e}"))?;
+        io.write_all(b)
+            .map_err(|e| format!("Request failed: {e}"))?;
     }
     io.flush().ok();
     let mut raw = Vec::new();
@@ -331,7 +322,9 @@ pub fn proto_decode(data: &[u8]) -> Vec<(u32, ProtoValue)> {
         }
     }
     while pos < data.len() {
-        let Some(tag) = varint(data, &mut pos) else { break };
+        let Some(tag) = varint(data, &mut pos) else {
+            break;
+        };
         let field = (tag >> 3) as u32;
         let wire = tag & 7;
         if field == 0 {
@@ -343,7 +336,9 @@ pub fn proto_decode(data: &[u8]) -> Vec<(u32, ProtoValue)> {
                 None => break,
             },
             2 => {
-                let Some(len) = varint(data, &mut pos) else { break };
+                let Some(len) = varint(data, &mut pos) else {
+                    break;
+                };
                 let len = len as usize;
                 if pos + len > data.len() {
                     break;
@@ -352,7 +347,9 @@ pub fn proto_decode(data: &[u8]) -> Vec<(u32, ProtoValue)> {
                 pos += len;
             }
             5 => {
-                if pos + 4 > data.len() { break; }
+                if pos + 4 > data.len() {
+                    break;
+                }
                 out.push((
                     field,
                     ProtoValue::Fixed32(u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap())),
@@ -360,7 +357,9 @@ pub fn proto_decode(data: &[u8]) -> Vec<(u32, ProtoValue)> {
                 pos += 4;
             }
             1 => {
-                if pos + 8 > data.len() { break; }
+                if pos + 8 > data.len() {
+                    break;
+                }
                 out.push((
                     field,
                     ProtoValue::Fixed64(u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap())),
@@ -444,7 +443,10 @@ mod tests {
 
     #[test]
     fn chunked_decode() {
-        assert_eq!(decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"), b"Wikipedia");
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),
+            b"Wikipedia"
+        );
     }
 }
 
@@ -529,7 +531,11 @@ impl LiveFeed {
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let feed = self.clone();
         std::thread::spawn(move || {
-            feed.push("system", "", &format!("Connecting to @{username} live room..."));
+            feed.push(
+                "system",
+                "",
+                &format!("Connecting to @{username} live room..."),
+            );
             match resolve_room_id(&session, &username) {
                 Ok(room_id) => {
                     {
@@ -598,7 +604,13 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), St
     let path = format!(
         "/webcast/im/fetch/?aid=1988&app_language=en&app_name=tiktok_web&browser_language=en-US&browser_name=Mozilla&browser_platform=Win32&channel=tiktok_web&cookie_enabled=true&device_platform=web_pc&history_comment_count=6&identity=audience&internal_ext=&is_fullscreen=false&is_page_visible=true&language=en&last_rtt=0&live_id=12&os=windows&priority_region=&region=ID&resp_content_type=protobuf&room_id={room_id}&screen_height=1080&screen_width=1920&tz_name=Asia%2FJakarta&webcast_language=en&webcast_sdk_version=1.3.0"
     );
-    let resp = https_request("GET", "webcast.tiktok.com", &path, &auth_headers(session), None)?;
+    let resp = https_request(
+        "GET",
+        "webcast.tiktok.com",
+        &path,
+        &auth_headers(session),
+        None,
+    )?;
     if resp.status != 200 {
         return Err(format!(
             "Live event stream refused (HTTP {}). Session may be expired or protocol changed; sign in again.",
@@ -639,7 +651,8 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let tcp = TcpStream::connect((host, 443)).map_err(|e| format!("Websocket connect failed: {e}"))?;
+    let tcp =
+        TcpStream::connect((host, 443)).map_err(|e| format!("Websocket connect failed: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -758,7 +771,11 @@ pub fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         out.push(TABLE[(b[0] >> 2) as usize] as char);
         out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
         out.push(if chunk.len() > 1 {
@@ -793,8 +810,12 @@ fn handle_push_frame(feed: &LiveFeed, data: &[u8]) {
         }
         let ProtoValue::Bytes(msg) = v else { continue };
         let mf = proto_decode(msg);
-        let Some(mtype) = proto_string(&mf, 1) else { continue };
-        let Some(body) = proto_bytes(&mf, 2) else { continue };
+        let Some(mtype) = proto_string(&mf, 1) else {
+            continue;
+        };
+        let Some(body) = proto_bytes(&mf, 2) else {
+            continue;
+        };
         handle_live_message(feed, &mtype, body);
     }
 }
@@ -865,7 +886,8 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
 // ---------- account / QR login / broadcast / boost ----------
 
 pub fn fetch_account(session: &mut Session) -> Result<String, String> {
-    let path = "/passport/web/account/info/?aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en";
+    let path =
+        "/passport/web/account/info/?aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en";
     let resp = https_request("GET", "www.tiktok.com", path, &auth_headers(session), None)?;
     absorb_set_cookies(session, &resp);
     let json = resp.json()?;
@@ -1184,7 +1206,10 @@ impl BoostGoal {
         }
     }
     pub fn is_live(&self) -> bool {
-        matches!(self, BoostGoal::BoostLiveViews | BoostGoal::BoostLiveFollowers)
+        matches!(
+            self,
+            BoostGoal::BoostLiveViews | BoostGoal::BoostLiveFollowers
+        )
     }
 }
 
@@ -1237,7 +1262,11 @@ impl BoostPlan {
             self.budget_minor,
             self.currency.trim().to_uppercase(),
             self.duration_minutes,
-            if self.use_promotion_pack { " | promotion pack" } else { " | custom" }
+            if self.use_promotion_pack {
+                " | promotion pack"
+            } else {
+                " | custom"
+            }
         )
     }
 }
@@ -1331,11 +1360,19 @@ pub fn parse_boost_status_json(json: &serde_json::Value) -> BoostStatus {
     let active = data["is_active"]
         .as_bool()
         .or_else(|| data["active"].as_bool())
-        .or_else(|| data["status"].as_str().map(|s| s.eq_ignore_ascii_case("active")));
+        .or_else(|| {
+            data["status"]
+                .as_str()
+                .map(|s| s.eq_ignore_ascii_case("active"))
+        });
     let summary = if data.is_null() || data.as_object().map(|o| o.is_empty()).unwrap_or(false) {
         format!(
             "Platform returned no active Boost/promotion for this account{}",
-            if msg.is_empty() { ".".to_owned() } else { format!(": {msg}") }
+            if msg.is_empty() {
+                ".".to_owned()
+            } else {
+                format!(": {msg}")
+            }
         )
     } else {
         format!("Boost status from platform: {data}")
@@ -1370,7 +1407,10 @@ pub enum WishGiftBarLayout {
 }
 /// Official layout rule: gaming/landscape = vertical only;
 /// supported portrait Group LIVE = horizontal.
-pub fn recommended_wish_layout(is_gaming_or_landscape: bool, is_portrait_group: bool) -> WishGiftBarLayout {
+pub fn recommended_wish_layout(
+    is_gaming_or_landscape: bool,
+    is_portrait_group: bool,
+) -> WishGiftBarLayout {
     if is_portrait_group && !is_gaming_or_landscape {
         WishGiftBarLayout::Horizontal
     } else {
@@ -1444,13 +1484,18 @@ impl ViewerWishes {
             return false;
         }
         let count = gift_count.max(1);
-        let pts = if diamond_count > 0 { diamond_count * count } else { count };
+        let pts = if diamond_count > 0 {
+            diamond_count * count
+        } else {
+            count
+        };
         *self.points.entry(gift_id).or_default() += pts;
         *self.counts.entry(gift_id).or_default() += count;
         true
     }
     pub fn apply_event(&mut self, event: &LiveEvent) -> bool {
-        event.kind == "gift" && self.apply_gift(event.gift_id, event.gift_count, event.diamond_count)
+        event.kind == "gift"
+            && self.apply_gift(event.gift_id, event.gift_count, event.diamond_count)
     }
     /// Standings, most points first (stable by option order on ties).
     pub fn leaderboard(&self) -> Vec<WishStanding> {
@@ -1534,7 +1579,13 @@ pub fn fetch_gift_catalog(session: &Session, room_id: &str) -> Result<Vec<GiftIn
             url_encode(room_id.trim())
         ),
     );
-    let resp = https_request("GET", "webcast.tiktok.com", &path, &auth_headers(session), None)?;
+    let resp = https_request(
+        "GET",
+        "webcast.tiktok.com",
+        &path,
+        &auth_headers(session),
+        None,
+    )?;
     if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
         return Err(signing_error_message(req, "Gift catalog"));
     }
@@ -1550,11 +1601,17 @@ pub fn fetch_gift_catalog(session: &Session, room_id: &str) -> Result<Vec<GiftIn
 impl Session {
     /// msToken from the user's own session cookies, if present.
     pub fn ms_token(&self) -> Option<&str> {
-        self.cookies.get("msToken").map(|s| s.as_str()).filter(|s| !s.is_empty())
+        self.cookies
+            .get("msToken")
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
     }
     /// verifyFp is carried by the s_v_web_id cookie on tiktok.com.
     pub fn verify_fp(&self) -> Option<&str> {
-        self.cookies.get("s_v_web_id").map(|s| s.as_str()).filter(|s| !s.is_empty())
+        self.cookies
+            .get("s_v_web_id")
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -1636,7 +1693,9 @@ pub fn classify_signing_error(status: u16, body_text: &str) -> Option<SigningReq
         || lower.contains("x-gnarly")
         || lower.contains("signature")
         || lower.contains("sign")
-            && (lower.contains("invalid") || lower.contains("required") || lower.contains("missing"))
+            && (lower.contains("invalid")
+                || lower.contains("required")
+                || lower.contains("missing"))
     {
         return Some(SigningRequirement::AntiBotSignature);
     }
@@ -1723,7 +1782,11 @@ pub fn parse_broadcast_update_json(json: &serde_json::Value) -> Result<String, S
 /// Pure parser for a room-info payload (offline-testable).
 pub fn parse_broadcast_metadata_json(json: &serde_json::Value) -> BroadcastMetadata {
     let data = &json["data"];
-    let room = if data["room"].is_object() { &data["room"] } else { data };
+    let room = if data["room"].is_object() {
+        &data["room"]
+    } else {
+        data
+    };
     BroadcastMetadata {
         title: room["title"].as_str().unwrap_or("").to_owned(),
         category: room["category"].as_str().unwrap_or("").to_owned(),
@@ -1737,7 +1800,10 @@ pub fn parse_broadcast_metadata_json(json: &serde_json::Value) -> BroadcastMetad
 }
 
 /// Read current room metadata for the user's own room.
-pub fn fetch_broadcast_metadata(session: &Session, room_id: &str) -> Result<BroadcastMetadata, String> {
+pub fn fetch_broadcast_metadata(
+    session: &Session,
+    room_id: &str,
+) -> Result<BroadcastMetadata, String> {
     if room_id.trim().is_empty() {
         return Err("No live room yet. Start LIVE first, then edit Manage Broadcast.".into());
     }
@@ -1748,7 +1814,13 @@ pub fn fetch_broadcast_metadata(session: &Session, room_id: &str) -> Result<Broa
             url_encode(room_id.trim())
         ),
     );
-    let resp = https_request("GET", "webcast.tiktok.com", &path, &auth_headers(session), None)?;
+    let resp = https_request(
+        "GET",
+        "webcast.tiktok.com",
+        &path,
+        &auth_headers(session),
+        None,
+    )?;
     if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
         return Err(signing_error_message(req, "Reading broadcast metadata"));
     }
@@ -1770,12 +1842,21 @@ pub fn update_broadcast_metadata(
     metadata.validate()?;
     let body = metadata.form_body(room_id.trim());
     let mut headers = auth_headers(session);
-    headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
+    headers.push((
+        "Content-Type".into(),
+        "application/x-www-form-urlencoded".into(),
+    ));
     let path = prepare_platform_path(
         session,
         "/webcast/room/update/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en",
     );
-    let resp = https_request("POST", "webcast.tiktok.com", &path, &headers, Some(body.as_bytes()))?;
+    let resp = https_request(
+        "POST",
+        "webcast.tiktok.com",
+        &path,
+        &headers,
+        Some(body.as_bytes()),
+    )?;
     if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
         return Err(signing_error_message(req, "Broadcast metadata update"));
     }
@@ -1799,15 +1880,30 @@ mod platform_gap_tests {
 
     #[test]
     fn boost_eligibility_and_confirmation_gate() {
-        assert_eq!(boost_live_eligibility(Some(20), Some(1_500)), BoostEligibility::Eligible);
-        assert!(matches!(boost_live_eligibility(Some(17), Some(9_999)), BoostEligibility::Ineligible(_)));
-        assert!(matches!(boost_live_eligibility(Some(30), Some(999)), BoostEligibility::Ineligible(_)));
-        assert!(matches!(boost_live_eligibility(None, None), BoostEligibility::Unknown(_)));
+        assert_eq!(
+            boost_live_eligibility(Some(20), Some(1_500)),
+            BoostEligibility::Eligible
+        );
+        assert!(matches!(
+            boost_live_eligibility(Some(17), Some(9_999)),
+            BoostEligibility::Ineligible(_)
+        ));
+        assert!(matches!(
+            boost_live_eligibility(Some(30), Some(999)),
+            BoostEligibility::Ineligible(_)
+        ));
+        assert!(matches!(
+            boost_live_eligibility(None, None),
+            BoostEligibility::Unknown(_)
+        ));
         // No handoff without the explicit typed phrase.
         assert!(BoostPurchaseConfirmation::new(plan(), "yes").is_err());
         let ok = BoostPurchaseConfirmation::new(plan(), BOOST_CONFIRM_PHRASE).unwrap();
         let handoff = boost_purchase_handoff(&ok);
-        assert_eq!(handoff.official_url, "https://www.tiktok.com/promote/web/main");
+        assert_eq!(
+            handoff.official_url,
+            "https://www.tiktok.com/promote/web/main"
+        );
         assert_eq!(handoff.qr_payload, handoff.official_url);
         assert!(!handoff.official_url.contains("session"));
         let mut bad = plan();
@@ -1830,8 +1926,16 @@ mod platform_gap_tests {
     #[test]
     fn viewer_wishes_rules_and_points() {
         let opts = vec![
-            WishOption { label: "Dance".into(), gift_id: 1, gift_name: "Rose".into() },
-            WishOption { label: "Song".into(), gift_id: 2, gift_name: "Heart".into() },
+            WishOption {
+                label: "Dance".into(),
+                gift_id: 1,
+                gift_name: "Rose".into(),
+            },
+            WishOption {
+                label: "Song".into(),
+                gift_id: 2,
+                gift_name: "Heart".into(),
+            },
         ];
         assert!(ViewerWishes::new(opts[..1].to_vec(), WishGiftBarLayout::Vertical).is_err());
         let dup = vec![opts[0].clone(), opts[0].clone()];
@@ -1846,8 +1950,14 @@ mod platform_gap_tests {
         assert_eq!(board[0].label, "Dance");
         assert_eq!(board[0].points, 30);
         assert_eq!(board[1].points, 5);
-        assert_eq!(recommended_wish_layout(true, true), WishGiftBarLayout::Vertical);
-        assert_eq!(recommended_wish_layout(false, true), WishGiftBarLayout::Horizontal);
+        assert_eq!(
+            recommended_wish_layout(true, true),
+            WishGiftBarLayout::Vertical
+        );
+        assert_eq!(
+            recommended_wish_layout(false, true),
+            WishGiftBarLayout::Horizontal
+        );
     }
 
     #[test]
@@ -1868,14 +1978,23 @@ mod platform_gap_tests {
         assert_eq!(meta.title, "Halo");
         assert_eq!(meta.introduction, "intro");
         assert!(parse_broadcast_update_json(&serde_json::json!({"status_code": 0})).is_ok());
-        assert!(parse_broadcast_update_json(&serde_json::json!({"status_code": 5, "message": "no"})).is_err());
+        assert!(parse_broadcast_update_json(
+            &serde_json::json!({"status_code": 5, "message": "no"})
+        )
+        .is_err());
     }
 
     #[test]
     fn metadata_validation_limits() {
-        let ok = BroadcastMetadata { title: "Live santai".into(), ..Default::default() };
+        let ok = BroadcastMetadata {
+            title: "Live santai".into(),
+            ..Default::default()
+        };
         assert!(ok.validate().is_ok());
-        let long = BroadcastMetadata { title: "x".repeat(33), ..Default::default() };
+        let long = BroadcastMetadata {
+            title: "x".repeat(33),
+            ..Default::default()
+        };
         assert!(long.validate().is_err());
         let body = ok.form_body("123");
         assert!(body.contains("room_id=123"));
@@ -1887,12 +2006,14 @@ mod platform_gap_tests {
         let mut session = Session::default();
         session.cookies.insert("sessionid".into(), "secret".into());
         session.cookies.insert("msToken".into(), "tok123".into());
-        session.cookies.insert("s_v_web_id".into(), "verify_abc".into());
+        session
+            .cookies
+            .insert("s_v_web_id".into(), "verify_abc".into());
         let path = prepare_platform_path(&session, "/webcast/room/update/?aid=1988");
         assert!(path.contains("msToken=tok123"));
         assert!(path.contains("verifyFp=verify_abc"));
         assert!(!path.contains("secret")); // session id never in URL
-        // idempotent: no duplicate keys
+                                           // idempotent: no duplicate keys
         let again = prepare_platform_path(&session, &path);
         assert_eq!(again.matches("msToken=").count(), 1);
         assert_eq!(
