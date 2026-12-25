@@ -32,8 +32,12 @@ with the system Microsoft Edge in an isolated module (see below).
   from your own LIVE, chat input, Alert Box overlay in the program
   output, Viewer Wishes, plus stream health and an always-on-top
   pop-out window.
-- **Sign In / Account / Manage Broadcast / Boost** — QR login or
-  browser-session login for your own account, broadcast
+- **Sign In / Account / Manage Broadcast / Boost** — Login Otomatis
+  dari Browser (imports your own TikTok session from your own
+  Edge/Chrome/Brave/Firefox profile on this PC after explicit
+  consent; account shown for confirmation; cookies never logged),
+  QR login with auto-poll/auto-refresh and Indonesian step-by-step
+  guidance, or manual cookie paste, for your own account, broadcast
   title/category/topic, create LIVE room to fill Server URL + stream
   key, mid-live title update attempt (room/update_room, unverified
   until tested on your own LIVE), official LIVE Goal

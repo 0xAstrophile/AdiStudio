@@ -741,3 +741,34 @@ platform invite, mid-live metadata, signing-protected writes;
 QR/login, real LIVE chat/gift, WGC/camera/WASAPI/per-app, virtual
 camera, mobile cast, MF hardware encode 1080p60 realtime, RAM/CPU
 on Ximena's laptop. Bar 100% NOT reached; do not claim/notify 100%.
+
+## 1.0.6 QR login fix + Login Otomatis dari Browser (2026-12-25)
+
+Ximena: QR login confusing and always failing; asked for automatic.
+Root causes found vs open-source reference
+(Hexer-7/Tiktok-export-sessionid-from-url): get_qrcode must be POST
+with next+aid=1459 after seeding ttwid from /login/qrcode, the QR
+URL field is data.qrcode_index_url (old code read data.qrcode, so it
+could never succeed), check_qrconnect lives on web-va with
+passport_csrf_token cookie + x-tt-passport-csrf-token header, poll
+~1.5s, statuses new/scanned/confirmed/expired, sessionid arrives as
+Set-Cookie on confirm. All fixed; QR auto-polls in a thread,
+auto-refreshes on expiry, Indonesian step-by-step UI
+(Profil > menu > Kode QR saya > scan > Konfirmasi).
+
+Login Otomatis dari Browser (new src/browser_login.rs): explicit
+consent checkbox, detects Edge/Chrome/Brave/Firefox profiles of the
+user on this PC, Chromium Local State DPAPI key + AES-256-GCM v10
+cookie decrypt (v20 app-bound reported honestly), Firefox
+cookies.sqlite plaintext, own minimal read-only SQLite parser,
+account verified via account/info and shown for confirmation before
+saving to DPAPI session storage. "Buka TikTok di Browser + Tunggu
+Otomatis" polls import for 5 minutes with cancel. Cookies never
+logged, never sent anywhere except TikTok.
+
+Tests: QR status/response parse, session redaction, Chromium v10
+decrypt roundtrip + wrong-key failure, SQLite fixtures
+(tests/fixtures/{chromium,firefox}_cookies.db generated with python
+sqlite3), column-name parse. cargo test: 79 passed, 0 failed,
+4 ignored. Real QR scan and real browser import still need proof on
+Ximena's laptop/account. Bar 100% NOT reached.

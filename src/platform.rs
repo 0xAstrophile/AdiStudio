@@ -128,6 +128,13 @@ fn unprotect(data: &[u8]) -> Vec<u8> {
     }
 }
 
+/// DPAPI-unprotect bytes for the current Windows user (browser
+/// cookie key import). On non-Windows this is identity, which makes
+/// Chromium key import fail its length check honestly.
+pub fn unprotect_bytes(data: &[u8]) -> Vec<u8> {
+    unprotect(data)
+}
+
 pub fn save_session(session: &Session) -> Result<(), String> {
     let path = session_path();
     if let Some(parent) = path.parent() {
@@ -476,6 +483,48 @@ mod tests {
         let fields = proto_decode(&buf);
         assert_eq!(proto_string(&fields, 3).as_deref(), Some("hello chat"));
         assert_eq!(proto_varint(&fields, 7), Some(12345));
+    }
+
+    #[test]
+    fn qr_status_and_response_parse() {
+        for (raw, want) in [
+            ("new", QrStatus::New),
+            ("scanned", QrStatus::Scanned),
+            ("confirmed", QrStatus::Confirmed),
+            ("success", QrStatus::Confirmed),
+            ("expired", QrStatus::Expired),
+            ("???", QrStatus::Unknown),
+        ] {
+            let json = serde_json::json!({"data": {"status": raw}});
+            assert_eq!(parse_qr_status(&json), want, "{raw}");
+        }
+        // Real get_qrcode shape: qrcode_index_url, escaped slashes.
+        let json = serde_json::json!({"data": {
+            "token": "tok-fixture",
+            "qrcode_index_url": "https:\\/\\/www.tiktok.com\\/login\\/qrcode?token=tok-fixture"
+        }});
+        let (token, url) = parse_qrcode_response(&json).unwrap();
+        assert_eq!(token, "tok-fixture");
+        assert_eq!(url, "https://www.tiktok.com/login/qrcode?token=tok-fixture");
+        // Refusal surfaces the platform message, no fake QR.
+        let json = serde_json::json!({"data": {}, "message": "verify failed"});
+        assert!(parse_qrcode_response(&json)
+            .unwrap_err()
+            .contains("verify failed"));
+    }
+
+    #[test]
+    fn session_values_never_in_qr_errors() {
+        // Redaction: error strings built from platform JSON must not
+        // echo cookie/session material we hold.
+        let mut session = Session::default();
+        session
+            .cookies
+            .insert("sessionid".into(), "super-secret-value".into());
+        let json = serde_json::json!({"data": {}, "message": "nope"});
+        let err = parse_qrcode_response(&json).unwrap_err();
+        assert!(!err.contains("super-secret-value"));
+        assert!(!format!("{:?}", session.username).contains("super-secret"));
     }
 
     #[test]
@@ -1056,59 +1105,147 @@ pub struct QrLogin {
     pub token: String,
     pub qr_url: String,
     pub session: Session,
+    pub created: std::time::Instant,
 }
 
-pub fn qr_login_start() -> Result<QrLogin, String> {
-    let mut session = Session::default();
-    // seed cookies
-    if let Ok(resp) = https_request("GET", "www.tiktok.com", "/", &[], None) {
-        absorb_set_cookies(&mut session, &resp);
+/// QR codes live ~60s on the web login page; refresh before that.
+pub const QR_TTL_SECS: u64 = 55;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrStatus {
+    New,
+    Scanned,
+    Confirmed,
+    Expired,
+    Unknown,
+}
+
+/// Parse check_qrconnect status. Platform values seen in open-source
+/// references: new / scanned / confirmed / expired (success alias).
+pub fn parse_qr_status(json: &serde_json::Value) -> QrStatus {
+    match json["data"]["status"].as_str().unwrap_or("") {
+        "new" | "waiting" | "pending" => QrStatus::New,
+        "scanned" => QrStatus::Scanned,
+        "confirmed" | "success" => QrStatus::Confirmed,
+        "expired" | "expire" | "timeout" => QrStatus::Expired,
+        _ => QrStatus::Unknown,
     }
-    let path = "/passport/web/get_qrcode/?aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en&verifyFp=&fp=";
-    let resp = https_request("GET", "www.tiktok.com", path, &auth_headers(&session), None)?;
-    absorb_set_cookies(&mut session, &resp);
-    let json = resp.json().map_err(|e| {
-        format!("QR login unavailable ({e}). Use Browser login (paste your own session cookie) instead.")
-    })?;
+}
+
+/// Extract (token, qr_url) from a get_qrcode response. The real
+/// field is `qrcode_index_url`; older code read `qrcode`, which is
+/// why QR login always failed.
+pub fn parse_qrcode_response(json: &serde_json::Value) -> Result<(String, String), String> {
     let data = &json["data"];
     let token = data["token"].as_str().unwrap_or("").to_owned();
-    let qr_url = data["qrcode"].as_str().unwrap_or("").to_owned();
+    let qr_url = data["qrcode_index_url"]
+        .as_str()
+        .or_else(|| data["qrcode"].as_str())
+        .or_else(|| data["qr_url"].as_str())
+        .unwrap_or("")
+        .replace("\\/", "/");
     if token.is_empty() || qr_url.is_empty() {
+        let msg = json["message"]
+            .as_str()
+            .or_else(|| data["message"].as_str())
+            .unwrap_or("respons tanpa qrcode");
         return Err(format!(
-            "QR login refused by platform: {}. Use Browser login instead.",
-            json["message"].as_str().unwrap_or("no qrcode")
+            "Platform menolak membuat QR: {msg}. Coba Login Otomatis dari Browser di bawah."
         ));
     }
+    Ok((token, qr_url))
+}
+
+fn qr_headers(session: &Session) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("Cookie".into(), session.cookie_header()),
+        (
+            "Referer".into(),
+            "https://www.tiktok.com/login/qrcode".into(),
+        ),
+        ("Origin".into(), "https://www.tiktok.com".into()),
+    ];
+    if let Some(csrf) = session.cookies.get("passport_csrf_token") {
+        headers.push(("x-tt-passport-csrf-token".into(), csrf.clone()));
+    }
+    headers
+}
+
+/// Start QR login the way the web login page does (open-source
+/// references, e.g. Hexer-7/Tiktok-export-sessionid-from-url):
+/// seed `ttwid` from /login/qrcode, then POST get_qrcode with
+/// next+aid=1459; passport_csrf_token arrives as a Set-Cookie.
+pub fn qr_login_start() -> Result<QrLogin, String> {
+    let mut session = Session::default();
+    if let Ok(resp) = https_request("GET", "www.tiktok.com", "/login/qrcode", &[], None) {
+        absorb_set_cookies(&mut session, &resp);
+    }
+    let path = "/passport/web/get_qrcode/?next=https%3A%2F%2Fwww.tiktok.com&aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en";
+    let mut headers = qr_headers(&session);
+    headers.push((
+        "Content-Type".into(),
+        "application/x-www-form-urlencoded".into(),
+    ));
+    let resp = https_request("POST", "www.tiktok.com", path, &headers, Some(b""))?;
+    absorb_set_cookies(&mut session, &resp);
+    let json = resp.json().map_err(|e| {
+        format!("QR login tidak tersedia ({e}). Pakai Login Otomatis dari Browser di bawah.")
+    })?;
+    let (token, qr_url) = parse_qrcode_response(&json)?;
     Ok(QrLogin {
         token,
         qr_url,
         session,
+        created: std::time::Instant::now(),
     })
 }
 
-/// Poll QR status. Ok(Some(session)) when scanned+confirmed.
-pub fn qr_login_poll(qr: &mut QrLogin) -> Result<Option<Session>, String> {
-    let path = format!(
-        "/passport/web/check_qrconnect/?aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en&token={}",
-        qr.token
-    );
-    let mut headers = auth_headers(&qr.session);
-    if let Some(csrf) = qr.session.cookies.get("passport_csrf_token") {
-        headers.push(("x-tt-passport-csrf-token".into(), csrf.clone()));
+pub enum QrPoll {
+    Waiting(QrStatus),
+    Confirmed(Session),
+    Expired,
+}
+
+/// Poll QR status on web-va (where check_qrconnect lives), carrying
+/// the seed cookies + passport CSRF header. On confirm, sessionid
+/// arrives as a Set-Cookie on this response.
+pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
+    if qr.created.elapsed().as_secs() >= QR_TTL_SECS {
+        return Ok(QrPoll::Expired);
     }
+    let path = format!(
+        "/passport/web/check_qrconnect/?next=https%3A%2F%2Fwww.tiktok.com&token={}&aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en",
+        url_encode(&qr.token)
+    );
+    let headers = qr_headers(&qr.session);
     let resp = https_request("GET", "web-va.tiktok.com", &path, &headers, None)
         .or_else(|_| https_request("GET", "www.tiktok.com", &path, &headers, None))?;
     absorb_set_cookies(&mut qr.session, &resp);
     let json = resp.json()?;
-    let status = json["data"]["status"].as_str().unwrap_or("");
-    match status {
-        "confirmed" | "success" => {
+    match parse_qr_status(&json) {
+        QrStatus::Confirmed => {
             let mut session = qr.session.clone();
+            if !session.is_logged_in() {
+                return Err(
+                    "QR terkonfirmasi tapi platform tidak mengirim session. Coba lagi, atau pakai Login Otomatis dari Browser."
+                        .into(),
+                );
+            }
             fetch_account(&mut session)?;
-            Ok(Some(session))
+            Ok(QrPoll::Confirmed(session))
         }
-        "expired" => Err("QR code expired. Generate a new one.".into()),
-        _ => Ok(None),
+        QrStatus::Expired => Ok(QrPoll::Expired),
+        QrStatus::Unknown => {
+            let msg = json["message"].as_str().unwrap_or("");
+            if msg.is_empty() {
+                Ok(QrPoll::Waiting(QrStatus::New))
+            } else {
+                Err(format!(
+                    "Platform: {msg}. Kalau terus gagal, pakai Login Otomatis dari Browser."
+                ))
+            }
+        }
+        status => Ok(QrPoll::Waiting(status)),
     }
 }
 

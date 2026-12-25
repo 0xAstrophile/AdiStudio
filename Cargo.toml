@@ -1,6 +1,6 @@
 [package]
 name = "adistudio"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "AdiStudio - lightweight native Rust live studio for Windows"
@@ -26,6 +26,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 openh264 = "0.9"
 qrcode = { version = "0.14", default-features = false }
+aes-gcm = "0.11"
+base64 = "0.22"
 tract = { version = "=0.23.12", default-features = false, features = ["onnx"] }
 soundkit-aac = { version = "0.14", default-features = false, features = ["owned-lc"] }
 

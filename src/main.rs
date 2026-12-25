@@ -5,6 +5,7 @@
 
 mod audio;
 mod browser;
+mod browser_login;
 mod capture;
 #[cfg(not(windows))]
 mod capture_linux;
@@ -35,7 +36,22 @@ use compose::ImageCache;
 use engine::{Engine, EngineCmd};
 use model::{Orientation, OutputPreset, Profile, Source, SourceKind, TransitionKind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+enum QrEvent {
+    Qr(String),
+    Status(String),
+    Done(platform::Session),
+    Error(String),
+}
+
+enum AutoEvent {
+    Status(String),
+    Found(String, platform::Session),
+    Error(String),
+}
 
 const BG: egui::Color32 = egui::Color32::from_rgb(13, 16, 23);
 const PANEL: egui::Color32 = egui::Color32::from_rgb(22, 27, 38);
@@ -199,7 +215,13 @@ struct AdiStudio {
     cookie_paste: String,
     qr_texture: Option<egui::TextureHandle>,
     qr_status: String,
-    qr_login: Option<platform::QrLogin>,
+    qr_rx: Option<mpsc::Receiver<QrEvent>>,
+    qr_cancel: Arc<AtomicBool>,
+    auto_rx: Option<mpsc::Receiver<AutoEvent>>,
+    auto_cancel: Arc<AtomicBool>,
+    auto_status: String,
+    auto_consent: bool,
+    pending_session: Option<(String, platform::Session)>,
     account_status: String,
     boost_status: String,
     boost_budget: String,
@@ -321,7 +343,13 @@ impl AdiStudio {
             cookie_paste: String::new(),
             qr_texture: None,
             qr_status: String::new(),
-            qr_login: None,
+            qr_rx: None,
+            qr_cancel: Arc::new(AtomicBool::new(false)),
+            auto_rx: None,
+            auto_cancel: Arc::new(AtomicBool::new(false)),
+            auto_status: String::new(),
+            auto_consent: false,
+            pending_session: None,
             account_status: String::new(),
             boost_status: String::new(),
             boost_budget: String::new(),
@@ -2745,7 +2773,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.5");
+                    ui.heading("AdiStudio 1.0.6");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -3611,106 +3639,347 @@ impl AdiStudio {
         }
     }
 
+    fn start_qr_thread(&mut self) {
+        self.qr_cancel.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.qr_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.qr_rx = Some(rx);
+        self.qr_status = "Membuat kode QR...".into();
+        std::thread::spawn(move || {
+            // Auto-refresh: an expired QR is replaced without the
+            // user touching anything.
+            'outer: loop {
+                let mut qr = match platform::qr_login_start() {
+                    Ok(qr) => qr,
+                    Err(e) => {
+                        let _ = tx.send(QrEvent::Error(e));
+                        return;
+                    }
+                };
+                if tx.send(QrEvent::Qr(qr.qr_url.clone())).is_err() {
+                    return;
+                }
+                let _ = tx.send(QrEvent::Status(
+                    "Menunggu scan... QR otomatis diperbarui kalau kedaluwarsa.".into(),
+                ));
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1500));
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match platform::qr_login_poll(&mut qr) {
+                        Ok(platform::QrPoll::Confirmed(session)) => {
+                            let _ = tx.send(QrEvent::Done(session));
+                            return;
+                        }
+                        Ok(platform::QrPoll::Expired) => {
+                            let _ = tx.send(QrEvent::Status(
+                                "QR kedaluwarsa, membuat yang baru...".into(),
+                            ));
+                            continue 'outer;
+                        }
+                        Ok(platform::QrPoll::Waiting(platform::QrStatus::Scanned)) => {
+                            let _ = tx.send(QrEvent::Status(
+                                "Sudah discan! Sekarang ketuk Konfirmasi / Confirm di aplikasi TikTok HP kamu."
+                                    .into(),
+                            ));
+                        }
+                        Ok(platform::QrPoll::Waiting(_)) => {}
+                        Err(e) => {
+                            let _ = tx.send(QrEvent::Error(e));
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_auto_import(&mut self, wait_for_browser_login: bool) {
+        self.auto_cancel.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.auto_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.auto_rx = Some(rx);
+        self.auto_status = "Mencari sesi TikTok di browser kamu...".into();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match browser_login::import_from_any_browser() {
+                    Ok(Some((browser, session))) => {
+                        let _ = tx.send(AutoEvent::Found(browser, session));
+                        return;
+                    }
+                    Ok(None) => {
+                        if !wait_for_browser_login {
+                            let _ = tx.send(AutoEvent::Error(
+                                "Belum ada akun TikTok yang login di browser. Ketuk tombol di bawah: AdiStudio membuka tiktok.com/login, kamu login di sana, sisanya otomatis."
+                                    .into(),
+                            ));
+                            return;
+                        }
+                        if Instant::now() > deadline {
+                            let _ = tx.send(AutoEvent::Error(
+                                "Menunggu login browser kehabisan waktu (5 menit). Coba lagi.".into(),
+                            ));
+                            return;
+                        }
+                        let _ = tx.send(AutoEvent::Status(
+                            "Menunggu kamu selesai login di browser... otomatis terdeteksi, tidak perlu copy-paste apa pun."
+                                .into(),
+                        ));
+                    }
+                    Err(e) => {
+                        if !wait_for_browser_login {
+                            let _ = tx.send(AutoEvent::Error(e));
+                            return;
+                        }
+                        if Instant::now() > deadline {
+                            let _ = tx.send(AutoEvent::Error(e));
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    }
+
     fn signin_dialog(&mut self, ctx: &egui::Context) {
+        // Drain QR thread events.
+        let qr_events: Vec<QrEvent> = match &self.qr_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        {
+            for ev in qr_events {
+                match ev {
+                    QrEvent::Qr(url) => {
+                        match qrcode::QrCode::new(url.as_bytes()) {
+                            Ok(code) => {
+                                let modules = code.to_colors();
+                                let w = code.width();
+                                let scale = 6usize;
+                                let mut pixels =
+                                    vec![egui::Color32::WHITE; w * scale * w * scale];
+                                for y in 0..w {
+                                    for x in 0..w {
+                                        if modules[y * w + x] == qrcode::Color::Dark {
+                                            for dy in 0..scale {
+                                                for dx in 0..scale {
+                                                    pixels[(y * scale + dy) * (w * scale)
+                                                        + x * scale
+                                                        + dx] = egui::Color32::BLACK;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let image =
+                                    egui::ColorImage::new([w * scale, w * scale], pixels);
+                                self.qr_texture = Some(ctx.load_texture(
+                                    "qr-login",
+                                    image,
+                                    egui::TextureOptions::NEAREST,
+                                ));
+                            }
+                            Err(e) => self.qr_status = format!("QR gagal digambar: {e}"),
+                        }
+                    }
+                    QrEvent::Status(s) => self.qr_status = s,
+                    QrEvent::Done(session) => {
+                        let name = session.username.clone();
+                        let _ = platform::save_session(&session);
+                        self.session = Some(session);
+                        self.qr_rx = None;
+                        self.qr_texture = None;
+                        self.show_signin = false;
+                        self.notice = Some(format!("Login sebagai @{name}"));
+                    }
+                    QrEvent::Error(e) => {
+                        self.qr_status = e;
+                        self.qr_rx = None;
+                    }
+                }
+            }
+            if self.qr_rx.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+        // Drain auto-import events; verify account before offering it.
+        let auto_events: Vec<AutoEvent> = match &self.auto_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        };
+        {
+            for ev in auto_events {
+                match ev {
+                    AutoEvent::Status(s) => self.auto_status = s,
+                    AutoEvent::Found(browser, mut session) => {
+                        self.auto_rx = None;
+                        match platform::fetch_account(&mut session) {
+                            Ok(name) => {
+                                self.auto_status = format!(
+                                    "Akun terdeteksi dari {browser}: {name}. Pastikan ini akun kamu, lalu ketuk Pakai Akun Ini."
+                                );
+                                self.pending_session = Some((browser, session));
+                            }
+                            Err(e) => {
+                                self.auto_status = format!(
+                                    "Sesi dari {browser} ditolak platform (mungkin kedaluwarsa): {e} Login ulang di browser lalu coba lagi."
+                                );
+                            }
+                        }
+                    }
+                    AutoEvent::Error(e) => {
+                        self.auto_status = e;
+                        self.auto_rx = None;
+                    }
+                }
+            }
+            if self.auto_rx.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
         let mut open = true;
         egui::Window::new("Sign In")
             .open(&mut open)
             .collapsible(false)
-            .default_width(440.0)
+            .default_width(460.0)
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Sign in with your OWN account only. Unofficial connection: the platform may restrict unofficial clients. AdiStudio never claims this is safe, never asks for your password, and stores the session only on this PC (Windows protected storage).",
+                        "Login pakai akun kamu sendiri saja. Koneksi unofficial: platform bisa membatasi client unofficial, AdiStudio tidak pernah mengklaim ini aman, tidak pernah minta password, dan sesi hanya disimpan di PC ini (penyimpanan terproteksi Windows).",
                     )
                     .size(11.5)
                     .color(AMBER),
                 );
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("QR login").strong().color(TEXT));
                 ui.label(
-                    egui::RichText::new("Scan with the TikTok app on your phone, then confirm.")
-                        .size(11.5)
-                        .color(DIM),
+                    egui::RichText::new("Cara paling gampang: Login Otomatis dari Browser")
+                        .strong()
+                        .color(TEXT),
                 );
-                if ui.button("Generate QR Code").clicked() {
-                    match platform::qr_login_start() {
-                        Ok(qr) => {
-                            // render QR modules ourselves
-                            match qrcode::QrCode::new(qr.qr_url.as_bytes()) {
-                                Ok(code) => {
-                                    let modules = code.to_colors();
-                                    let w = code.width();
-                                    let scale = 6usize;
-                                    let mut pixels = vec![egui::Color32::WHITE; w * scale * w * scale];
-                                    for y in 0..w {
-                                        for x in 0..w {
-                                            if modules[y * w + x] == qrcode::Color::Dark {
-                                                for dy in 0..scale {
-                                                    for dx in 0..scale {
-                                                        pixels[(y * scale + dy) * (w * scale) + x * scale + dx] =
-                                                            egui::Color32::BLACK;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let image = egui::ColorImage::new([w * scale, w * scale], pixels);
-                                    self.qr_texture = Some(ctx.load_texture(
-                                        "qr-login",
-                                        image,
-                                        egui::TextureOptions::NEAREST,
-                                    ));
-                                    self.qr_status = "Waiting for scan...".into();
-                                }
-                                Err(e) => self.qr_status = format!("QR render failed: {e}"),
-                            }
-                            self.qr_login = Some(qr);
-                        }
-                        Err(e) => self.qr_status = e,
+                ui.label(
+                    egui::RichText::new(
+                        "Kalau kamu sudah login TikTok di Edge/Chrome/Brave/Firefox di PC ini, AdiStudio membaca sesi itu langsung dari profil browser kamu sendiri. Tidak ada yang dikirim ke mana pun selain TikTok, dan tidak ada cookie yang dicatat di log.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.checkbox(
+                    &mut self.auto_consent,
+                    "Saya setuju AdiStudio membaca sesi TikTok dari browser saya sendiri di PC ini",
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.auto_consent && self.auto_rx.is_none(),
+                            egui::Button::new("Login Otomatis dari Browser"),
+                        )
+                        .clicked()
+                    {
+                        self.start_auto_import(false);
                     }
+                    if ui
+                        .add_enabled(
+                            self.auto_consent && self.auto_rx.is_none(),
+                            egui::Button::new("Buka TikTok di Browser + Tunggu Otomatis"),
+                        )
+                        .clicked()
+                    {
+                        open_url("https://www.tiktok.com/login");
+                        self.start_auto_import(true);
+                    }
+                    if self.auto_rx.is_some() && ui.button("Batal").clicked() {
+                        self.auto_cancel.store(true, Ordering::SeqCst);
+                        self.auto_rx = None;
+                        self.auto_status = "Dibatalkan.".into();
+                    }
+                });
+                if !self.auto_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.auto_status).size(11.5).color(DIM));
                 }
-                if let Some(tex) = &self.qr_texture {
-                    ui.image((tex.id(), egui::vec2(220.0, 220.0)));
-                }
-                if self.qr_login.is_some() && ui.button("I scanned it - Check").clicked() {
-                    if let Some(qr) = self.qr_login.as_mut() {
-                        match platform::qr_login_poll(qr) {
-                            Ok(Some(session)) => {
+                if let Some((browser, session)) = &self.pending_session {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Terdeteksi dari {browser}: @{} ({})",
+                            session.username, session.display_name
+                        ))
+                        .strong()
+                        .color(TEXT),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Pakai Akun Ini").clicked() {
+                            if let Some((_, session)) = self.pending_session.take() {
                                 let name = session.username.clone();
                                 let _ = platform::save_session(&session);
                                 self.session = Some(session);
-                                self.qr_login = None;
-                                self.qr_texture = None;
                                 self.show_signin = false;
-                                self.notice = Some(format!("Signed in as @{name}"));
+                                self.notice = Some(format!("Login sebagai @{name}"));
                             }
-                            Ok(None) => self.qr_status = "Not confirmed yet. Scan and confirm in the app, then check again.".into(),
-                            Err(e) => self.qr_status = e,
                         }
+                        if ui.button("Bukan Akun Saya").clicked() {
+                            self.pending_session = None;
+                            self.auto_status =
+                                "Dibatalkan. Login akun yang benar di browser, lalu coba lagi."
+                                    .into();
+                        }
+                    });
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Atau: QR login dari HP").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(
+                        "1. Buka aplikasi TikTok di HP (sudah login akun kamu).\n2. Ketuk Profil (kanan bawah) > menu garis tiga (kanan atas) > Kode QR saya / My QR code.\n3. Ketuk ikon scan di pojok, arahkan ke QR di sini.\n4. Ketuk Konfirmasi di HP. Selesai, tidak perlu klik apa pun lagi di sini.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    if self.qr_rx.is_none() && ui.button("Tampilkan QR Login").clicked() {
+                        self.start_qr_thread();
                     }
+                    if self.qr_rx.is_some() && ui.button("Berhenti").clicked() {
+                        self.qr_cancel.store(true, Ordering::SeqCst);
+                        self.qr_rx = None;
+                        self.qr_texture = None;
+                        self.qr_status = "Dibatalkan.".into();
+                    }
+                });
+                if let Some(tex) = &self.qr_texture {
+                    ui.image((tex.id(), egui::vec2(220.0, 220.0)));
                 }
                 if !self.qr_status.is_empty() {
                     ui.label(egui::RichText::new(&self.qr_status).size(11.5).color(DIM));
                 }
                 ui.add_space(10.0);
                 ui.separator();
-                ui.label(egui::RichText::new("Browser login").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new("Cara manual (cadangan terakhir)").strong().color(TEXT),
+                );
                 ui.label(
                     egui::RichText::new(
-                        "Log in at tiktok.com in your browser as yourself, then paste your own Cookie header here (DevTools > Network > any tiktok.com request > Cookie). It stays on this PC.",
+                        "Tempel Cookie header dari browser kamu sendiri (DevTools > Network > request tiktok.com > Cookie). Tetap hanya di PC ini.",
                     )
                     .size(11.5)
                     .color(DIM),
                 );
-                if ui.button("Open tiktok.com/login in Browser").clicked() {
-                    open_url("https://www.tiktok.com/login");
-                }
                 ui.add(
                     egui::TextEdit::multiline(&mut self.cookie_paste)
                         .hint_text("sessionid=...; tt_csrf_token=...")
                         .desired_rows(3),
                 );
-                if ui.button("Sign In with Browser Session").clicked() {
+                if ui.button("Login dengan Cookie Manual").clicked() {
                     match platform::Session::from_cookie_header(&self.cookie_paste) {
                         Ok(mut session) => match platform::fetch_account(&mut session) {
                             Ok(name) => {
@@ -3718,7 +3987,7 @@ impl AdiStudio {
                                 self.session = Some(session);
                                 self.cookie_paste.clear();
                                 self.show_signin = false;
-                                self.notice = Some(format!("Signed in as {name}"));
+                                self.notice = Some(format!("Login sebagai {name}"));
                             }
                             Err(e) => self.qr_status = e,
                         },
@@ -3728,6 +3997,10 @@ impl AdiStudio {
             });
         if !open {
             self.show_signin = false;
+            self.qr_cancel.store(true, Ordering::SeqCst);
+            self.auto_cancel.store(true, Ordering::SeqCst);
+            self.qr_rx = None;
+            self.auto_rx = None;
         }
     }
 
@@ -5420,7 +5693,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.").size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.5");
+                        ui.heading("AdiStudio 1.0.6");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -5983,7 +6256,8 @@ fn main() -> eframe::Result {
     if let Some(code) = cli_modes(&args) {
         std::process::exit(code);
     }
-    let demo = args.iter().any(|a| a == "--demo");
+    let demo = args.iter().any(|a| a == "--demo" || a == "--demo-signin");
+    let demo_signin = args.iter().any(|a| a == "--demo-signin");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -5996,7 +6270,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(AdiStudio::new(demo)))
+            let mut app = AdiStudio::new(demo);
+            app.show_signin = demo_signin;
+            Ok(Box::new(app))
         }),
     )
 }

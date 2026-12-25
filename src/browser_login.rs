@@ -1,0 +1,714 @@
+//! "Login Otomatis dari Browser": import the user's OWN TikTok
+//! session from their OWN browser profile on this PC, only after an
+//! explicit click/consent in the UI. Everything stays local: cookies
+//! are read from the profile, verified against TikTok itself, then
+//! stored in AdiStudio's DPAPI-protected session file. Cookie values
+//! are never logged and never sent anywhere except TikTok.
+//!
+//! Chromium (Edge/Chrome/Brave): `Local State` holds a DPAPI-wrapped
+//! AES key; cookie values are AES-256-GCM with a `v10` prefix.
+//! Newer Chrome "app-bound" `v20` values cannot be read this way and
+//! are reported honestly. Firefox stores cookies in plaintext
+//! `cookies.sqlite`.
+
+use crate::platform::{unprotect_bytes, Session};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct BrowserProfile {
+    pub browser: &'static str,
+    pub profile_name: String,
+    /// Chromium: folder containing `Local State` (parent of profiles).
+    /// Firefox: profile folder itself.
+    pub root: PathBuf,
+    /// Chromium: profile folder containing `Network/Cookies`.
+    pub profile_dir: PathBuf,
+    pub firefox: bool,
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).map(PathBuf::from)
+}
+
+/// Candidate browser roots. `ADISTUDIO_BROWSER_ROOTS` (path-list
+/// separated) overrides for tests: entries named `chromium:<dir>` or
+/// `firefox:<dir>`.
+pub fn detect_profiles() -> Vec<BrowserProfile> {
+    let mut out = Vec::new();
+    if let Ok(over) = std::env::var("ADISTUDIO_BROWSER_ROOTS") {
+        for entry in std::env::split_paths(&over) {
+            let s = entry.to_string_lossy().to_string();
+            if let Some(dir) = s.strip_prefix("chromium:") {
+                collect_chromium(&mut out, "Browser", Path::new(dir));
+            } else if let Some(dir) = s.strip_prefix("firefox:") {
+                collect_firefox(&mut out, Path::new(dir));
+            }
+        }
+        return out;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = env_path("LOCALAPPDATA") {
+            collect_chromium(&mut out, "Microsoft Edge", &local.join("Microsoft/Edge/User Data"));
+            collect_chromium(&mut out, "Google Chrome", &local.join("Google/Chrome/User Data"));
+            collect_chromium(
+                &mut out,
+                "Brave",
+                &local.join("BraveSoftware/Brave-Browser/User Data"),
+            );
+        }
+        if let Some(roaming) = env_path("APPDATA") {
+            collect_firefox(&mut out, &roaming.join("Mozilla/Firefox/Profiles"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = env_path("HOME") {
+            collect_chromium(&mut out, "Google Chrome", &home.join(".config/google-chrome"));
+            collect_chromium(&mut out, "Microsoft Edge", &home.join(".config/microsoft-edge"));
+            collect_chromium(&mut out, "Brave", &home.join(".config/BraveSoftware/Brave-Browser"));
+            collect_firefox(&mut out, &home.join(".mozilla/firefox"));
+        }
+    }
+    out
+}
+
+fn collect_chromium(out: &mut Vec<BrowserProfile>, browser: &'static str, root: &Path) {
+    if !root.join("Local State").is_file() {
+        return;
+    }
+    let mut dirs = vec![root.join("Default")];
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("Profile ") {
+                dirs.push(e.path());
+            }
+        }
+    }
+    dirs.sort();
+    for dir in dirs {
+        if dir.join("Network/Cookies").is_file() || dir.join("Cookies").is_file() {
+            out.push(BrowserProfile {
+                browser,
+                profile_name: dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                root: root.to_path_buf(),
+                profile_dir: dir,
+                firefox: false,
+            });
+        }
+    }
+}
+
+fn collect_firefox(out: &mut Vec<BrowserProfile>, profiles_root: &Path) {
+    let Ok(rd) = std::fs::read_dir(profiles_root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("cookies.sqlite").is_file())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        out.push(BrowserProfile {
+            browser: "Firefox",
+            profile_name: dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            root: dir.clone(),
+            profile_dir: dir,
+            firefox: true,
+        });
+    }
+}
+
+/// Cookie names worth importing for a TikTok web session.
+const WANTED: &[&str] = &[
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "sid_guard",
+    "uid_tt",
+    "uid_tt_ss",
+    "tt_csrf_token",
+    "passport_csrf_token",
+    "tt_chain_token",
+    "ttwid",
+    "msToken",
+    "odin_tt",
+    "tt_session_tlb_tag",
+    "store-idc",
+    "store-country-code",
+    "tt-target-idc",
+];
+
+fn wanted(name: &str) -> bool {
+    WANTED.contains(&name)
+}
+
+/// Read TikTok cookies from one profile. Returns Ok(None) when the
+/// profile has no TikTok session (not logged in there).
+pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, String> {
+    let cookies = if profile.firefox {
+        firefox_cookies(&profile.profile_dir.join("cookies.sqlite"))?
+    } else {
+        chromium_cookies(profile)?
+    };
+    let mut session = Session {
+        cookies,
+        ..Default::default()
+    };
+    // sessionid_ss alone also counts; mirror it so the rest of the
+    // app (which checks sessionid first) works either way.
+    if !session.cookies.contains_key("sessionid") {
+        if let Some(ss) = session.cookies.get("sessionid_ss").cloned() {
+            session.cookies.insert("sessionid".into(), ss);
+        }
+    }
+    if session.is_logged_in() {
+        Ok(Some(session))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Scan every detected profile; first TikTok session wins. Errors
+/// from individual profiles are collected, not fatal, unless no
+/// profile could be read at all.
+pub fn import_from_any_browser() -> Result<Option<(String, Session)>, String> {
+    let profiles = detect_profiles();
+    if profiles.is_empty() {
+        return Err(
+            "Browser tidak terdeteksi (Edge/Chrome/Brave/Firefox). Buka TikTok di browser, login, lalu coba lagi."
+                .into(),
+        );
+    }
+    let mut errors = Vec::new();
+    for p in &profiles {
+        match import_from_profile(p) {
+            Ok(Some(session)) => {
+                return Ok(Some((format!("{} ({})", p.browser, p.profile_name), session)));
+            }
+            Ok(None) => {}
+            Err(e) => errors.push(format!("{}: {e}", p.browser)),
+        }
+    }
+    if errors.len() == profiles.len() {
+        return Err(errors.join("; "));
+    }
+    Ok(None)
+}
+
+fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>, String> {
+    let key = chromium_key(&profile.root.join("Local State"))?;
+    let db_path = if profile.profile_dir.join("Network/Cookies").is_file() {
+        profile.profile_dir.join("Network/Cookies")
+    } else {
+        profile.profile_dir.join("Cookies")
+    };
+    let rows = read_cookie_rows(&db_path, "cookies")?;
+    let mut out = HashMap::new();
+    let mut saw_v20 = false;
+    for row in rows {
+        let host = row.get("host_key").cloned().unwrap_or_default();
+        if !host.ends_with("tiktok.com") {
+            continue;
+        }
+        let name = row.get("name").cloned().unwrap_or_default();
+        if !wanted(&name) {
+            continue;
+        }
+        let plain = row.get("value").cloned().unwrap_or_default();
+        if !plain.is_empty() {
+            out.insert(name, plain);
+            continue;
+        }
+        let enc = row
+            .get_blob("encrypted_value")
+            .ok_or("cookie terenkripsi tidak terbaca")?;
+        if enc.starts_with(b"v20") {
+            saw_v20 = true;
+            continue;
+        }
+        match decrypt_chromium_value(&key, enc) {
+            Ok(v) if !v.is_empty() => {
+                out.insert(name, v);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if out.is_empty() && saw_v20 {
+        return Err(
+            "Browser ini memakai enkripsi app-bound (v20) yang tidak bisa dibaca AdiStudio. Coba Edge/Firefox, atau pakai QR login."
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
+fn chromium_key(local_state: &Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(local_state)
+        .map_err(|e| format!("Local State tidak terbaca: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("Local State rusak: {e}"))?;
+    let b64 = json["os_crypt"]["encrypted_key"]
+        .as_str()
+        .ok_or("Local State tidak punya os_crypt.encrypted_key")?;
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("encrypted_key bukan base64: {e}"))?;
+    let wrapped = raw
+        .strip_prefix(b"DPAPI")
+        .ok_or("encrypted_key tidak diawali DPAPI")?;
+    let key = unprotect_bytes(wrapped);
+    if key.len() != 32 {
+        return Err(
+            "Kunci cookie browser tidak bisa dibuka (DPAPI). Pastikan AdiStudio jalan sebagai user Windows yang sama dengan browser."
+                .into(),
+        );
+    }
+    Ok(key)
+}
+
+/// Decrypt one Chromium `v10` cookie value: prefix(3) + nonce(12) +
+/// AES-256-GCM ciphertext+tag. Plain (non-v10) values pass through.
+pub fn decrypt_chromium_value(key: &[u8], enc: &[u8]) -> Result<String, String> {
+    if !enc.starts_with(b"v10") {
+        return Ok(String::from_utf8_lossy(enc).to_string());
+    }
+    if enc.len() < 3 + 12 + 16 {
+        return Err("nilai cookie terenkripsi terlalu pendek".into());
+    }
+    use aes_gcm::aead::{Aead, KeyInit};
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(key)
+        .map_err(|_| "kunci cookie browser tidak valid".to_string())?;
+    let nonce = aes_gcm::Nonce::from_slice(&enc[3..15]);
+    let plain = cipher
+        .decrypt(nonce, &enc[15..])
+        .map_err(|_| "dekripsi cookie browser gagal (kunci tidak cocok)".to_string())?;
+    // Chrome >= 130 prefixes SHA256(host) to the plaintext on some
+    // platforms; strip 32 bytes when the rest is printable ASCII.
+    let body: &[u8] = if plain.len() > 32
+        && plain[32..].iter().all(|b| (0x20..0x7f).contains(b))
+        && !plain[..32].iter().all(|b| (0x20..0x7f).contains(b))
+    {
+        &plain[32..]
+    } else {
+        &plain
+    };
+    Ok(String::from_utf8_lossy(body).to_string())
+}
+
+fn firefox_cookies(db_path: &Path) -> Result<HashMap<String, String>, String> {
+    let rows = read_cookie_rows(db_path, "moz_cookies")?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let host = row.get("host").cloned().unwrap_or_default();
+        if !host.ends_with("tiktok.com") {
+            continue;
+        }
+        let name = row.get("name").cloned().unwrap_or_default();
+        if wanted(&name) {
+            if let Some(v) = row.get("value") {
+                if !v.is_empty() {
+                    out.insert(name, v.clone());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------- minimal read-only SQLite reader ----------
+// Just enough to read one table from a browser cookie DB copy:
+// header, sqlite_master lookup, table b-tree walk, record decode,
+// overflow pages. No writes, no WAL replay (the copy may miss the
+// very latest WAL frames; browsers checkpoint on close/navigation).
+
+#[derive(Clone, Debug)]
+enum Value {
+    Null,
+    Int(i64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+struct Row(HashMap<String, Value>);
+
+impl Row {
+    fn get(&self, col: &str) -> Option<&String> {
+        match self.0.get(col) {
+            Some(Value::Text(s)) => Some(s),
+            _ => None,
+        }
+    }
+    fn get_blob(&self, col: &str) -> Option<&[u8]> {
+        match self.0.get(col) {
+            Some(Value::Blob(b)) => Some(b),
+            Some(Value::Text(s)) => Some(s.as_bytes()),
+            _ => None,
+        }
+    }
+}
+
+fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
+    // Copy first: the live DB is locked by the browser.
+    let tmp = std::env::temp_dir().join(format!(
+        "adistudio-cookies-{}-{}.db",
+        std::process::id(),
+        table
+    ));
+    std::fs::copy(db_path, &tmp)
+        .map_err(|e| format!("database cookie browser tidak bisa disalin: {e}"))?;
+    let data = std::fs::read(&tmp).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&tmp);
+    let data = data?;
+    parse_sqlite_table(&data, table)
+}
+
+pub fn parse_sqlite_table(data: &[u8], table: &str) -> Result<Vec<Row>, String> {
+    if data.len() < 100 || &data[..16] != b"SQLite format 3\0" {
+        return Err("file cookie browser bukan database SQLite".into());
+    }
+    let page_size = {
+        let v = u16::from_be_bytes([data[16], data[17]]) as usize;
+        if v == 1 {
+            65536
+        } else {
+            v
+        }
+    };
+    if page_size < 512 || data.len() < page_size {
+        return Err("database cookie browser rusak".into());
+    }
+    let db = Sqlite { data, page_size };
+    // sqlite_master is page 1: columns type,name,tbl_name,rootpage,sql
+    let master = db.table_rows(1)?;
+    let mut rootpage = None;
+    let mut sql = String::new();
+    for rec in &master {
+        let get = |i: usize| match rec.get(i) {
+            Some(Value::Text(s)) => s.clone(),
+            _ => String::new(),
+        };
+        if get(0) == "table" && get(1) == table {
+            rootpage = match rec.get(3) {
+                Some(Value::Int(n)) => Some(*n as usize),
+                _ => None,
+            };
+            sql = get(4);
+        }
+    }
+    let rootpage = rootpage.ok_or_else(|| format!("tabel {table} tidak ada di database cookie"))?;
+    let columns = parse_column_names(&sql);
+    let records = db.table_rows(rootpage)?;
+    Ok(records
+        .into_iter()
+        .map(|rec| {
+            let mut map = HashMap::new();
+            for (i, col) in columns.iter().enumerate() {
+                if let Some(v) = rec.get(i) {
+                    map.insert(col.clone(), v.clone());
+                }
+            }
+            Row(map)
+        })
+        .collect())
+}
+
+fn parse_column_names(sql: &str) -> Vec<String> {
+    let Some(open) = sql.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = sql.rfind(')') else {
+        return Vec::new();
+    };
+    let mut cols = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let mut parts = Vec::new();
+    for ch in sql[open + 1..close].chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    for part in parts {
+        let part = part.trim();
+        let first = part
+            .trim_start_matches(['"', '`', '['])
+            .split(|c: char| c.is_whitespace() || c == '"' || c == '`' || c == ']')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        if first.is_empty()
+            || ["primary", "unique", "check", "foreign", "constraint"].contains(&first.as_str())
+        {
+            continue;
+        }
+        cols.push(first);
+    }
+    cols
+}
+
+struct Sqlite<'a> {
+    data: &'a [u8],
+    page_size: usize,
+}
+
+impl Sqlite<'_> {
+    fn page(&self, n: usize) -> Result<&[u8], String> {
+        if n == 0 {
+            return Err("halaman SQLite 0".into());
+        }
+        let start = (n - 1) * self.page_size;
+        self.data
+            .get(start..start + self.page_size)
+            .ok_or_else(|| "database cookie browser terpotong".to_string())
+    }
+
+    fn table_rows(&self, root: usize) -> Result<Vec<Vec<Value>>, String> {
+        let mut out = Vec::new();
+        self.walk(root, &mut out, 0)?;
+        Ok(out)
+    }
+
+    fn walk(&self, page_no: usize, out: &mut Vec<Vec<Value>>, depth: u32) -> Result<(), String> {
+        if depth > 64 {
+            return Err("b-tree SQLite terlalu dalam".into());
+        }
+        let page = self.page(page_no)?;
+        let hdr = if page_no == 1 { 100 } else { 0 };
+        if page.len() < hdr + 8 {
+            return Err("halaman SQLite rusak".into());
+        }
+        let kind = page[hdr];
+        let n_cells = u16::from_be_bytes([page[hdr + 3], page[hdr + 4]]) as usize;
+        let cell_ptr_base = hdr + if kind == 0x05 { 12 } else { 8 };
+        let cell_ptr = |i: usize| -> Result<usize, String> {
+            let off = cell_ptr_base + i * 2;
+            page.get(off..off + 2)
+                .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+                .ok_or_else(|| "pointer sel SQLite rusak".to_string())
+        };
+        match kind {
+            0x05 => {
+                // interior table page
+                for i in 0..n_cells {
+                    let off = cell_ptr(i)?;
+                    let child = page
+                        .get(off..off + 4)
+                        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                        .ok_or("sel interior rusak")?;
+                    self.walk(child, out, depth + 1)?;
+                }
+                let rightmost = u32::from_be_bytes([
+                    page[hdr + 8],
+                    page[hdr + 9],
+                    page[hdr + 10],
+                    page[hdr + 11],
+                ]) as usize;
+                self.walk(rightmost, out, depth + 1)
+            }
+            0x0d => {
+                for i in 0..n_cells {
+                    let off = cell_ptr(i)?;
+                    let mut pos = off;
+                    let payload_len = read_varint(page, &mut pos)? as usize;
+                    let _rowid = read_varint(page, &mut pos)?;
+                    let payload = self.read_payload(page, pos, payload_len)?;
+                    out.push(parse_record(&payload)?);
+                }
+                Ok(())
+            }
+            _ => Err(format!("tipe halaman SQLite tidak dikenal: {kind:#x}")),
+        }
+    }
+
+    fn read_payload(&self, page: &[u8], start: usize, len: usize) -> Result<Vec<u8>, String> {
+        let usable = self.page_size; // reserved space is 0 in browser DBs
+        let max_local = usable - 35;
+        if len <= max_local {
+            return page
+                .get(start..start + len)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| "payload SQLite terpotong".to_string());
+        }
+        let min_local = ((usable - 12) * 32 / 255) - 23;
+        let mut local = min_local + (len - min_local) % (usable - 4);
+        if local > max_local {
+            local = min_local;
+        }
+        let mut out = page
+            .get(start..start + local)
+            .ok_or("payload SQLite terpotong")?
+            .to_vec();
+        let mut overflow = page
+            .get(start + local..start + local + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            .ok_or("pointer overflow rusak")?;
+        while out.len() < len && overflow != 0 {
+            let opage = self.page(overflow)?;
+            let next = u32::from_be_bytes([opage[0], opage[1], opage[2], opage[3]]) as usize;
+            let take = (len - out.len()).min(usable - 4);
+            out.extend_from_slice(
+                opage
+                    .get(4..4 + take)
+                    .ok_or("halaman overflow terpotong")?,
+            );
+            overflow = next;
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<i64, String> {
+    let mut result: i64 = 0;
+    for i in 0..9 {
+        let b = *data.get(*pos).ok_or("varint SQLite terpotong")?;
+        *pos += 1;
+        if i == 8 {
+            result = (result << 8) | b as i64;
+        } else {
+            result = (result << 7) | (b & 0x7f) as i64;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn parse_record(payload: &[u8]) -> Result<Vec<Value>, String> {
+    let mut pos = 0usize;
+    let header_len = read_varint(payload, &mut pos)? as usize;
+    if header_len > payload.len() {
+        return Err("header record SQLite rusak".into());
+    }
+    let mut serials = Vec::new();
+    while pos < header_len {
+        serials.push(read_varint(payload, &mut pos)?);
+    }
+    let mut body = header_len;
+    let mut out = Vec::new();
+    for serial in serials {
+        let value = match serial {
+            0 => Value::Null,
+            1..=6 => {
+                let n = [1usize, 2, 3, 4, 6, 8][(serial - 1) as usize];
+                let bytes = payload
+                    .get(body..body + n)
+                    .ok_or("record SQLite terpotong")?;
+                let mut v: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+                for b in bytes {
+                    v = (v << 8) | *b as i64;
+                }
+                body += n;
+                Value::Int(v)
+            }
+            7 => {
+                body += 8;
+                Value::Null // float: not needed for cookies
+            }
+            8 => Value::Int(0),
+            9 => Value::Int(1),
+            s if s >= 12 && s % 2 == 0 => {
+                let n = ((s - 12) / 2) as usize;
+                let bytes = payload
+                    .get(body..body + n)
+                    .ok_or("record SQLite terpotong")?;
+                body += n;
+                Value::Blob(bytes.to_vec())
+            }
+            s if s >= 13 => {
+                let n = ((s - 13) / 2) as usize;
+                let bytes = payload
+                    .get(body..body + n)
+                    .ok_or("record SQLite terpotong")?;
+                body += n;
+                Value::Text(String::from_utf8_lossy(bytes).to_string())
+            }
+            _ => return Err("tipe serial SQLite tidak dikenal".into()),
+        };
+        out.push(value);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chromium_v10_decrypt_roundtrip() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        let key = [7u8; 32];
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).unwrap();
+        let nonce = [3u8; 12];
+        let ct = cipher
+            .encrypt(aes_gcm::Nonce::from_slice(&nonce), b"fixture-session-value".as_ref())
+            .unwrap();
+        let mut enc = b"v10".to_vec();
+        enc.extend_from_slice(&nonce);
+        enc.extend_from_slice(&ct);
+        assert_eq!(
+            decrypt_chromium_value(&key, &enc).unwrap(),
+            "fixture-session-value"
+        );
+        // wrong key fails, never returns garbage
+        assert!(decrypt_chromium_value(&[9u8; 32], &enc).is_err());
+        // plain values pass through
+        assert_eq!(decrypt_chromium_value(&key, b"plain").unwrap(), "plain");
+    }
+
+    #[test]
+    fn sqlite_fixture_cookies_and_moz() {
+        // Fixture DBs generated with python sqlite3 (see AUDIT 1.0.6):
+        // cookies(host_key,name,value,encrypted_value) and
+        // moz_cookies(host,name,value) with tiktok + other rows.
+        let chromium = include_bytes!("../tests/fixtures/chromium_cookies.db");
+        let rows = parse_sqlite_table(chromium, "cookies").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].get("host_key").unwrap(), ".tiktok.com");
+        assert_eq!(rows[0].get("name").unwrap(), "sessionid");
+        assert!(rows[0].get_blob("encrypted_value").unwrap().starts_with(b"v10"));
+
+        let firefox = include_bytes!("../tests/fixtures/firefox_cookies.db");
+        let rows = parse_sqlite_table(firefox, "moz_cookies").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get("value").unwrap(), "fixture-firefox-session");
+    }
+
+    #[test]
+    fn column_names_parse() {
+        let cols = parse_column_names(
+            "CREATE TABLE cookies (creation_utc INTEGER NOT NULL, host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB DEFAULT '', PRIMARY KEY(host_key,name))",
+        );
+        assert_eq!(
+            cols,
+            vec!["creation_utc", "host_key", "name", "value", "encrypted_value"]
+        );
+    }
+}

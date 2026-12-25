@@ -106,3 +106,11 @@ Unlicense / Unicode). No GPL code is included.
   makeup are AdiStudio's own Rust code. Bundled adb version aligned
   everywhere as Android platform-tools 37.0.4 (see
   `scrcpy/NOTICE-AdiStudio.txt`).
+
+## 1.0.6 additions
+
+- **aes-gcm** (RustCrypto, MIT OR Apache-2.0) and **base64**
+  (MIT OR Apache-2.0): decrypt the user's own Chromium browser
+  cookie values locally for Login Otomatis dari Browser.
+- QR login flow facts (endpoint/field names) observed from public
+  open-source references; no code copied.
