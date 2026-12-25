@@ -1,7 +1,7 @@
 //! CPU compositor: renders a scene into an RGBA frame.
 //! Used for both preview (scaled by egui) and encoder input.
 
-use crate::model::{Scene, Source, SourceKind};
+use crate::model::{Orientation, OutputPreset, Scene, Source, SourceKind};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,6 +27,11 @@ impl Frame {
             px.copy_from_slice(&c);
         }
         f
+    }
+    /// Empty frame at an output preset's canvas size for one orientation.
+    pub fn for_output(preset: OutputPreset, orientation: Orientation) -> Self {
+        let (w, h) = preset.canvas_size(orientation);
+        Self::new(w, h)
     }
 }
 
@@ -171,6 +176,15 @@ fn apply_filters(px: &mut [f32; 4], src: &Source) {
             *c = (lum + (*c - lum) * src.saturation).clamp(0.0, 1.0);
         }
     }
+    // Face beauty approximation: brighten + warmth + softened contrast.
+    if src.beauty_brighten > 0.0 || src.beauty_warmth > 0.0 || src.beauty_smooth > 0.0 {
+        let b = src.beauty_brighten.clamp(0.0, 1.0) * 0.18;
+        let w = src.beauty_warmth.clamp(0.0, 1.0);
+        let soft = 1.0 - src.beauty_smooth.clamp(0.0, 1.0) * 0.25;
+        px[0] = ((px[0] - 0.5) * soft + 0.5 + b + w * 0.06).clamp(0.0, 1.0);
+        px[1] = ((px[1] - 0.5) * soft + 0.5 + b).clamp(0.0, 1.0);
+        px[2] = ((px[2] - 0.5) * soft + 0.5 + b - w * 0.06).clamp(0.0, 1.0);
+    }
     if !src.lut_path.is_empty() {
         if let Some(lut) = lut_for(&src.lut_path) {
             let mapped = lut.sample([px[0], px[1], px[2]]);
@@ -227,7 +241,44 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
                 img.rgba[si + 3] as f32 / 255.0,
             ];
             apply_filters(&mut px, src);
-            let a = px[3] * opacity * chroma_alpha([px[0], px[1], px[2]], src);
+            // Sharpen: unsharp against right neighbour sample.
+            if src.sharpen > 0.0 {
+                let nx = (sx + 1).min(img.width - 1);
+                let ni = ((sy * img.width + nx) * 4) as usize;
+                let k = src.sharpen.clamp(0.0, 2.0) * 0.5;
+                for c in 0..3 {
+                    let n = img.rgba[ni + c] as f32 / 255.0;
+                    px[c] = (px[c] + (px[c] - n) * k).clamp(0.0, 1.0);
+                }
+            }
+            // Rounded corners: fade alpha outside corner radius.
+            let mut corner_a = 1.0f32;
+            if src.rounded_corners > 0.0 {
+                let r = src.rounded_corners.clamp(0.0, 0.5) * dw.min(dh);
+                let lx = xx as f32 + 0.5 - dx;
+                let ly = yy as f32 + 0.5 - dy;
+                let cx = if lx < r { r } else if lx > dw - r { dw - r } else { lx };
+                let cy = if ly < r { r } else if ly > dh - r { dh - r } else { ly };
+                let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
+                if dist > r {
+                    corner_a = 0.0;
+                }
+            }
+            // Border: replace edge pixels with border color.
+            if src.border_width > 0.0 {
+                let bw = src.border_width;
+                let lx = xx as f32 + 0.5 - dx;
+                let ly = yy as f32 + 0.5 - dy;
+                if lx < bw || ly < bw || lx > dw - bw || ly > dh - bw {
+                    px = [
+                        src.border_color[0] as f32 / 255.0,
+                        src.border_color[1] as f32 / 255.0,
+                        src.border_color[2] as f32 / 255.0,
+                        1.0,
+                    ];
+                }
+            }
+            let a = px[3] * opacity * corner_a * chroma_alpha([px[0], px[1], px[2]], src);
             if a <= 0.0 {
                 continue;
             }
@@ -324,6 +375,22 @@ pub fn render_scene(
     images: &mut ImageCache,
 ) -> Frame {
     render_scene_in(scene, std::slice::from_ref(scene), width, height, capture_frames, images)
+}
+
+/// Render a scene at an output preset's canvas size for one orientation.
+/// Source rects are normalized, so the same scene composes identically at
+/// 720p and 1080p; only the raster size changes. Dual output calls this
+/// once per orientation with the same preset.
+pub fn render_scene_output(
+    scene: &Scene,
+    all_scenes: &[Scene],
+    preset: OutputPreset,
+    orientation: Orientation,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+) -> Frame {
+    let (width, height) = preset.canvas_size(orientation);
+    render_scene_in(scene, all_scenes, width, height, capture_frames, images)
 }
 
 /// Render with the full scene list available for nested-scene sources.
@@ -450,6 +517,56 @@ pub fn blend(a: &Frame, b: &Frame, t: f32) -> Frame {
     out
 }
 
+/// Scene transition frame. t in 0..1: 0 = old scene, 1 = new scene.
+pub fn transition_frame(
+    kind: crate::model::TransitionKind,
+    a: &Frame,
+    b: &Frame,
+    t: f32,
+) -> Frame {
+    use crate::model::TransitionKind as K;
+    let t = t.clamp(0.0, 1.0);
+    match kind {
+        K::Cut => b.clone(),
+        K::Fade => blend(a, b, t),
+        K::FadeToColor => {
+            let black = Frame::solid(a.width, a.height, [0, 0, 0, 255]);
+            if t < 0.5 {
+                blend(a, &black, t * 2.0)
+            } else {
+                blend(&black, b, (t - 0.5) * 2.0)
+            }
+        }
+        K::Swipe => {
+            let mut out = a.clone();
+            let cut = (a.width as f32 * t) as u32;
+            for y in 0..a.height {
+                for x in 0..cut.min(a.width) {
+                    let i = ((y * a.width + x) * 4) as usize;
+                    out.rgba[i..i + 4].copy_from_slice(&b.rgba[i..i + 4]);
+                }
+            }
+            out
+        }
+        K::Slide => {
+            // New scene slides in from the right over the old one.
+            let mut out = a.clone();
+            let shift = ((1.0 - t) * a.width as f32) as i64;
+            for y in 0..a.height {
+                for x in 0..a.width {
+                    let sx = x as i64 - shift;
+                    if sx >= 0 && sx < a.width as i64 {
+                        let di = ((y * a.width + x) * 4) as usize;
+                        let si = ((y * a.width + sx as u32) * 4) as usize;
+                        out.rgba[di..di + 4].copy_from_slice(&b.rgba[si..si + 4]);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 /// RGBA -> YUV420 planar (BT.601 limited range), for H.264 encoders.
 pub fn rgba_to_yuv420(frame: &Frame) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let w = frame.width as usize;
@@ -507,6 +624,31 @@ mod tests {
         assert_eq!(f.rgba.len(), 640 * 360 * 4);
         // background color source covers canvas
         assert_eq!(&f.rgba[0..3], &[18, 20, 38]);
+    }
+
+    #[test]
+    fn renders_at_output_preset_sizes() {
+        use crate::model::{Orientation, OutputPreset};
+        let p = Profile::default();
+        let mut cache = ImageCache::new();
+        for (preset, orient, want) in [
+            (OutputPreset::P720_30, Orientation::Landscape, (1280, 720)),
+            (OutputPreset::P720_30, Orientation::Portrait, (720, 1280)),
+            (OutputPreset::P1080_60, Orientation::Landscape, (1920, 1080)),
+            (OutputPreset::P1080_60, Orientation::Portrait, (1080, 1920)),
+        ] {
+            let f = render_scene_output(
+                &p.scenes[0],
+                &p.scenes,
+                preset,
+                orient,
+                &HashMap::new(),
+                &mut cache,
+            );
+            assert_eq!((f.width, f.height), want, "{preset:?} {orient:?}");
+            assert_eq!(f.rgba.len(), (want.0 * want.1 * 4) as usize);
+            assert_eq!(&f.rgba[0..3], &[18, 20, 38], "background at {want:?}");
+        }
     }
 
     #[test]

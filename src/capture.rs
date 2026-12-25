@@ -58,6 +58,7 @@ pub struct Provider {
     pub device_id: String,
     pub media_path: String,
     pub control: SharedMediaControl,
+    pub browser_control: crate::browser::SharedBrowserControl,
 }
 
 impl Provider {
@@ -128,6 +129,8 @@ pub fn start_provider_cfg(cfg: &ProviderConfig, audio_state: crate::audio::Share
     let control: SharedMediaControl = Arc::new(Mutex::new(MediaControl {
         playing: cfg.media_playing, loop_: cfg.media_loop, volume: cfg.media_volume, seek_to: None,
     }));
+    let browser_control: crate::browser::SharedBrowserControl =
+        Arc::new(Mutex::new(crate::browser::BrowserControl::default()));
     let state: SharedProvider = Arc::new(Mutex::new(ProviderState::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let handle = match kind {
@@ -170,8 +173,14 @@ pub fn start_provider_cfg(cfg: &ProviderConfig, audio_state: crate::audio::Share
             let state = state.clone();
             let stop = stop.clone();
             let url = cfg.media_path.clone();
+            let bctl = browser_control.clone();
             Some(std::thread::spawn(move || {
-                crate::browser::run_browser(state, stop, &url);
+                let cfg = crate::browser::BrowserConfig {
+                    url,
+                    transparent: true,
+                    ..Default::default()
+                };
+                crate::browser::run_browser_cfg(state, stop, &cfg, Some(bctl));
             }))
         }
         _ => None,
@@ -184,6 +193,7 @@ pub fn start_provider_cfg(cfg: &ProviderConfig, audio_state: crate::audio::Share
         device_id,
         media_path: cfg.media_path.clone(),
         control,
+        browser_control,
     }
 }
 
@@ -346,6 +356,9 @@ impl Providers {
     pub fn media_control(&self, id: u64) -> Option<SharedMediaControl> {
         self.map.get(&id).map(|p| p.control.clone())
     }
+    pub fn browser_control(&self, id: u64) -> Option<crate::browser::SharedBrowserControl> {
+        self.map.get(&id).map(|p| p.browser_control.clone())
+    }
     pub fn frames(&self) -> HashMap<u64, Arc<Frame>> {
         let mut out = HashMap::new();
         for (id, p) in &self.map {
@@ -366,8 +379,9 @@ impl Providers {
     }
 }
 
-/// Media source thread: decode H.264+AAC MP4 in real time with
-/// play/pause/loop/seek; audio goes to the mixer media channel.
+/// Media source thread: native demux/decode (MP4/MOV/MKV/WebM/AVI/WAV)
+/// with Windows Media Foundation fallback for system codecs.
+/// Play/pause/loop/seek clock lives here; audio goes to mixer.
 fn run_media(
     state: SharedProvider,
     stop: Arc<AtomicBool>,
@@ -375,15 +389,14 @@ fn run_media(
     control: SharedMediaControl,
     audio_state: crate::audio::SharedAudio,
 ) {
-    use crate::media::{AudioDecoder, Mp4File, VideoDecoder};
     if path.is_empty() {
         let mut st = state.lock().unwrap();
-        st.error = Some("Choose a media file (H.264 MP4) in Properties.".into());
+        st.error = Some("Choose a media file in Properties.".into());
         st.running = false;
         return;
     }
-    let file = match Mp4File::open(path) {
-        Ok(f) => f,
+    let mut player = match crate::media::MediaPlayer::open(path) {
+        Ok(p) => p,
         Err(e) => {
             let mut st = state.lock().unwrap();
             st.error = Some(e);
@@ -391,77 +404,25 @@ fn run_media(
             return;
         }
     };
-    let duration = file.duration;
+    let duration = player.info().duration;
     {
         let mut st = state.lock().unwrap();
         st.running = true;
         st.error = None;
         st.duration = duration;
-        if let Some(v) = &file.video {
-            st.width = v.width;
-            st.height = v.height;
-        }
+        st.width = player.info().width;
+        st.height = player.info().height;
     }
-    let mut vdec = file.video.as_ref().and_then(|t| VideoDecoder::new(t).ok());
-    let mut adec = AudioDecoder::new(
-        file.audio.as_ref().map(|t| t.asc.as_slice()).unwrap_or(&[]),
-    );
-    let mut v_idx = 0usize;
-    let mut a_idx = 0usize;
+    if let Some(f) = player.seek(0.0) {
+        let mut st = state.lock().unwrap();
+        st.width = f.width;
+        st.height = f.height;
+        st.frame = Some(Arc::new(f));
+    }
     let mut position = 0f64;
     let mut last = std::time::Instant::now();
     let mut frames = 0u32;
     let mut fps_last = std::time::Instant::now();
-    // decode first frame immediately so preview is not black when paused
-    let seek_to = |file: &Mp4File,
-                   vdec: &mut Option<VideoDecoder>,
-                   adec: &mut AudioDecoder,
-                   target: f64,
-                   state: &SharedProvider|
-     -> (usize, usize) {
-        let mut vi = 0usize;
-        if let (Some(track), Some(dec)) = (&file.video, vdec.as_mut()) {
-            dec.reset();
-            // start at keyframe at or before target, decode forward to target
-            let mut start = 0usize;
-            for (i, s) in track.samples.iter().enumerate() {
-                if s.key && s.pts <= target {
-                    start = i;
-                }
-                if s.pts > target {
-                    break;
-                }
-            }
-            let mut shown = None;
-            let mut i = start;
-            while i < track.samples.len() && track.samples[i].pts <= target {
-                let s = &track.samples[i];
-                if let Some(f) = dec.decode_avcc(file.sample_bytes(s), s.key) {
-                    shown = Some(f);
-                }
-                i += 1;
-            }
-            vi = i;
-            if let Some(f) = shown {
-                let mut st = state.lock().unwrap();
-                st.width = f.width;
-                st.height = f.height;
-                st.frame = Some(Arc::new(f));
-            }
-        }
-        let ai = file
-            .audio
-            .as_ref()
-            .map(|t| t.samples.iter().position(|s| s.pts > target).unwrap_or(t.samples.len()))
-            .unwrap_or(0);
-        *adec = AudioDecoder::new(
-            file.audio.as_ref().map(|t| t.asc.as_slice()).unwrap_or(&[]),
-        );
-        (vi, ai)
-    };
-    let (vi, ai) = seek_to(&file, &mut vdec, &mut adec, 0.0, &state);
-    v_idx = vi;
-    a_idx = ai;
     while !stop.load(Ordering::SeqCst) {
         let (playing, loop_, volume, seek) = {
             let mut ctl = control.lock().unwrap();
@@ -469,9 +430,12 @@ fn run_media(
         };
         if let Some(target) = seek {
             position = target.clamp(0.0, duration.max(0.0));
-            let (vi, ai) = seek_to(&file, &mut vdec, &mut adec, position, &state);
-            v_idx = vi;
-            a_idx = ai;
+            if let Some(f) = player.seek(position) {
+                let mut st = state.lock().unwrap();
+                st.width = f.width;
+                st.height = f.height;
+                st.frame = Some(Arc::new(f));
+            }
             last = std::time::Instant::now();
         }
         if !playing {
@@ -486,37 +450,25 @@ fn run_media(
         if duration > 0.0 && position >= duration {
             if loop_ {
                 position = 0.0;
-                let (vi, ai) = seek_to(&file, &mut vdec, &mut adec, 0.0, &state);
-                v_idx = vi;
-                a_idx = ai;
+                if let Some(f) = player.seek(0.0) {
+                    state.lock().unwrap().frame = Some(Arc::new(f));
+                }
             } else {
                 position = duration;
                 control.lock().unwrap().playing = false;
             }
         }
-        // video samples due
-        if let (Some(track), Some(dec)) = (&file.video, vdec.as_mut()) {
-            while v_idx < track.samples.len() && track.samples[v_idx].pts <= position {
-                let s = &track.samples[v_idx];
-                if let Some(f) = dec.decode_avcc(file.sample_bytes(s), s.key) {
-                    frames += 1;
-                    let mut st = state.lock().unwrap();
-                    st.width = f.width;
-                    st.height = f.height;
-                    st.frame = Some(Arc::new(f));
-                    st.error = None;
-                }
-                v_idx += 1;
-            }
+        let (frame, pcm) = player.advance(position, volume);
+        if let Some(f) = frame {
+            frames += 1;
+            let mut st = state.lock().unwrap();
+            st.width = f.width;
+            st.height = f.height;
+            st.frame = Some(Arc::new(f));
+            st.error = None;
         }
-        // audio samples due
-        if let Some(track) = &file.audio {
-            while a_idx < track.samples.len() && track.samples[a_idx].pts <= position {
-                let s = &track.samples[a_idx];
-                let pcm = adec.decode(file.sample_bytes(s), volume);
-                crate::audio::push_media_audio(&audio_state, &pcm);
-                a_idx += 1;
-            }
+        if !pcm.is_empty() {
+            crate::audio::push_media_audio(&audio_state, &pcm);
         }
         {
             let mut st = state.lock().unwrap();

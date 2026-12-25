@@ -25,7 +25,7 @@ mod vcam;
 use capture::Providers;
 use compose::ImageCache;
 use engine::{Engine, EngineCmd};
-use model::{Orientation, Profile, Source, SourceKind, TransitionKind};
+use model::{Orientation, OutputPreset, Profile, Source, SourceKind, TransitionKind};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,7 @@ fn load_profile() -> Profile {
                 p.record_dir = default_record_dir();
             }
             p.active_scene = p.active_scene.min(p.scenes.len() - 1);
+            p.normalize_output_preset();
             return p;
         }
     }
@@ -127,7 +128,9 @@ enum SettingsTab {
     Output,
     Audio,
     Video,
+    Adaptive,
     Hotkeys,
+    Updates,
     About,
 }
 
@@ -191,6 +194,19 @@ struct AdiStudio {
     qr_login: Option<platform::QrLogin>,
     account_status: String,
     boost_status: String,
+    boost_budget: String,
+    boost_duration_min: u32,
+    boost_use_pack: bool,
+    boost_confirm: String,
+    boost_handoff: String,
+    show_welcome: bool,
+    show_tutorial: bool,
+    show_goody_bag: bool,
+    show_live_summary: bool,
+    goody_winner: String,
+    ui_scale: f32,
+    language_id: bool,
+    source_search: String,
     group_child_kind: SourceKind,
 }
 
@@ -261,6 +277,19 @@ impl AdiStudio {
             qr_login: None,
             account_status: String::new(),
             boost_status: String::new(),
+            boost_budget: String::new(),
+            boost_duration_min: 60,
+            boost_use_pack: true,
+            boost_confirm: String::new(),
+            boost_handoff: String::new(),
+            show_welcome: false,
+            show_tutorial: false,
+            show_goody_bag: false,
+            show_live_summary: false,
+            goody_winner: String::new(),
+            ui_scale: 1.0,
+            language_id: false,
+            source_search: String::new(),
             group_child_kind: SourceKind::Text,
         };
         app.sync_providers();
@@ -1013,6 +1042,26 @@ impl eframe::App for AdiStudio {
                                 self.show_soundboard = true;
                                 ui.close();
                             }
+                            if ui.button("Viewer Wishes").clicked() {
+                                self.profile.viewer_wishes = !self.profile.viewer_wishes;
+                                ui.close();
+                            }
+                            if ui.button("Goody Bag (Local)").clicked() {
+                                self.show_goody_bag = true;
+                                ui.close();
+                            }
+                            if ui.button("LIVE Summary").clicked() {
+                                self.show_live_summary = true;
+                                ui.close();
+                            }
+                            if ui.button("Tutorial").clicked() {
+                                self.show_tutorial = true;
+                                ui.close();
+                            }
+                            if ui.button("Welcome / Language / UI Scale").clicked() {
+                                self.show_welcome = true;
+                                ui.close();
+                            }
                         });
                         ui.menu_button("Help", |ui| {
                             if ui.button("Keyboard Shortcuts").clicked() {
@@ -1436,6 +1485,56 @@ impl AdiStudio {
         if ui.add_sized([ui.available_width(), 22.0], dbl).clicked() {
             self.double_layout = !self.double_layout;
         }
+        ui.horizontal(|ui| {
+            if ui
+                .button("Template: Portrait Cam+Game")
+                .on_hover_text("Camera on top, gameplay below")
+                .clicked()
+            {
+                self.apply_template(true);
+            }
+            if ui
+                .button("Template: Landscape Cam Corner")
+                .on_hover_text("Gameplay full, camera in corner")
+                .clicked()
+            {
+                self.apply_template(false);
+            }
+        });
+    }
+
+    fn apply_template(&mut self, portrait: bool) {
+        self.profile.orientation = if portrait {
+            Orientation::Portrait
+        } else {
+            Orientation::Landscape
+        };
+        let scene = self.active_scene_mut();
+        let mut next_id = scene.sources.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let mut mk = |kind: SourceKind, name: &str, x: f32, y: f32, w: f32, h: f32| {
+            let mut src = Source::new(next_id, kind, next_id as usize);
+            next_id += 1;
+            src.name = name.into();
+            src.x = x;
+            src.y = y;
+            src.w = w;
+            src.h = h;
+            src
+        };
+        scene.sources = if portrait {
+            vec![
+                mk(SourceKind::GameCapture, "Gameplay", 0.0, 0.34, 1.0, 0.66),
+                mk(SourceKind::Camera, "Camera", 0.0, 0.0, 1.0, 0.34),
+            ]
+        } else {
+            vec![
+                mk(SourceKind::GameCapture, "Gameplay", 0.0, 0.0, 1.0, 1.0),
+                mk(SourceKind::Camera, "Camera", 0.72, 0.66, 0.28, 0.34),
+            ]
+        };
+        self.selected_source = scene.sources.last().map(|s| s.id);
+        self.sync_providers();
+        self.notice = Some("Template applied. Pick the game window and camera in Properties.".into());
     }
 
     fn dock_sources(&mut self, ui: &mut egui::Ui) {
@@ -1449,7 +1548,19 @@ impl AdiStudio {
                 );
             });
         });
-        let sources = self.active_scene().sources.clone();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.source_search)
+                .hint_text("Search sources...")
+                .desired_width(ui.available_width()),
+        );
+        let query = self.source_search.to_lowercase();
+        let sources: Vec<Source> = self
+            .active_scene()
+            .sources
+            .iter()
+            .filter(|src| query.is_empty() || src.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
         egui::ScrollArea::vertical()
             .id_salt("sources")
             .max_height(104.0)
@@ -1546,7 +1657,7 @@ impl AdiStudio {
         egui::ComboBox::from_id_salt("transition")
             .selected_text(self.profile.transition.label())
             .show_ui(ui, |ui| {
-                for t in [TransitionKind::Cut, TransitionKind::Fade] {
+                for t in TransitionKind::all() {
                     ui.selectable_value(&mut self.profile.transition, t, t.label());
                 }
             });
@@ -1838,19 +1949,45 @@ impl AdiStudio {
                         );
                     }
                     if self.profile.viewer_wishes {
-                        let wishes: Vec<&platform::LiveEvent> = events
-                            .iter()
-                            .filter(|e| e.kind == "chat" && e.text.to_lowercase().contains("wish"))
-                            .collect();
-                        if !wishes.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new("Viewer Wishes").size(11.0).color(AMBER).strong());
-                            for w in wishes {
+                        // Local Viewer Wishes standings from real gift
+                        // events (gift_id/count/diamonds from the wire).
+                        // No public endpoint publishes the official
+                        // viewer gift bar, so this is labelled local.
+                        let mut options: Vec<platform::WishOption> = Vec::new();
+                        for e in events.iter().filter(|e| e.kind == "gift" && e.gift_id != 0) {
+                            if !options.iter().any(|o| o.gift_id == e.gift_id) && options.len() < 6 {
+                                options.push(platform::WishOption {
+                                    label: e.text.clone(),
+                                    gift_id: e.gift_id,
+                                    gift_name: e.text.clone(),
+                                });
+                            }
+                        }
+                        if options.len() >= 2 {
+                            let layout = platform::recommended_wish_layout(
+                                self.profile.orientation == Orientation::Landscape,
+                                false,
+                            );
+                            if let Ok(wishes) =
+                                platform::wishes_from_events(options, layout, &events)
+                            {
+                                ui.add_space(4.0);
                                 ui.label(
-                                    egui::RichText::new(format!("{}: {}", w.user, w.text))
+                                    egui::RichText::new("Viewer Wishes (local, from real gifts)")
+                                        .size(11.0)
+                                        .color(AMBER)
+                                        .strong(),
+                                );
+                                for st in wishes.leaderboard() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} - {} pts ({} gifts)",
+                                            st.label, st.points, st.gift_count
+                                        ))
                                         .size(11.5)
                                         .color(TEXT),
-                                );
+                                    );
+                                }
                             }
                         }
                     }
@@ -1913,9 +2050,8 @@ impl AdiStudio {
                 if ui.button("Scale to Window").clicked() {
                     self.zoom = 1.0;
                 }
-                let (cw, ch) = self.profile.orientation.canvas_size();
                 ui.label(
-                    egui::RichText::new(format!("{cw} x {ch} | {} FPS", self.profile.fps))
+                    egui::RichText::new(self.profile.output_readout())
                         .size(11.5)
                         .color(DIM),
                 );
@@ -2239,7 +2375,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.0");
+                    ui.heading("AdiStudio 1.0.1");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -2363,6 +2499,184 @@ impl AdiStudio {
         }
         if self.show_account {
             self.account_dialog(ctx);
+        }
+        if self.show_welcome {
+            self.welcome_dialog(ctx);
+        }
+        if self.show_tutorial {
+            self.tutorial_dialog(ctx);
+        }
+        if self.show_goody_bag {
+            self.goody_bag_dialog(ctx);
+        }
+        if self.show_live_summary {
+            self.live_summary_dialog(ctx);
+        }
+    }
+
+    fn welcome_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Welcome")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Language / Bahasa").strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    if ui.radio(!self.language_id, "English").clicked() {
+                        self.language_id = false;
+                    }
+                    if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
+                        self.language_id = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(if self.language_id {
+                        "Bahasa dipilih. Label utama tetap Inggris agar sama dengan referensi."
+                    } else {
+                        "English selected. Main labels match the reference."
+                    })
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("UI scale").strong().color(TEXT));
+                ui.horizontal(|ui| {
+                    for scale in [1.0f32, 1.1, 1.25, 1.5] {
+                        if ui
+                            .radio((self.ui_scale - scale).abs() < 0.01, format!("{}%", (scale * 100.0) as i32))
+                            .clicked()
+                        {
+                            self.ui_scale = scale;
+                            ctx.set_pixels_per_point(scale);
+                        }
+                    }
+                });
+                if ui.button("Reset scale 100% (Ctrl+0)").clicked() {
+                    self.ui_scale = 1.0;
+                    ctx.set_pixels_per_point(1.0);
+                }
+            });
+        if !open {
+            self.show_welcome = false;
+        }
+    }
+
+    fn tutorial_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Tutorial")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                for (i, step) in [
+                    "Sign in with your own account (Sign In button, QR or browser session).",
+                    "Pick Landscape or Portrait in the Scenes dock.",
+                    "Add sources with + in the Sources dock (Game/Window/Display Capture, Camera, Browser, Media).",
+                    "Check Desktop Audio and Mic/Aux levels in the Audio Mixer.",
+                    "Record a short test and play it back to check crop, overlay and sound.",
+                    "Open Manage Broadcast, set title/category, create the LIVE room.",
+                    "Press Start Streaming. Watch chat/gifts in Live Feed; Pause LIVE is local only.",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.label(format!("{}. {}", i + 1, step));
+                }
+            });
+        if !open {
+            self.show_tutorial = false;
+        }
+    }
+
+    fn goody_bag_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Goody Bag (Local)")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Local draw from unique chatters in this session. No coins, no platform API; the official Goody Bag depends on platform eligibility.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                let events = self.live.state.lock().unwrap().events.clone();
+                let mut chatters: Vec<String> = Vec::new();
+                for e in events.iter().filter(|e| e.kind == "chat") {
+                    if !chatters.contains(&e.user) {
+                        chatters.push(e.user.clone());
+                    }
+                }
+                ui.label(format!("Unique chatters: {}", chatters.len()));
+                if ui.button("Draw Winner").clicked() {
+                    if chatters.is_empty() {
+                        self.goody_winner = "No chatters yet. Connect Live Feed first.".into();
+                    } else {
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as usize)
+                            .unwrap_or(0);
+                        self.goody_winner = format!("Winner: {}", chatters[seed % chatters.len()]);
+                    }
+                }
+                if !self.goody_winner.is_empty() {
+                    ui.label(egui::RichText::new(&self.goody_winner).strong().color(AMBER));
+                }
+            });
+        if !open {
+            self.show_goody_bag = false;
+        }
+    }
+
+    fn live_summary_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("LIVE Summary")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                let events = self.live.state.lock().unwrap().events.clone();
+                let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
+                ui.label(format!(
+                    "Chats {} - Gifts {} - Follows {} - Joins {}",
+                    count("chat"),
+                    count("gift"),
+                    count("follow"),
+                    count("join")
+                ));
+                let mut gifters: Vec<(String, u64)> = Vec::new();
+                for e in events.iter().filter(|e| e.kind == "gift") {
+                    let pts = e.diamond_count * e.gift_count.max(1);
+                    if let Some(g) = gifters.iter_mut().find(|g| g.0 == e.user) {
+                        g.1 += pts;
+                    } else {
+                        gifters.push((e.user.clone(), pts));
+                    }
+                }
+                gifters.sort_by(|a, b| b.1.cmp(&a.1));
+                if !gifters.is_empty() {
+                    ui.label(egui::RichText::new("Top Gifters").strong().color(TEXT));
+                    for (user, pts) in gifters.iter().take(10) {
+                        ui.label(format!("{user} - {pts} pts"));
+                    }
+                }
+                if ui.button("Copy Summary").clicked() {
+                    let text = format!(
+                        "AdiStudio LIVE Summary: chats {} gifts {} follows {} joins {}",
+                        count("chat"),
+                        count("gift"),
+                        count("follow"),
+                        count("join")
+                    );
+                    ui.ctx().copy_text(text);
+                    self.notice = Some("Summary copied.".into());
+                }
+            });
+        if !open {
+            self.show_live_summary = false;
         }
     }
 
@@ -2493,7 +2807,7 @@ impl AdiStudio {
             .collapsible(false)
             .default_width(460.0)
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new("Title").size(11.5).color(DIM));
+                ui.label(egui::RichText::new("Title (max 32 characters)").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.broadcast_title);
                 ui.label(egui::RichText::new("Category").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.broadcast_category);
@@ -2545,13 +2859,17 @@ impl AdiStudio {
                                         "Create a LIVE room or Connect Live Feed first.".into(),
                                     );
                                 } else {
-                                    match platform::update_broadcast(
-                                        sess,
-                                        &room_id,
-                                        &self.profile.broadcast_title,
-                                        &self.profile.broadcast_category,
-                                        &self.profile.broadcast_topic,
-                                    ) {
+                                    let metadata = platform::BroadcastMetadata {
+                                        title: self.profile.broadcast_title.clone(),
+                                        category: self.profile.broadcast_category.clone(),
+                                        topic: self.profile.broadcast_topic.clone(),
+                                        introduction: String::new(),
+                                    };
+                                    match metadata.validate().and_then(|()| {
+                                        platform::update_broadcast_metadata(
+                                            sess, &room_id, &metadata,
+                                        )
+                                    }) {
                                         Ok(msg) => self.notice = Some(msg),
                                         Err(e) => self.notice = Some(e),
                                     }
@@ -2618,8 +2936,62 @@ impl AdiStudio {
                 if !self.boost_status.is_empty() {
                     ui.label(egui::RichText::new(&self.boost_status).size(11.5).color(TEXT));
                 }
+                ui.separator();
+                ui.label(egui::RichText::new("Boost LIVE plan").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(
+                        "Eligibility: 18+ and at least 1,000 followers for LIVE Boost. AdiStudio prepares your plan and hands you to the official Promote page; you confirm and pay there yourself. No session is sent anywhere.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Budget (minor units, e.g. cents)");
+                    ui.add(egui::TextEdit::singleline(&mut self.boost_budget).desired_width(90.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Duration (minutes)");
+                    ui.add(egui::DragValue::new(&mut self.boost_duration_min).range(10..=10080));
+                    ui.checkbox(&mut self.boost_use_pack, "Promotion pack");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(format!("Type {} to confirm", platform::BOOST_CONFIRM_PHRASE));
+                    ui.add(egui::TextEdit::singleline(&mut self.boost_confirm).desired_width(90.0));
+                });
+                if ui.button("Prepare Boost (official page)").clicked() {
+                    let budget_minor: u64 = self.boost_budget.trim().parse().unwrap_or(0);
+                    let plan = platform::BoostPlan {
+                        goal: platform::BoostGoal::BoostLiveViews,
+                        budget_minor,
+                        currency: "USD".into(),
+                        duration_minutes: self.boost_duration_min,
+                        audience: platform::BoostAudience {
+                            location: String::new(),
+                            interests: Vec::new(),
+                            age_min: Some(18),
+                            gender: String::new(),
+                        },
+                        use_promotion_pack: self.boost_use_pack,
+                    };
+                    match platform::BoostPurchaseConfirmation::new(plan, &self.boost_confirm) {
+                        Ok(confirmation) => {
+                            let handoff = platform::boost_purchase_handoff(&confirmation);
+                            self.boost_handoff = format!(
+                                "{}\n{}\n{}",
+                                handoff.summary,
+                                handoff.steps.join("\n"),
+                                handoff.official_url
+                            );
+                            open_url(&handoff.official_url);
+                        }
+                        Err(e) => self.boost_handoff = e,
+                    }
+                }
+                if !self.boost_handoff.is_empty() {
+                    ui.label(egui::RichText::new(&self.boost_handoff).size(11.5).color(TEXT));
+                }
                 if ui.button("Open Promote in Browser").clicked() {
-                    open_url("https://www.tiktok.com/promote");
+                    open_url(platform::BOOST_OFFICIAL_WEB_URL);
                 }
             });
         if !open {
@@ -2714,8 +3086,13 @@ impl AdiStudio {
                     .color(DIM),
                 );
                 ui.add_space(6.0);
-                if self.profile.soundboard.is_empty() {
-                    self.profile.soundboard = model::default_soundboard();
+                while self.profile.soundboard.len() < 12 {
+                    let n = self.profile.soundboard.len() + 1;
+                    self.profile.soundboard.push(model::SoundPad {
+                        name: format!("Pad {n}"),
+                        path: String::new(),
+                        volume: 0.8,
+                    });
                 }
                 let mut play: Option<usize> = None;
                 for (i, pad) in self.profile.soundboard.iter_mut().enumerate() {
@@ -2829,7 +3206,7 @@ impl AdiStudio {
                             SourceKind::ImageSlideshow => {
                                 "Slideshow folder (PNG/JPEG, changes every 5s)"
                             }
-                            SourceKind::Media => "Media file (H.264 + AAC MP4/MOV)",
+                            SourceKind::Media => "Media file (MP4/MOV/MKV/WebM/AVI/WAV)",
                             SourceKind::Browser => "URL (rendered by system Edge, see Properties)",
                             SourceKind::MobileCast => "RTMP ingest port (default 1935)",
                             _ => "Scene name to nest",
@@ -3076,7 +3453,7 @@ impl AdiStudio {
 
                     SourceKind::Media => {
                         let mut path = src.media_path.clone();
-                        ui.label(egui::RichText::new("Media file (H.264 + AAC MP4/MOV)").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new("Media file (MP4/MOV/MKV/WebM/AVI/WAV)").size(11.5).color(DIM));
                         if ui.text_edit_singleline(&mut path).changed() {
                             if let Some(s) = self.selected_mut() { s.media_path = path; }
                             self.sync_providers();
@@ -3158,14 +3535,19 @@ impl AdiStudio {
                             self.sync_providers();
                         }
                         ui.label(egui::RichText::new(
-                            "Tradeoff: modern JS widgets need a browser engine, so this isolated source renders with system Microsoft Edge (Chromium). AdiStudio UI/core stays native Rust, no Electron/WebView. Refresh is by re-render, best for alert/stat widgets."
+                            "Tradeoff: modern JS widgets need a browser engine, so this isolated source renders with system Microsoft Edge (Chromium). AdiStudio UI/core stays native Rust, no Electron/WebView. Realtime CDP screencast with transparency for alert/stat widgets. Page audio is not captured."
                         ).size(11.5).color(AMBER));
+                        if ui.button("Reload Browser Source").clicked() {
+                            if let Some(ctl) = self.providers.browser_control(src.id) {
+                                ctl.lock().unwrap().reload = true;
+                            }
+                        }
                         if let Some(state) = self.providers.state(src.id) {
                             let st = state.lock().unwrap();
                             if let Some(err) = &st.error {
                                 ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
                             } else if st.running {
-                                ui.label(egui::RichText::new(format!("Rendering - {}x{}", st.width, st.height)).color(GREEN).size(11.5));
+                                ui.label(egui::RichText::new(format!("Rendering realtime - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
                             }
                         }
                     }
@@ -3282,6 +3664,12 @@ impl AdiStudio {
                     ("Contrast", src.contrast, 0.5..=1.5),
                     ("Saturation", src.saturation, 0.0..=2.0),
                     ("Opacity", src.opacity, 0.0..=1.0),
+                    ("Sharpen", src.sharpen, 0.0..=2.0),
+                    ("Rounded Corners", src.rounded_corners, 0.0..=0.5),
+                    ("Border Width", src.border_width, 0.0..=24.0),
+                    ("Beauty Smooth", src.beauty_smooth, 0.0..=1.0),
+                    ("Beauty Brighten", src.beauty_brighten, 0.0..=1.0),
+                    ("Beauty Warmth", src.beauty_warmth, 0.0..=1.0),
                 ] {
                     let mut v = value;
                     ui.horizontal(|ui| {
@@ -3292,6 +3680,12 @@ impl AdiStudio {
                                     "Brightness" => s.brightness = v,
                                     "Contrast" => s.contrast = v,
                                     "Saturation" => s.saturation = v,
+                                    "Sharpen" => s.sharpen = v,
+                                    "Rounded Corners" => s.rounded_corners = v,
+                                    "Border Width" => s.border_width = v,
+                                    "Beauty Smooth" => s.beauty_smooth = v,
+                                    "Beauty Brighten" => s.beauty_brighten = v,
+                                    "Beauty Warmth" => s.beauty_warmth = v,
                                     _ => s.opacity = v,
                                 }
                             }
@@ -3398,7 +3792,9 @@ impl AdiStudio {
                         (SettingsTab::Output, "Output"),
                         (SettingsTab::Audio, "Audio"),
                         (SettingsTab::Video, "Video"),
+                        (SettingsTab::Adaptive, "Adaptive"),
                         (SettingsTab::Hotkeys, "Hotkeys"),
+                        (SettingsTab::Updates, "Updates"),
                         (SettingsTab::About, "About"),
                     ] {
                         let btn = egui::Button::new(label).fill(if self.settings_tab == tab {
@@ -3674,27 +4070,85 @@ impl AdiStudio {
                     SettingsTab::Video => {
                         ui.label(egui::RichText::new("Canvas").strong().color(TEXT));
                         ui.horizontal(|ui| {
-                            for (orient, label) in [
-                                (Orientation::Landscape, "Landscape 1280x720"),
-                                (Orientation::Portrait, "Portrait 720x1280"),
-                            ] {
-                                if ui.radio(self.profile.orientation == orient, label).clicked() {
+                            for orient in [Orientation::Landscape, Orientation::Portrait] {
+                                let label = format!(
+                                    "{} {}",
+                                    orient.label(),
+                                    self.profile
+                                        .output_preset()
+                                        .canvas_size(orient)
+                                        .0
+                                );
+                                let (w, h) = self.profile.output_preset().canvas_size(orient);
+                                let label = format!("{} {}x{}", orient.label(), w, h);
+                                let _ = label;
+                                if ui
+                                    .radio(
+                                        self.profile.orientation == orient,
+                                        format!("{} {}x{}", orient.label(), w, h),
+                                    )
+                                    .clicked()
+                                {
                                     self.profile.orientation = orient;
                                 }
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label("FPS");
-                            for fps in [24u32, 30, 60] {
-                                if ui.radio(self.profile.fps == fps, fps.to_string()).clicked() {
-                                    self.profile.fps = fps;
-                                }
+                        ui.label(egui::RichText::new("Output resolution / FPS").strong().color(TEXT));
+                        for preset in OutputPreset::all() {
+                            let label = preset.label(self.profile.orientation);
+                            if ui
+                                .radio(self.profile.output_preset() == preset, label)
+                                .clicked()
+                            {
+                                self.profile.set_output_preset(preset);
                             }
-                        });
+                        }
                         ui.label(
-                            egui::RichText::new("720p30 is recommended for low-spec laptops. Changes apply the next time output starts.")
-                                .size(11.0)
-                                .color(DIM),
+                            egui::RichText::new(format!(
+                                "Recommended video bitrate for {}: {} kbps. 720p30 is recommended for low-spec laptops.",
+                                self.profile.output_preset().short_label(),
+                                self.profile
+                                    .output_preset()
+                                    .recommended_video_bitrate_kbps()
+                            ))
+                            .size(11.0)
+                            .color(DIM),
+                        );
+                        if let Some(warning) = self.profile.output_load_warning() {
+                            ui.label(egui::RichText::new(warning).size(11.0).color(AMBER));
+                        }
+                    }
+                    SettingsTab::Adaptive => {
+                        ui.label(egui::RichText::new("Adaptive output").strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(
+                                "When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.",
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.label(format!(
+                            "Current: {} - dropped frames {} - encoder load {:.0}%",
+                            self.profile.output_readout(),
+                            stats.dropped_frames,
+                            stats.encoder_load_pct
+                        ));
+                        if ui.button("Use 720p30 (recommended)").clicked() {
+                            self.profile.set_output_preset(OutputPreset::P720_30);
+                        }
+                    }
+                    SettingsTab::Updates => {
+                        ui.label(egui::RichText::new("Updates").strong().color(TEXT));
+                        ui.label("AdiStudio 1.0.1. Updates are published as GitHub Releases on 0xAstrophile/AdiStudio.");
+                        if ui.button("Check for Updates (GitHub Releases)").clicked() {
+                            open_url("https://github.com/0xAstrophile/AdiStudio/releases");
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Download AdiStudio-Setup.exe from the latest release and run it over the old install; your profile and session are preserved.",
+                            )
+                            .size(11.5)
+                            .color(DIM),
                         );
                     }
                     SettingsTab::Hotkeys => {
@@ -3713,7 +4167,7 @@ impl AdiStudio {
                         }
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.0");
+                        ui.heading("AdiStudio 1.0.1");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -4010,6 +4464,15 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     let mut profile = demo_profile();
     if args.iter().any(|a| a == "--dual") {
         profile.dual_output = true;
+    }
+    if let Some(preset) = args
+        .iter()
+        .position(|a| a == "--preset")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|v| OutputPreset::parse(v))
+    {
+        profile.set_output_preset(preset);
+        println!("preset {}", preset.short_label());
     }
     // animated text so frames change
     let providers = Providers::new();

@@ -5,7 +5,7 @@ use crate::audio::{self, SharedAudio};
 use crate::capture::SharedProvider;
 use crate::compose::{self, Frame, ImageCache};
 use crate::encode::Encoders;
-use crate::model::{Orientation, Profile, Scene, TransitionKind};
+use crate::model::{Orientation, OutputPreset, Profile, Scene, TransitionKind};
 use crate::mp4::{Mp4Muxer, Sample};
 use crate::rtmp::{self, RtmpClient};
 use std::collections::HashMap;
@@ -39,6 +39,11 @@ pub struct EngineStats {
     pub dual_recording: bool,
     pub dual_streaming: bool,
     pub dual_record_path: String,
+    /// actual primary output size/rate (0 until output first starts);
+    /// follows the selected preset, dual output mirrors it rotated
+    pub output_width: u32,
+    pub output_height: u32,
+    pub output_fps: u32,
 }
 
 pub type SharedStats = Arc<Mutex<EngineStats>>;
@@ -110,6 +115,7 @@ fn log_event(stats: &SharedStats, msg: String) {
 
 struct Output {
     orientation: Orientation,
+    preset: OutputPreset,
     encoders: Encoders,
     width: u32,
     height: u32,
@@ -130,20 +136,23 @@ impl Output {
         Self::new_orientation(profile, profile.orientation)
     }
     fn new_orientation(profile: &Profile, orientation: Orientation) -> Result<Self, String> {
-        let (width, height) = orientation.canvas_size();
-        let encoders = Encoders::new(
-            width,
-            height,
-            profile.fps,
+        // Both orientations use the same selected preset class, so dual
+        // output is e.g. 1920x1080 + 1080x1920 at 1080p60.
+        let preset = profile.output_preset();
+        let (width, height) = preset.canvas_size(orientation);
+        let encoders = Encoders::new_for_output(
+            preset,
+            orientation,
             profile.video_bitrate_kbps,
             profile.audio_bitrate_kbps,
         )?;
         Ok(Self {
             orientation,
+            preset,
             encoders,
             width,
             height,
-            fps: profile.fps.max(1),
+            fps: preset.fps,
             started: Instant::now(),
             frame_index: 0,
             muxer: None,
@@ -177,10 +186,7 @@ fn pause_scene(orientation: Orientation) -> Scene {
 }
 
 fn other_orientation(o: Orientation) -> Orientation {
-    match o {
-        Orientation::Landscape => Orientation::Portrait,
-        Orientation::Portrait => Orientation::Landscape,
-    }
+    o.other()
 }
 
 fn dual_record_path(path: &PathBuf, orientation: Orientation) -> PathBuf {
@@ -201,8 +207,22 @@ fn ensure_output(
     orientation: Orientation,
     stats: &SharedStats,
 ) -> bool {
-    if outputs.iter().any(|o| o.orientation == orientation) {
-        return true;
+    if let Some(existing) = outputs.iter().find(|o| o.orientation == orientation) {
+        if existing.preset == profile.output_preset() {
+            return true;
+        }
+        // Preset changed since this output was created: retire the stale
+        // encoder instead of recording/streaming at the old size/rate.
+        let mut stale: Vec<Output> = Vec::new();
+        let mut i = 0;
+        while i < outputs.len() {
+            if outputs[i].orientation == orientation {
+                stale.push(outputs.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        finish_outputs(&mut stale, stats);
     }
     match Output::new_orientation(profile, orientation) {
         Ok(o) => {
@@ -228,8 +248,8 @@ fn run_engine(
     let mut images = ImageCache::new();
     let mut transition: Option<(Scene, Instant, u32)> = None;
     let mut last_program_scene: Option<usize> = None;
-    let mut last_orientation: Option<Orientation> = None;
-    let mut last_dual: Option<bool> = None;
+    // (orientation, dual, preset) the running outputs were built for
+    let mut last_output_cfg: Option<(Orientation, bool, OutputPreset)> = None;
 
     while running.load(Ordering::SeqCst) {
         loop {
@@ -393,29 +413,31 @@ fn run_engine(
 
         let cfg = config.lock().unwrap().clone();
         let profile = &cfg.profile;
-        if (last_orientation.is_some() && last_orientation != Some(profile.orientation))
-            || (last_dual.is_some() && last_dual != Some(profile.dual_output))
-        {
+        let output_cfg = (profile.orientation, profile.dual_output, profile.output_preset());
+        if last_output_cfg.is_some() && last_output_cfg != Some(output_cfg) {
             finish_outputs(&mut outputs, &stats);
             log_event(
                 &stats,
-                "Orientation/dual output changed; output restarted. Start record/stream again."
-                    .into(),
+                format!(
+                    "Output settings changed to {} {}; output restarted. Start record/stream again.",
+                    profile.orientation.label(),
+                    profile.output_preset().short_label()
+                ),
             );
-            last_orientation = Some(profile.orientation);
-            last_dual = Some(profile.dual_output);
+            last_output_cfg = Some(output_cfg);
             continue;
         }
-        last_orientation = Some(profile.orientation);
-        last_dual = Some(profile.dual_output);
+        last_output_cfg = Some(output_cfg);
 
-        let fps = profile.fps.max(1);
-        let frame_dur = Duration::from_millis(1000 / fps as u64);
+        let fps = profile.effective_fps();
+        // Microsecond precision matters at 60 FPS: 1000/60 in whole
+        // milliseconds is 16 ms, which would run the output at 62.5 FPS.
+        let frame_dur = Duration::from_micros(1_000_000 / fps as u64);
         let tick_start = Instant::now();
 
         if last_program_scene != Some(cfg.program_scene) {
             if let Some(prev) = last_program_scene {
-                if profile.transition == TransitionKind::Fade && profile.transition_ms > 0 {
+                if profile.transition != TransitionKind::Cut && profile.transition_ms > 0 {
                     if let Some(scene) = profile.scenes.get(prev) {
                         transition = Some((scene.clone(), Instant::now(), profile.transition_ms));
                     }
@@ -478,34 +500,35 @@ fn run_engine(
             let pts_ms = (out.started.elapsed().as_millis() as u64).max(out.last_pts_ms + 1);
             out.last_pts_ms = pts_ms;
             let mut frame = if cfg.pause_live {
-                compose::render_scene(
+                compose::render_scene_output(
                     &pause_scene(out.orientation),
-                    out.width,
-                    out.height,
+                    &[],
+                    out.preset,
+                    out.orientation,
                     &HashMap::new(),
                     &mut images,
                 )
             } else {
-                compose::render_scene_in(
+                compose::render_scene_output(
                     scene,
                     &profile.scenes,
-                    out.width,
-                    out.height,
+                    out.preset,
+                    out.orientation,
                     &capture_frames,
                     &mut images,
                 )
             };
             if let (Some((from_scene, _, _)), Some(t)) = (&transition, transition_t) {
                 if t < 1.0 {
-                    let from_frame = compose::render_scene_in(
+                    let from_frame = compose::render_scene_output(
                         from_scene,
                         &profile.scenes,
-                        out.width,
-                        out.height,
+                        out.preset,
+                        out.orientation,
                         &capture_frames,
                         &mut images,
                     );
-                    frame = compose::blend(&from_frame, &frame, t);
+                    frame = compose::transition_frame(profile.transition, &from_frame, &frame, t);
                 }
             }
             if profile.alert_box && !cfg.alert_text.is_empty() && !cfg.pause_live {
@@ -613,6 +636,9 @@ fn run_engine(
         }
         {
             let mut st = stats.lock().unwrap();
+            st.output_width = outputs[0].width;
+            st.output_height = outputs[0].height;
+            st.output_fps = outputs[0].fps;
             if st.recording {
                 st.record_secs = outputs[0].started.elapsed().as_secs();
             }
@@ -635,7 +661,7 @@ fn run_engine(
             std::thread::sleep(frame_dur - elapsed);
         } else {
             stats.lock().unwrap().dropped_frames +=
-                (elapsed.as_millis() as u64 / frame_dur.as_millis() as u64).saturating_sub(1);
+                (elapsed.as_micros() as u64 / frame_dur.as_micros() as u64).saturating_sub(1);
         }
         outputs.retain(|o| o.muxer.is_some() || o.record_path.is_some() || o.rtmp.is_some());
     }
@@ -701,4 +727,29 @@ fn finish_output(output: &mut Option<Output>, stats: &SharedStats) {
         st.streaming = false;
     }
     *output = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_outputs_follow_selected_preset_class() {
+        let mut profile = Profile::default();
+        // default stays light
+        let out = Output::new_orientation(&profile, Orientation::Landscape).unwrap();
+        assert_eq!((out.width, out.height, out.fps), (1280, 720, 30));
+        drop(out);
+
+        profile.set_output_preset(OutputPreset::P1080_60);
+        profile.dual_output = true;
+        let land = Output::new_orientation(&profile, Orientation::Landscape).unwrap();
+        let port = Output::new_orientation(&profile, Orientation::Portrait).unwrap();
+        assert_eq!((land.width, land.height, land.fps), (1920, 1080, 60));
+        assert_eq!((port.width, port.height, port.fps), (1080, 1920, 60));
+        assert_eq!(land.preset, OutputPreset::P1080_60);
+        assert_eq!(port.preset, OutputPreset::P1080_60);
+        assert_eq!(land.encoders.width(), 1920);
+        assert_eq!(port.encoders.height(), 1920);
+    }
 }

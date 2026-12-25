@@ -1,24 +1,93 @@
-//! Browser Source (explicit tradeoff): rendering modern JS/WebSocket
-//! web pages cannot be done by a lightweight pure-Rust engine today,
-//! so this isolated module uses the system Microsoft Edge (Chromium,
-//! preinstalled on Windows 11) in headless mode to render the URL.
+//! Browser Source: realtime rendering of a web page (alert widgets,
+//! overlays, stats pages) via the system Chromium-family browser
+//! (Microsoft Edge on Windows 11, Chrome/Chromium elsewhere) driven
+//! over the Chrome DevTools Protocol (CDP).
+//!
 //! AdiStudio's UI/core stays native Rust with no WebView/Electron;
-//! only this source spawns Edge. Frames refresh by re-render, so it
-//! suits alert/stat widgets, not 60 fps video pages. This tradeoff
-//! is stated in the UI and audit instead of hidden.
+//! only this isolated source spawns the browser, headless, with its
+//! own throwaway profile directory. Frames stream in realtime with
+//! `Page.startScreencast` (JPEG, or PNG when transparency is on) —
+//! the page's own JS/WebSocket/canvas animation runs continuously,
+//! unlike a screenshot re-render. The WebSocket + CDP client here is
+//! written from scratch on `std` networking (no new dependency);
+//! it only ever talks to 127.0.0.1 on an ephemeral port.
+//!
+//! Honest limits: page audio is not captured (CDP screencast is
+//! video-only; OBS routes browser audio through a virtual device,
+//! which AdiStudio does not install). Killing the source kills the
+//! browser process we spawned; on Windows a Job Object would also
+//! reap renderer grandchildren if the main process hangs — that
+//! needs the `Win32_System_JobObjects` windows-crate feature, which
+//! is not enabled yet (see BROWSER_MEDIA_GAP.md).
 
 use crate::capture::SharedProvider;
 use crate::compose::Frame;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn edge_path() -> Option<String> {
+/// Browser Source settings. `run_browser` (the original API) uses
+/// the defaults; `run_browser_cfg` takes these explicitly.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // hooked into capture.rs by parent
+pub struct BrowserConfig {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    /// 0 = uncapped (as fast as the page paints / screencast sends).
+    pub fps_cap: u32,
+    /// Transparent page background (PNG screencast + alpha), for
+    /// overlay widgets that composite over the scene.
+    pub transparent: bool,
+    /// Optional CSS injected into the page after load (OBS parity).
+    pub custom_css: String,
+    /// JPEG quality 1..=100 for opaque screencast frames.
+    pub jpeg_quality: u32,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            width: 1280,
+            height: 720,
+            fps_cap: 30,
+            transparent: false,
+            custom_css: String::new(),
+            jpeg_quality: 80,
+        }
+    }
+}
+
+/// Live controls the UI can poke while the source runs. The browser
+/// thread drains these between screencast frames.
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // hooked into capture.rs by parent
+pub struct BrowserControl {
+    pub reload: bool,
+    pub resize: Option<(u32, u32)>,
+    pub navigate: Option<String>,
+}
+
+#[allow(dead_code)] // hooked into capture.rs by parent
+pub type SharedBrowserControl = Arc<Mutex<BrowserControl>>;
+
+fn browser_path() -> Option<String> {
+    // Explicit override (also used by tests / portable installs).
+    if let Ok(p) = std::env::var("ADISTUDIO_BROWSER") {
+        if !p.trim().is_empty() {
+            return Some(p);
+        }
+    }
     #[cfg(windows)]
     {
         let candidates = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         ];
         for c in candidates {
             if std::path::Path::new(c).exists() {
@@ -29,7 +98,14 @@ fn edge_path() -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        for c in ["microsoft-edge", "chromium", "chromium-browser", "google-chrome"] {
+        for c in [
+            "microsoft-edge",
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "chrome",
+        ] {
             if std::process::Command::new("which")
                 .arg(c)
                 .output()
@@ -43,95 +119,1213 @@ fn edge_path() -> Option<String> {
     }
 }
 
+fn url_ok(url: &str) -> bool {
+    url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("file://")
+        || url == "about:blank"
+}
+
+/// Original API (capture.rs calls this): 1280x720, 30 fps cap.
 pub fn run_browser(state: SharedProvider, stop: Arc<AtomicBool>, url: &str) {
-    if url.trim().is_empty() {
+    let cfg = BrowserConfig {
+        url: url.to_owned(),
+        ..Default::default()
+    };
+    run_browser_cfg(state, stop, &cfg, None);
+}
+
+/// Realtime CDP browser source with explicit config + live control.
+/// Blocks until `stop` is set; reconnects (with backoff) if the
+/// browser process dies, so a crashed widget recovers on its own.
+#[allow(dead_code)] // hooked into capture.rs by parent
+pub fn run_browser_cfg(
+    state: SharedProvider,
+    stop: Arc<AtomicBool>,
+    cfg: &BrowserConfig,
+    control: Option<SharedBrowserControl>,
+) {
+    let url = cfg.url.trim().to_owned();
+    if url.is_empty() {
         let mut st = state.lock().unwrap();
         st.error = Some("Enter a Browser Source URL in Properties.".into());
+        st.running = false;
         return;
     }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !url_ok(&url) {
         let mut st = state.lock().unwrap();
-        st.error = Some("Browser Source URL must start with http:// or https://".into());
+        st.error = Some("Browser Source URL must start with http://, https:// or file://".into());
+        st.running = false;
         return;
     }
-    let Some(edge) = edge_path() else {
+    let Some(browser) = browser_path() else {
         let mut st = state.lock().unwrap();
         st.error = Some(
-            "Browser Source needs Microsoft Edge (preinstalled on Windows 11); not found."
+            "Browser Source needs Microsoft Edge or Chrome (Edge is preinstalled on Windows 11); not found."
                 .into(),
         );
+        st.running = false;
         return;
     };
     {
         let mut st = state.lock().unwrap();
         st.running = true;
         st.error = None;
+        st.width = cfg.width;
+        st.height = cfg.height;
     }
-    let shot = std::env::temp_dir().join(format!(
-        "adistudio-browser-{}-{}.png",
-        std::process::id(),
-        url.len()
-    ));
-    let mut frames = 0u32;
-    let mut last = Instant::now();
+    let mut backoff = Duration::from_secs(1);
+    let mut current_url = url;
+    let mut size = (cfg.width.max(16), cfg.height.max(16));
     while !stop.load(Ordering::SeqCst) {
-        let output = std::process::Command::new(&edge)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--hide-scrollbars",
-                "--window-size=1280,720",
-                "--virtual-time-budget=4000",
-                &format!("--screenshot={}", shot.display()),
-                url,
-            ])
-            .output();
-        match output {
-            Ok(o) if o.status.success() => match image::open(&shot) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = (rgba.width(), rgba.height());
-                    frames += 1;
-                    let mut st = state.lock().unwrap();
-                    st.width = w;
-                    st.height = h;
-                    st.frame = Some(Arc::new(Frame {
-                        width: w,
-                        height: h,
-                        rgba: rgba.into_raw(),
-                    }));
-                    st.error = None;
-                    if last.elapsed() >= Duration::from_secs(2) {
-                        st.fps = frames as f32 / last.elapsed().as_secs_f32();
-                        frames = 0;
-                        last = Instant::now();
-                    }
-                }
-                Err(e) => {
-                    state.lock().unwrap().error =
-                        Some(format!("Browser Source render could not be read: {e}"));
-                }
-            },
-            Ok(o) => {
-                state.lock().unwrap().error = Some(format!(
-                    "Browser Source (Edge) failed: {}",
-                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("unknown error")
-                ));
-            }
+        match run_session(
+            &state,
+            &stop,
+            &browser,
+            cfg,
+            &mut current_url,
+            &mut size,
+            control.as_ref(),
+        ) {
+            Ok(()) => break, // stop requested, clean exit
             Err(e) => {
-                state.lock().unwrap().error =
-                    Some(format!("Could not start Edge for Browser Source: {e}"));
-                break;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                {
+                    let mut st = state.lock().unwrap();
+                    st.error = Some(format!("Browser Source disconnected ({e}); reconnecting…"));
+                    st.fps = 0.0;
+                }
+                // interruptible backoff
+                let until = Instant::now() + backoff;
+                while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
         }
-        // refresh cadence: alert widgets update on re-render
-        for _ in 0..10 {
+    }
+    let mut st = state.lock().unwrap();
+    st.running = false;
+    st.fps = 0.0;
+}
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One browser process + CDP session. Ok(()) = stopped on request.
+fn run_session(
+    state: &SharedProvider,
+    stop: &Arc<AtomicBool>,
+    browser: &str,
+    cfg: &BrowserConfig,
+    current_url: &mut String,
+    size: &mut (u32, u32),
+    control: Option<&SharedBrowserControl>,
+) -> Result<(), String> {
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
+    let profile =
+        std::env::temp_dir().join(format!("adistudio-browser-{}-{}", std::process::id(), seq));
+    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::create_dir_all(&profile)
+        .map_err(|e| format!("could not create browser profile dir: {e}"))?;
+
+    let mut cmd = std::process::Command::new(browser);
+    cmd.args([
+        "--headless=new",
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--hide-scrollbars",
+        "--mute-audio",
+        "--autoplay-policy=no-user-gesture-required",
+        "--force-device-scale-factor=1",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+    ])
+    .arg(format!("--user-data-dir={}", profile.display()))
+    .arg(format!("--window-size={},{}", size.0, size.1));
+    #[cfg(not(windows))]
+    {
+        // Software rendering on Linux/headless; on Windows let Edge
+        // use the GPU rasterizer (much faster screencast at 720p+).
+        cmd.arg("--disable-gpu");
+        cmd.arg("--disable-dev-shm-usage");
+        // Chromium refuses to run sandboxed as root (containers/CI).
+        if is_root() {
+            cmd.arg("--no-sandbox");
+        }
+    }
+    cmd.arg("about:blank")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start browser ({browser}): {e}"))?;
+
+    let result = session_inner(
+        state,
+        stop,
+        cfg,
+        current_url,
+        size,
+        control,
+        &profile,
+        &mut child,
+    );
+
+    // Clean kill: ask nicely via CDP already done inside on stop;
+    // force-kill whatever remains and reap it.
+    let _ = child.kill();
+    let _ = child.wait();
+    for _ in 0..10 {
+        if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1).map(|v| v == "0"))
+        })
+        .unwrap_or(false)
+}
+
+fn session_inner(
+    state: &SharedProvider,
+    stop: &Arc<AtomicBool>,
+    cfg: &BrowserConfig,
+    current_url: &mut String,
+    size: &mut (u32, u32),
+    control: Option<&SharedBrowserControl>,
+    profile: &std::path::Path,
+    child: &mut std::process::Child,
+) -> Result<(), String> {
+    // DevToolsActivePort: "<port>\n/devtools/browser/<id>\n"
+    let port_file = profile.join("DevToolsActivePort");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let port: u16 = loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("browser exited during startup ({status})"));
+        }
+        if let Ok(text) = std::fs::read_to_string(&port_file) {
+            if let Some(p) = text
+                .lines()
+                .next()
+                .and_then(|l| l.trim().parse::<u16>().ok())
+            {
+                break p;
+            }
+        }
+        if Instant::now() > deadline {
+            return Err("browser did not open its DevTools port in 20s".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Find the page target's WebSocket URL.
+    let ws_url = {
+        let mut found = None;
+        for _ in 0..40 {
             if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if let Ok(body) = http_get(port, "/json/list") {
+                if let Ok(targets) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(arr) = targets.as_array() {
+                        for t in arr {
+                            if t.get("type").and_then(|v| v.as_str()) == Some("page") {
+                                if let Some(u) =
+                                    t.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
+                                {
+                                    found = Some(u.to_owned());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        found.ok_or("no page target in browser DevTools list")?
+    };
+
+    if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
+        eprintln!("[browser-debug] devtools port={port} ws={ws_url}");
     }
-    let _ = std::fs::remove_file(&shot);
-    state.lock().unwrap().running = false;
+    let mut cdp = Cdp::connect(&ws_url)?;
+    cdp.call("Page.enable", serde_json::json!({}))?;
+    // Headless pages start unfocused/backgrounded; screencast
+    // refuses ("Not attached to an active page") until activated.
+    let _ = cdp.call("Page.bringToFront", serde_json::json!({}));
+    let _ = cdp.call(
+        "Emulation.setFocusEmulationEnabled",
+        serde_json::json!({ "enabled": true }),
+    );
+    apply_viewport(&mut cdp, cfg, *size)?;
+    cdp.call("Page.navigate", serde_json::json!({ "url": current_url }))?;
+    // Wait for the navigation to commit/load before starting the
+    // screencast; starting it mid-navigation fails with
+    // "Not attached to an active page" on headless Chromium.
+    {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match cdp.next_message(Duration::from_millis(100))? {
+                Some(msg) => {
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "Page.loadEventFired" {
+                        cdp.queued_events.push(msg);
+                        break;
+                    }
+                }
+                None => {
+                    if Instant::now() > deadline {
+                        break; // slow page: screencast anyway
+                    }
+                }
+            }
+        }
+    }
+    let _ = cdp.call("Page.bringToFront", serde_json::json!({}));
+    // Retry: activation can lag the load event slightly.
+    let mut attempt = 0;
+    loop {
+        match start_screencast(&mut cdp, cfg, *size) {
+            Ok(()) => break,
+            Err(e) => {
+                attempt += 1;
+                if attempt >= 10 || stop.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                let _ = cdp.call("Page.bringToFront", serde_json::json!({}));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+
+    let frame_interval = if cfg.fps_cap > 0 {
+        Duration::from_secs_f64(1.0 / cfg.fps_cap as f64)
+    } else {
+        Duration::ZERO
+    };
+    let mut last_ack = Instant::now() - frame_interval;
+    let mut frames: u32 = 0;
+    let mut fps_since = Instant::now();
+    let mut got_frame = false;
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            let _ = cdp.call("Page.close", serde_json::json!({}));
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("browser process exited ({status})"));
+        }
+        // Drain live controls.
+        if let Some(ctl) = control {
+            let (reload, resize, navigate) = {
+                let mut c = ctl.lock().unwrap();
+                (
+                    std::mem::take(&mut c.reload),
+                    c.resize.take(),
+                    c.navigate.take(),
+                )
+            };
+            if let Some((w, h)) = resize {
+                *size = (w.max(16), h.max(16));
+                apply_viewport(&mut cdp, cfg, *size)?;
+                let _ = cdp.call("Page.stopScreencast", serde_json::json!({}));
+                start_screencast(&mut cdp, cfg, *size)?;
+            }
+            if let Some(u) = navigate {
+                if url_ok(u.trim()) {
+                    *current_url = u.trim().to_owned();
+                    cdp.call("Page.navigate", serde_json::json!({ "url": current_url }))?;
+                } else {
+                    state.lock().unwrap().error = Some(
+                        "Browser Source URL must start with http://, https:// or file://".into(),
+                    );
+                }
+            } else if reload {
+                cdp.call("Page.reload", serde_json::json!({ "ignoreCache": false }))?;
+            }
+        }
+
+        let msg = match cdp.next_message(Duration::from_millis(50)) {
+            Ok(Some(m)) => m,
+            Ok(None) => continue, // timeout tick: re-check stop/control
+            Err(e) => return Err(e),
+        };
+        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
+            eprintln!("[browser-debug] event: {method}");
+        }
+        match method {
+            "Page.screencastFrame" => {
+                let params = msg.get("params").cloned().unwrap_or_default();
+                let session_id = params.get("sessionId").cloned().unwrap_or_default();
+                // Uncapped: ack first so the browser paints the next
+                // frame while we decode this one (throughput =
+                // max(paint, decode), not the sum). Capped: ack after
+                // decode + throttle below, which is the cap mechanism.
+                if frame_interval == Duration::ZERO {
+                    cdp.send(
+                        "Page.screencastFrameAck",
+                        serde_json::json!({ "sessionId": session_id }),
+                    )?;
+                }
+                if let Some(data) = params.get("data").and_then(|v| v.as_str()) {
+                    if let Some(bytes) = base64_decode(data) {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = (rgba.width(), rgba.height());
+                            frames += 1;
+                            got_frame = true;
+                            let mut st = state.lock().unwrap();
+                            st.width = w;
+                            st.height = h;
+                            st.frame = Some(Arc::new(Frame {
+                                width: w,
+                                height: h,
+                                rgba: rgba.into_raw(),
+                            }));
+                            st.error = None;
+                            if fps_since.elapsed() >= Duration::from_secs(1) {
+                                st.fps = frames as f32 / fps_since.elapsed().as_secs_f32();
+                                frames = 0;
+                                fps_since = Instant::now();
+                            }
+                        }
+                    }
+                }
+                if frame_interval > Duration::ZERO {
+                    let wait = frame_interval.saturating_sub(last_ack.elapsed());
+                    if wait > Duration::ZERO {
+                        std::thread::sleep(wait);
+                    }
+                    last_ack = Instant::now();
+                    cdp.send(
+                        "Page.screencastFrameAck",
+                        serde_json::json!({ "sessionId": session_id }),
+                    )?;
+                }
+            }
+            "Page.loadEventFired" => {
+                if !cfg.custom_css.trim().is_empty() {
+                    let css = serde_json::to_string(&cfg.custom_css).unwrap_or_default();
+                    let expr = format!(
+                        "(()=>{{let s=document.getElementById('adistudio-css');\
+                         if(!s){{s=document.createElement('style');s.id='adistudio-css';\
+                         document.documentElement.appendChild(s);}}s.textContent={css};}})()"
+                    );
+                    let _ = cdp.send(
+                        "Runtime.evaluate",
+                        serde_json::json!({ "expression": expr }),
+                    );
+                }
+            }
+            "Inspector.targetCrashed" => {
+                return Err("page renderer crashed".into());
+            }
+            _ => {}
+        }
+        let _ = got_frame;
+    }
+}
+
+fn apply_viewport(cdp: &mut Cdp, cfg: &BrowserConfig, size: (u32, u32)) -> Result<(), String> {
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        serde_json::json!({
+            "width": size.0, "height": size.1,
+            "deviceScaleFactor": 1, "mobile": false
+        }),
+    )?;
+    if cfg.transparent {
+        cdp.call(
+            "Emulation.setDefaultBackgroundColorOverride",
+            serde_json::json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+        )?;
+    }
+    Ok(())
+}
+
+fn start_screencast(cdp: &mut Cdp, cfg: &BrowserConfig, size: (u32, u32)) -> Result<(), String> {
+    let mut params = serde_json::json!({
+        "format": if cfg.transparent { "png" } else { "jpeg" },
+        "maxWidth": size.0,
+        "maxHeight": size.1,
+        "everyNthFrame": 1
+    });
+    if !cfg.transparent {
+        params["quality"] = serde_json::json!(cfg.jpeg_quality.clamp(1, 100));
+    }
+    cdp.call("Page.startScreencast", params).map(|_| ())
+}
+
+/// Minimal HTTP/1.1 GET against the local DevTools endpoint.
+/// Reads exactly one response (Content-Length or chunked) instead
+/// of waiting for connection close, which DevTools may not send.
+fn http_get(port: u16, path: &str) -> Result<String, String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("DevTools HTTP connect failed: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("DevTools HTTP write failed: {e}"))?;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(header_end) = find_subslice(&raw, b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+            let body_start = header_end + 4;
+            if headers.contains("transfer-encoding: chunked") {
+                let body = String::from_utf8_lossy(&raw[body_start..]).into_owned();
+                if body.contains("\r\n0\r\n\r\n") || body.starts_with("0\r\n") {
+                    return Ok(dechunk(&body));
+                }
+            } else if let Some(len) = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+            {
+                if raw.len() >= body_start + len {
+                    return Ok(
+                        String::from_utf8_lossy(&raw[body_start..body_start + len]).into_owned()
+                    );
+                }
+            } else if !raw.is_empty() {
+                // No length and no chunking: body is whatever arrived
+                // once headers are complete and a read times out/EOF.
+                // Fall through to read; EOF handling below returns it.
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("DevTools HTTP read failed: {e}")),
+        }
+        if raw.len() > 4 * 1024 * 1024 {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let body = text
+        .split("\r\n\r\n")
+        .nth(1)
+        .ok_or("DevTools HTTP response had no body")?;
+    if text
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        return Ok(dechunk(body));
+    }
+    Ok(body.to_owned())
+}
+
+fn dechunk(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let Some(nl) = rest.find("\r\n") else { break };
+        let Ok(len) = usize::from_str_radix(rest[..nl].trim(), 16) else {
+            break;
+        };
+        if len == 0 {
+            break;
+        }
+        let start = nl + 2;
+        let end = (start + len).min(rest.len());
+        out.push_str(&rest[start..end]);
+        rest = &rest[(end + 2).min(rest.len())..];
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Minimal WebSocket client (RFC 6455) + CDP plumbing, std only.
+// Client frames are masked; server frames are not. Fragmentation,
+// ping/pong and 16/64-bit payload lengths are handled. Partial reads
+// are buffered so read timeouts never corrupt framing.
+// ---------------------------------------------------------------------
+
+struct Ws {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    frag: Vec<u8>,
+    frag_opcode: u8,
+    mask_state: u64,
+}
+
+impl Ws {
+    fn connect(ws_url: &str) -> Result<Self, String> {
+        // ws://127.0.0.1:PORT/path
+        let rest = ws_url
+            .strip_prefix("ws://")
+            .ok_or_else(|| format!("unsupported DevTools WebSocket URL: {ws_url}"))?;
+        let (hostport, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let mut stream = TcpStream::connect(hostport)
+            .map_err(|e| format!("DevTools WebSocket connect failed: {e}"))?;
+        stream.set_nodelay(true).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let mut key_bytes = [0u8; 16];
+        let seed = (std::process::id() as u64) << 32
+            | (Instant::now().elapsed().as_nanos() as u64 & 0xffff_ffff);
+        let mut s = seed | 1;
+        for b in key_bytes.iter_mut() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (s >> 32) as u8;
+        }
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: {}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            base64_encode(&key_bytes)
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("DevTools WebSocket handshake write failed: {e}"))?;
+        // Read headers; keep any bytes past \r\n\r\n as frame buffer.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("DevTools WebSocket handshake read failed: {e}"))?;
+            if n == 0 {
+                return Err("DevTools WebSocket closed during handshake".into());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > 64 * 1024 {
+                return Err("DevTools WebSocket handshake headers too large".into());
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        if !headers.contains("101") {
+            return Err(format!(
+                "DevTools WebSocket upgrade refused: {}",
+                headers.lines().next().unwrap_or("unknown")
+            ));
+        }
+        buf.drain(..header_end);
+        Ok(Self {
+            stream,
+            buf,
+            frag: Vec::new(),
+            frag_opcode: 0,
+            mask_state: seed ^ 0x9e37_79b9_7f4a_7c15,
+        })
+    }
+
+    fn next_mask(&mut self) -> [u8; 4] {
+        let mut s = self.mask_state | 1;
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        self.mask_state = s;
+        (s as u32).to_le_bytes()
+    }
+
+    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mask = self.next_mask();
+        let mut out = Vec::with_capacity(payload.len() + 14);
+        out.push(0x80 | opcode);
+        let len = payload.len();
+        if len < 126 {
+            out.push(0x80 | len as u8);
+        } else if len <= 0xffff {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i % 4]);
+        }
+        self.stream
+            .write_all(&out)
+            .map_err(|e| format!("DevTools WebSocket write failed: {e}"))
+    }
+
+    fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.send_frame(0x1, text.as_bytes())
+    }
+
+    /// Try to parse one complete frame from the buffer.
+    /// Ok(Some((fin, opcode, payload))) / Ok(None) = need more bytes.
+    fn parse_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
+        if self.buf.len() < 2 {
+            return Ok(None);
+        }
+        let fin = self.buf[0] & 0x80 != 0;
+        let opcode = self.buf[0] & 0x0f;
+        let masked = self.buf[1] & 0x80 != 0;
+        let mut len = (self.buf[1] & 0x7f) as u64;
+        let mut pos = 2usize;
+        if len == 126 {
+            if self.buf.len() < pos + 2 {
+                return Ok(None);
+            }
+            len = u16::from_be_bytes([self.buf[pos], self.buf[pos + 1]]) as u64;
+            pos += 2;
+        } else if len == 127 {
+            if self.buf.len() < pos + 8 {
+                return Ok(None);
+            }
+            len = u64::from_be_bytes(self.buf[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+        }
+        if len > 64 * 1024 * 1024 {
+            return Err("DevTools WebSocket frame implausibly large".into());
+        }
+        let mask = if masked {
+            if self.buf.len() < pos + 4 {
+                return Ok(None);
+            }
+            let m: [u8; 4] = self.buf[pos..pos + 4].try_into().unwrap();
+            pos += 4;
+            Some(m)
+        } else {
+            None
+        };
+        if (self.buf.len() as u64) < pos as u64 + len {
+            return Ok(None);
+        }
+        let mut payload = self.buf[pos..pos + len as usize].to_vec();
+        self.buf.drain(..pos + len as usize);
+        if let Some(m) = mask {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    /// Next complete text message; Ok(None) on read timeout tick.
+    fn next_text(&mut self, timeout: Duration) -> Result<Option<String>, String> {
+        self.stream.set_read_timeout(Some(timeout)).ok();
+        loop {
+            if let Some((fin, opcode, payload)) = self.parse_frame()? {
+                match opcode {
+                    0x8 => return Err("DevTools WebSocket closed by browser".into()),
+                    0x9 => {
+                        self.send_frame(0xA, &payload)?; // pong
+                        continue;
+                    }
+                    0xA => continue, // pong
+                    0x0 => {
+                        // continuation
+                        self.frag.extend_from_slice(&payload);
+                        if fin {
+                            let data = std::mem::take(&mut self.frag);
+                            self.frag_opcode = 0;
+                            return Ok(Some(String::from_utf8_lossy(&data).into_owned()));
+                        }
+                        continue;
+                    }
+                    0x1 | 0x2 => {
+                        if fin {
+                            return Ok(Some(String::from_utf8_lossy(&payload).into_owned()));
+                        }
+                        self.frag = payload;
+                        self.frag_opcode = opcode;
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            let mut chunk = [0u8; 64 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Err("DevTools WebSocket closed by browser".into()),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("DevTools WebSocket read failed: {e}")),
+            }
+        }
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+struct Cdp {
+    ws: Ws,
+    next_id: u64,
+    queued_events: Vec<serde_json::Value>,
+}
+
+impl Cdp {
+    fn connect(ws_url: &str) -> Result<Self, String> {
+        Ok(Self {
+            ws: Ws::connect(ws_url)?,
+            next_id: 1,
+            queued_events: Vec::new(),
+        })
+    }
+
+    fn send(&mut self, method: &str, params: serde_json::Value) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = serde_json::json!({ "id": id, "method": method, "params": params });
+        self.ws.send_text(&msg.to_string())?;
+        Ok(id)
+    }
+
+    /// Send and wait for the response; events seen meanwhile queue up.
+    fn call(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let id = self.send(method, params)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.ws.next_text(Duration::from_millis(250))? {
+                Some(text) => {
+                    let v: serde_json::Value =
+                        serde_json::from_str(&text).map_err(|e| format!("bad CDP message: {e}"))?;
+                    if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
+                        if let Some(err) = v.get("error") {
+                            return Err(format!(
+                                "CDP {method} failed: {}",
+                                err.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("unknown error")
+                            ));
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or_default());
+                    }
+                    if v.get("method").is_some() {
+                        self.queued_events.push(v);
+                    }
+                }
+                None => {
+                    if Instant::now() > deadline {
+                        return Err(format!("CDP {method} timed out"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Next event (queued first); Ok(None) on timeout tick.
+    fn next_message(&mut self, timeout: Duration) -> Result<Option<serde_json::Value>, String> {
+        if !self.queued_events.is_empty() {
+            return Ok(Some(self.queued_events.remove(0)));
+        }
+        match self.ws.next_text(timeout)? {
+            Some(text) => {
+                let v: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| format!("bad CDP message: {e}"))?;
+                Ok(Some(v))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Base64 (RFC 4648, standard alphabet) — screencast frames + WS key.
+// ---------------------------------------------------------------------
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut table = [255u8; 256];
+    for (i, c) in B64.iter().enumerate() {
+        table[*c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut nbits = 0;
+    for &c in text.as_bytes() {
+        if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
+            continue;
+        }
+        let v = table[c as usize];
+        if v == 255 {
+            return None;
+        }
+        acc = (acc << 6) | v as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip() {
+        for data in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0u8, 255, 128, 64, 32, 16, 8, 4, 2, 1][..],
+        ] {
+            let enc = base64_encode(data);
+            assert_eq!(base64_decode(&enc).unwrap(), data, "enc={enc}");
+        }
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert!(base64_decode("!!!").is_none());
+    }
+
+    #[test]
+    fn ws_frame_parse_lengths_and_mask() {
+        // Build server-style frames (unmasked) of boundary sizes and
+        // feed them through the parser via a loopback pair substitute:
+        // construct Ws manually with a dummy stream from a listener.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let mut ws = Ws {
+            stream,
+            buf: Vec::new(),
+            frag: Vec::new(),
+            frag_opcode: 0,
+            mask_state: 1,
+        };
+        for len in [0usize, 1, 125, 126, 1000, 65535, 65536] {
+            let payload = vec![0xABu8; len];
+            let mut frame = vec![0x81u8];
+            if len < 126 {
+                frame.push(len as u8);
+            } else if len <= 0xffff {
+                frame.push(126);
+                frame.extend_from_slice(&(len as u16).to_be_bytes());
+            } else {
+                frame.push(127);
+                frame.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(&payload);
+            // partial feed must not yield a frame early
+            ws.buf.extend_from_slice(&frame[..frame.len() / 2]);
+            if len > 2 {
+                assert!(ws.parse_frame().unwrap().is_none(), "len {len} partial");
+            }
+            ws.buf.extend_from_slice(&frame[frame.len() / 2..]);
+            let (fin, opcode, got) = ws.parse_frame().unwrap().unwrap();
+            assert!(fin && opcode == 1 && got == payload, "len {len}");
+        }
+        // masked frame (as a client would send) also parses
+        let mask = [1u8, 2, 3, 4];
+        let payload = b"hello";
+        let mut frame = vec![0x81u8, 0x80 | payload.len() as u8];
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        ws.buf.extend_from_slice(&frame);
+        let (_, _, got) = ws.parse_frame().unwrap().unwrap();
+        assert_eq!(got, payload);
+    }
+
+    /// Realtime proof against a real Chromium-family browser.
+    /// Run: ADISTUDIO_BROWSER=/path/to/chrome cargo test -- --ignored browser_realtime
+    #[test]
+    #[ignore]
+    fn browser_realtime_screencast() {
+        let Ok(browser) = std::env::var("ADISTUDIO_BROWSER") else {
+            panic!("set ADISTUDIO_BROWSER to a chromium/chrome/edge binary");
+        };
+        assert!(std::path::Path::new(&browser).exists(), "browser not found");
+        // Animated page: full-screen hue sweep + moving box + counter.
+        let dir =
+            std::env::temp_dir().join(format!("adistudio-browsertest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("anim.html");
+        std::fs::write(
+            &page,
+            "<!doctype html><meta charset=utf-8><style>html,body{margin:0;height:100%}\
+             canvas{display:block}</style><canvas id=c></canvas><script>\
+             const c=document.getElementById('c'),x=c.getContext('2d');let n=0;\
+             function draw(){c.width=innerWidth;c.height=innerHeight;n++;\
+             x.fillStyle=`hsl(${n*3%360},90%,50%)`;x.fillRect(0,0,c.width,c.height);\
+             x.fillStyle='#fff';x.fillRect((n*13)%c.width,(n*7)%c.height,120,80);\
+             x.fillStyle='#000';x.font='64px sans-serif';x.fillText(n,40,90);\
+             requestAnimationFrame(draw);}requestAnimationFrame(draw);</script>",
+        )
+        .unwrap();
+        let url = format!("file://{}", page.display());
+
+        let state: SharedProvider = Arc::new(Mutex::new(Default::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let control: SharedBrowserControl = Arc::new(Mutex::new(BrowserControl::default()));
+        let cfg = BrowserConfig {
+            url,
+            width: 640,
+            height: 360,
+            fps_cap: 0, // uncapped: measure raw screencast rate
+            ..Default::default()
+        };
+        let (st2, stop2, ctl2) = (state.clone(), stop.clone(), control.clone());
+        let handle = std::thread::spawn(move || {
+            run_browser_cfg(st2, stop2, &cfg, Some(ctl2));
+        });
+
+        // Collect distinct frames for ~4 s after first frame.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut first_at: Option<Instant> = None;
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let mut distinct = 0u32;
+        let mut last_hash: u64 = 0;
+        let mut dims = (0, 0);
+        while Instant::now() < deadline {
+            let frame = state.lock().unwrap().frame.clone();
+            if let Some(f) = frame {
+                if first_at.is_none() {
+                    first_at = Some(Instant::now());
+                }
+                dims = (f.width, f.height);
+                // cheap hash over sampled pixels
+                let mut h: u64 = 1469598103934665603;
+                for b in f.rgba.iter().step_by(997) {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                if h != last_hash {
+                    distinct += 1;
+                    last_hash = h;
+                    if seen.len() < 2 {
+                        seen.push(f.rgba.clone());
+                    }
+                }
+                if first_at.unwrap().elapsed() >= Duration::from_secs(4) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let err = state.lock().unwrap().error.clone();
+        let fps_reported = state.lock().unwrap().fps;
+        assert!(first_at.is_some(), "no frame arrived; error={err:?}");
+        assert_eq!(dims, (640, 360), "frame dims");
+        assert!(
+            seen.len() == 2 && seen[0] != seen[1],
+            "consecutive frames must differ"
+        );
+        let measured_fps = distinct as f64 / 4.0;
+        eprintln!(
+            "browser realtime: distinct_frames_in_4s={distinct} measured_fps~{measured_fps:.1} provider_fps={fps_reported:.1}"
+        );
+        assert!(
+            distinct >= 40,
+            "expected realtime frames, got {distinct} in 4s"
+        );
+
+        // Resize live via control.
+        control.lock().unwrap().resize = Some((320, 240));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut resized = false;
+        while Instant::now() < deadline {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                if (f.width, f.height) == (320, 240) {
+                    resized = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(resized, "resize to 320x240 not reflected in frames");
+
+        // Reload live via control; frames must keep flowing.
+        control.lock().unwrap().reload = true;
+        let before = state.lock().unwrap().frame.clone().unwrap().rgba.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut after_reload_differs = false;
+        while Instant::now() < deadline {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                if f.rgba != before {
+                    after_reload_differs = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(after_reload_differs, "no new frames after reload");
+
+        // Measure at the default 1280x720 size too.
+        control.lock().unwrap().resize = Some((1280, 720));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                if (f.width, f.height) == (1280, 720) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut distinct720 = 0u32;
+        let mut last_hash720: u64 = 0;
+        let t720 = Instant::now();
+        while t720.elapsed() < Duration::from_secs(3) {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                let mut h: u64 = 1469598103934665603;
+                for b in f.rgba.iter().step_by(9973) {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(1099511628211);
+                }
+                if h != last_hash720 {
+                    distinct720 += 1;
+                    last_hash720 = h;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "browser realtime 720p: distinct_frames_in_3s={distinct720} measured_fps~{:.1}",
+            distinct720 as f64 / 3.0
+        );
+        assert!(distinct720 >= 12, "720p realtime frames: {distinct720}");
+
+        // Clean stop: thread must finish promptly (browser killed).
+        let t0 = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        eprintln!("browser stop+join took {:?}", t0.elapsed());
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert!(!state.lock().unwrap().running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Transparency proof: PNG screencast + default background override.
+    #[test]
+    #[ignore]
+    fn browser_transparent_overlay() {
+        assert!(
+            std::env::var("ADISTUDIO_BROWSER").is_ok(),
+            "set ADISTUDIO_BROWSER"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("adistudio-browsertest-t-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("overlay.html");
+        std::fs::write(
+            &page,
+            "<!doctype html><style>html,body{margin:0;background:transparent}\
+             #b{position:absolute;left:100px;top:80px;width:200px;height:120px;background:#f00}\
+             </style><div id=b></div><script>setInterval(()=>{},1000)</script>",
+        )
+        .unwrap();
+        let state: SharedProvider = Arc::new(Mutex::new(Default::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = BrowserConfig {
+            url: format!("file://{}", page.display()),
+            width: 640,
+            height: 360,
+            fps_cap: 10,
+            transparent: true,
+            custom_css: "#b{background:#00f !important}".into(),
+            ..Default::default()
+        };
+        let (st2, stop2) = (state.clone(), stop.clone());
+        let handle = std::thread::spawn(move || run_browser_cfg(st2, stop2, &cfg, None));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut corner_alpha = None;
+        let mut box_px = None;
+        while Instant::now() < deadline {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                corner_alpha = Some(f.rgba[3]);
+                let i = ((140 * f.width + 200) * 4) as usize;
+                box_px = Some([f.rgba[i], f.rgba[i + 1], f.rgba[i + 2], f.rgba[i + 3]]);
+                // wait until injected custom CSS recolors the box
+                if box_px.unwrap()[2] > 200 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        eprintln!("transparent: corner_alpha={corner_alpha:?} box={box_px:?}");
+        assert_eq!(corner_alpha, Some(0), "page background must be transparent");
+        let b = box_px.unwrap();
+        // custom CSS recolored the red box blue and it stays opaque
+        assert!(
+            b[2] > 200 && b[0] < 60 && b[3] == 255,
+            "blue box opaque: {b:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

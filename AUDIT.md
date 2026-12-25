@@ -253,3 +253,62 @@ Protocol endpoints may change; failures surface as honest errors.
   Wishes is a local overlay/count from real gift/chat events, not
   the official viewer gift bar. Mid-live metadata edit endpoint is
   not publicly documented; update attempts surface honest errors.
+
+## 100% gap-closing phase (2026-12-25, v1.0.1)
+
+Method: REFERENCE_INVENTORY.md (90 inventory rows, ~180 sub-features
+from wans-studio v1.6.8 + upstream tiktok-studio-lite) is the checklist.
+Open-source GitHub material was used only as lawful support, licenses
+checked per item (see inventory table; AGPL/GPL code not copied).
+
+Closed/proven on server this phase:
+- Output presets 720p30 (default) / 720p60 / 1080p30 / 1080p60 both
+  orientations, dual output same class, Settings Video radio +
+  load warning, readout follows preset. Unit test records 1080p60 MP4
+  (1920x1080, 120 frames, ffprobe 60/1). Live CLI record at 1080p60 on
+  this 1.5-CPU server encoded 21 frames with 142 dropped in 3 s:
+  dimensions correct, realtime 60 FPS software encode NOT proven here
+  or on the potato laptop. Reference uses hardware/MediaSDK encode.
+- Browser Source realtime CDP screencast (Edge/Chrome headless,
+  transparent, resize/reload/navigate/CSS, fps cap). Server test with
+  Chrome headless-shell: 640x360 ~19.5 fps, 720p full-screen animation
+  ~4.3 fps software-rendered. Page audio not captured.
+- Media: native MP4/MOV/MKV/WebM/AVI/WAV demux, H.264/AAC/PCM decode
+  proven; Windows Media Foundation backend for HEVC/VP9/AV1/MP3 etc.
+  compile-checked only, never run yet. OpenH264 does not output
+  B-frames; Windows prefers MF for B-frame files.
+- Boost: plan validation + typed confirmation + official Promote web
+  handoff (no payment automation, no session sent). Purchase itself
+  happens on TikTok surface; eligibility 18+/1000 followers.
+- Viewer Wishes: local standings from real gift_id/count/diamond
+  events, labelled local; no public endpoint publishes official
+  viewer gift bar.
+- Signing: clean-room parts only (msToken/verifyFp, web params, honest
+  signing-error classification). X-Bogus/X-Gnarly ports are
+  deobfuscation-derived; not copied, session never sent to a signer.
+  Signing-protected endpoints may refuse; refusal is surfaced.
+- Manage Broadcast metadata validated to official limits (title 32,
+  intro 150) + best-effort room/update; acceptance only provable on
+  Ximena's account.
+- Transitions Cut/Fade/Slide/Swipe/Fade to Color; filters Sharpen,
+  Rounded Corners, Border, Face Beauty smooth/brighten/warmth;
+  Soundboard 12 pads; source search; scene templates; Welcome
+  language/UI-scale; Tutorial; Goody Bag (local); LIVE Summary;
+  Settings Adaptive + Updates tabs (9 tabs like reference).
+- cargo test: 35 passed, 3 ignored (browser/media integration tests
+  documented in BROWSER_MEDIA_GAP.md).
+
+Still ADA TAPI BEDA / not 100% (honest):
+Boost purchase not in-app; Viewer Wishes not official gift bar;
+signing-protected endpoints may refuse; browser page audio missing;
+1080p60 realtime encode unproven on low-spec hardware; MF media
+backend unrun; plus inventory items not yet implemented (Face AR,
+ReaStream, Web Remote/API, plugins, replay buffer, auto-scene,
+multi-track, pro-audio expert chain, ducking, TTS, pin comment,
+viewer list, CSS presets, chatbox/counter sources, OBS/Streamlabs
+import formats, MKV/FLV recording, scrcpy/AirPlay mobile cast,
+multi-guest, YouTube double stream, hardware encoder).
+Only provable on Ximena's laptop/account: QR sign-in, room create,
+real LIVE chat/gift/boost, per-app audio, virtual camera, Edge
+browser widget, mobile cast, WGC/camera/WASAPI, RAM/CPU.
+Conclusion: closer, but NOT 100% exact. Do not claim otherwise.

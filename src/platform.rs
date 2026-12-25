@@ -455,6 +455,15 @@ pub struct LiveEvent {
     pub kind: String, // chat, gift, follow, like, join, system
     pub user: String,
     pub text: String,
+    /// Real gift id for `kind == "gift"` events (0 = not a gift /
+    /// unknown). Lets Viewer Wishes match gifts exactly instead of
+    /// guessing from chat text.
+    pub gift_id: u64,
+    /// Repeat/combo count carried by the gift message (0 = n/a).
+    pub gift_count: u64,
+    /// Coin/diamond value per gift when known from the room gift
+    /// catalog (0 = unknown; never invented).
+    pub diamond_count: u64,
 }
 
 #[derive(Default)]
@@ -482,6 +491,26 @@ impl LiveFeed {
             kind: kind.into(),
             user: user.into(),
             text: text.into(),
+            gift_id: 0,
+            gift_count: 0,
+            diamond_count: 0,
+        });
+        if st.events.len() > 300 {
+            let excess = st.events.len() - 300;
+            st.events.drain(..excess);
+        }
+    }
+    /// Record a real gift event with its platform gift id/count so
+    /// Viewer Wishes and Alert Box can match on ids, not text.
+    pub fn push_gift(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.events.push(LiveEvent {
+            kind: "gift".into(),
+            user: user.into(),
+            text: format!("sent gift #{gift_id} x{}", gift_count.max(1)),
+            gift_id,
+            gift_count: gift_count.max(1),
+            diamond_count,
         });
         if st.events.len() > 300 {
             let excess = st.events.len() - 300;
@@ -802,7 +831,9 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             let user = user_name(&f, 7);
             let gift_id = proto_varint(&f, 2).unwrap_or(0);
             let count = proto_varint(&f, 5).unwrap_or(1);
-            feed.push("gift", &user, &format!("sent gift #{gift_id} x{count}"));
+            // diamond_count stays 0 here: the value comes from the
+            // room gift catalog (fetch_gift_catalog), not a guess.
+            feed.push_gift(&user, gift_id, count, 0);
         }
         "WebcastSocialMessage" => {
             let user = user_name(&f, 2);
@@ -1095,4 +1126,785 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+// ---------- gap closure: Boost / Viewer Wishes / signing plumbing /
+// ---------- mid-live metadata (see PLATFORM_GAP.md for evidence) ----------
+//
+// Honest scope, per research in PLATFORM_GAP.md:
+// * Boost/Promote purchase is a paid official product (18+, LIVE
+//   needs 1,000 followers). There is no public purchase API and
+//   AdiStudio never automates payment: it validates a plan, requires
+//   an explicit typed confirmation, then hands off to the official
+//   Promote surface (web URL / QR payload / in-app steps) where the
+//   user pays TikTok themselves.
+// * Viewer Wishes officially maps 2-6 distinct Gifts to content
+//   options with a viewer-facing Gift bar. No public endpoint to
+//   publish that bar was found, so AdiStudio models the wishes
+//   locally from REAL gift events (ids/counts) and says so; it does
+//   not claim viewers see an AdiStudio-published bar.
+// * X-Bogus/X-Gnarly are obfuscated, version-pinned anti-bot
+//   signatures. Public reimplementations are reverse-engineered
+//   ports; copying/porting them is not clean-room. AdiStudio does
+//   NOT implement those ciphers and never sends the session to a
+//   third-party signer. What is implemented cleanly: msToken /
+//   verifyFp handling from the user's own session, consistent web
+//   client parameters, and honest classification of signing refusals.
+// * Mid-live metadata edit: no publicly documented endpoint. The
+//   update call below is the same best-effort room/update shape as
+//   before, now validated + parsed honestly; a refusal is surfaced,
+//   never faked as success.
+
+/// Official Promote web surface (quoted in TikTok Business Help
+/// Center "How to find Promote in-app and on web"). Payment happens
+/// there / in the TikTok app, never inside AdiStudio.
+pub const BOOST_OFFICIAL_WEB_URL: &str = "https://www.tiktok.com/promote/web/main";
+/// Phrase the user must type to confirm they understand the next
+/// step is a real paid purchase on TikTok's own surface.
+pub const BOOST_CONFIRM_PHRASE: &str = "BOOST";
+pub const BOOST_MIN_AGE_YEARS: u32 = 18;
+pub const BOOST_LIVE_MIN_FOLLOWERS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoostGoal {
+    BoostLiveViews,
+    BoostLiveFollowers,
+    BoostAccount,
+    GetLeads,
+    GetSales,
+}
+impl BoostGoal {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BoostGoal::BoostLiveViews => "Boost LIVE: more LIVE views",
+            BoostGoal::BoostLiveFollowers => "Boost LIVE: more LIVE followers",
+            BoostGoal::BoostAccount => "Boost account",
+            BoostGoal::GetLeads => "Get leads",
+            BoostGoal::GetSales => "Get sales",
+        }
+    }
+    pub fn is_live(&self) -> bool {
+        matches!(self, BoostGoal::BoostLiveViews | BoostGoal::BoostLiveFollowers)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoostAudience {
+    pub location: String,
+    pub interests: Vec<String>,
+    /// Minimum targeted age; must be >= 18 when set.
+    pub age_min: Option<u32>,
+    pub gender: String,
+}
+
+/// A user-chosen promotion plan. Budget/duration are what the user
+/// intends to select on TikTok's surface; AdiStudio does not know
+/// TikTok's pack prices (no public endpoint) and never invents them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoostPlan {
+    pub goal: BoostGoal,
+    /// Budget in minor currency units (e.g. cents / sen), > 0.
+    pub budget_minor: u64,
+    pub currency: String,
+    pub duration_minutes: u32,
+    pub audience: BoostAudience,
+    /// True when the user picked a ready-made pack on TikTok's
+    /// surface instead of custom budget/duration/audience.
+    pub use_promotion_pack: bool,
+}
+impl BoostPlan {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.budget_minor == 0 {
+            return Err("Boost budget must be more than 0. TikTok shows the real pack prices on its own Promote page.".into());
+        }
+        if self.currency.trim().len() != 3 {
+            return Err("Boost currency must be a 3-letter code (e.g. IDR, USD).".into());
+        }
+        if self.duration_minutes == 0 {
+            return Err("Boost duration must be at least 1 minute; TikTok may require a longer minimum on its Promote page.".into());
+        }
+        if let Some(age) = self.audience.age_min {
+            if age < BOOST_MIN_AGE_YEARS {
+                return Err("Boost audience age_min must be 18 or older.".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} | budget {} {} (minor units) | {} min{}",
+            self.goal.label(),
+            self.budget_minor,
+            self.currency.trim().to_uppercase(),
+            self.duration_minutes,
+            if self.use_promotion_pack { " | promotion pack" } else { " | custom" }
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoostEligibility {
+    Eligible,
+    Ineligible(String),
+    /// AdiStudio cannot see age/follower count reliably; TikTok
+    /// decides on its own surface. Never assume eligible.
+    Unknown(String),
+}
+
+/// Official rules: Promote needs 18+; promoting a LIVE needs at
+/// least 1,000 followers (TikTok Business Help Center).
+pub fn boost_live_eligibility(age_years: Option<u32>, followers: Option<u64>) -> BoostEligibility {
+    match (age_years, followers) {
+        (Some(age), _) if age < BOOST_MIN_AGE_YEARS => BoostEligibility::Ineligible(
+            "Promote requires you to be at least 18 years old.".into(),
+        ),
+        (_, Some(f)) if f < BOOST_LIVE_MIN_FOLLOWERS => BoostEligibility::Ineligible(format!(
+            "Boosting a LIVE requires at least {BOOST_LIVE_MIN_FOLLOWERS} followers (account has {f})."
+        )),
+        (Some(_), Some(_)) => BoostEligibility::Eligible,
+        _ => BoostEligibility::Unknown(
+            "AdiStudio cannot verify age/follower count; TikTok checks eligibility (18+, 1,000 followers for LIVE) on its Promote page.".into(),
+        ),
+    }
+}
+
+/// Explicit user confirmation gate. Constructing this is the only
+/// way to obtain a purchase handoff, and it still does not pay:
+/// it only produces the official link/steps for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoostPurchaseConfirmation {
+    plan: BoostPlan,
+}
+impl BoostPurchaseConfirmation {
+    pub fn new(plan: BoostPlan, typed_phrase: &str) -> Result<Self, String> {
+        plan.validate()?;
+        if typed_phrase.trim() != BOOST_CONFIRM_PHRASE {
+            return Err(format!(
+                "Type {BOOST_CONFIRM_PHRASE} to confirm you understand this opens TikTok's paid Promote page. AdiStudio never pays for you."
+            ));
+        }
+        Ok(Self { plan })
+    }
+    pub fn plan(&self) -> &BoostPlan {
+        &self.plan
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoostHandoff {
+    pub official_url: String,
+    /// Same official URL, for rendering as a QR the user scans with
+    /// their phone (in-app Promote: icon above Go LIVE, or Share >
+    /// Promote during LIVE).
+    pub qr_payload: String,
+    pub summary: String,
+    pub steps: Vec<String>,
+}
+
+/// Build the lawful purchase handoff. No payment automation, no
+/// session leaves this machine: the URL carries no credentials.
+pub fn boost_purchase_handoff(confirmation: &BoostPurchaseConfirmation) -> BoostHandoff {
+    BoostHandoff {
+        official_url: BOOST_OFFICIAL_WEB_URL.into(),
+        qr_payload: BOOST_OFFICIAL_WEB_URL.into(),
+        summary: confirmation.plan.summary(),
+        steps: vec![
+            "Open the official Promote page (link/QR) logged in as yourself, or in the TikTok app tap Promote above Go LIVE (before LIVE) / Share > Promote (during LIVE).".into(),
+            "Choose the Boost LIVE goal, then a promotion pack or custom budget/duration/audience matching your plan.".into(),
+            "Review TikTok's real price and pay on TikTok's surface. The promotion starts after TikTok approves it.".into(),
+        ],
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoostStatus {
+    pub summary: String,
+    /// Some(true/false) only when the platform payload says so.
+    pub active: Option<bool>,
+    pub official_url: String,
+}
+
+/// Pure parser for a promote-status payload (offline-testable).
+pub fn parse_boost_status_json(json: &serde_json::Value) -> BoostStatus {
+    let data = &json["data"];
+    let msg = json["message"].as_str().unwrap_or("");
+    let active = data["is_active"]
+        .as_bool()
+        .or_else(|| data["active"].as_bool())
+        .or_else(|| data["status"].as_str().map(|s| s.eq_ignore_ascii_case("active")));
+    let summary = if data.is_null() || data.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+        format!(
+            "Platform returned no active Boost/promotion for this account{}",
+            if msg.is_empty() { ".".to_owned() } else { format!(": {msg}") }
+        )
+    } else {
+        format!("Boost status from platform: {data}")
+    };
+    BoostStatus {
+        summary,
+        active,
+        official_url: BOOST_OFFICIAL_WEB_URL.into(),
+    }
+}
+
+/// Detailed Boost status. Same endpoint as `boost_status`; a
+/// refusal/signing error is returned honestly, not hidden.
+pub fn boost_status_detailed(session: &Session) -> Result<BoostStatus, String> {
+    let path = prepare_platform_path(
+        session,
+        "/api-live/promote/status/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en",
+    );
+    let resp = https_request("GET", "www.tiktok.com", &path, &auth_headers(session), None)?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, "Boost status"));
+    }
+    Ok(parse_boost_status_json(&resp.json()?))
+}
+
+// ----- Viewer Wishes (local model over real gift events) -----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WishGiftBarLayout {
+    Vertical,
+    Horizontal,
+}
+/// Official layout rule: gaming/landscape = vertical only;
+/// supported portrait Group LIVE = horizontal.
+pub fn recommended_wish_layout(is_gaming_or_landscape: bool, is_portrait_group: bool) -> WishGiftBarLayout {
+    if is_portrait_group && !is_gaming_or_landscape {
+        WishGiftBarLayout::Horizontal
+    } else {
+        WishGiftBarLayout::Vertical
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WishOption {
+    /// Content option viewers vote for (dance, song, action...).
+    pub label: String,
+    pub gift_id: u64,
+    pub gift_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WishStanding {
+    pub label: String,
+    pub gift_id: u64,
+    pub gift_name: String,
+    pub points: u64,
+    pub gift_count: u64,
+}
+
+/// Viewer Wishes state. Officially 2-6 wishes, each bound to a
+/// distinct Gift, started once LIVE ("Start now"). Points here are
+/// a local tally from real gift events (diamond value x count when
+/// the catalog value is known, else count); TikTok's own points
+/// formula is not public, so the UI must label this as local.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerWishes {
+    pub options: Vec<WishOption>,
+    pub layout: WishGiftBarLayout,
+    pub started: bool,
+    points: HashMap<u64, u64>,
+    counts: HashMap<u64, u64>,
+}
+impl ViewerWishes {
+    pub fn new(options: Vec<WishOption>, layout: WishGiftBarLayout) -> Result<Self, String> {
+        if !(2..=6).contains(&options.len()) {
+            return Err("Viewer Wishes needs 2 to 6 wishes, each with a distinct Gift.".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for o in &options {
+            if o.label.trim().is_empty() {
+                return Err("Every wish needs a label describing the content option.".into());
+            }
+            if o.gift_id == 0 {
+                return Err(format!("Wish '{}' has no gift selected.", o.label));
+            }
+            if !seen.insert(o.gift_id) {
+                return Err("Each wish must use a distinct Gift.".into());
+            }
+        }
+        Ok(Self {
+            options,
+            layout,
+            started: false,
+            points: HashMap::new(),
+            counts: HashMap::new(),
+        })
+    }
+    /// "Start now": only meaningful once LIVE; caller gates that.
+    pub fn start(&mut self) {
+        self.started = true;
+    }
+    /// Apply one real gift. Returns true when it matched a wish.
+    /// Gifts before start, or for unmapped gift ids, are ignored.
+    pub fn apply_gift(&mut self, gift_id: u64, gift_count: u64, diamond_count: u64) -> bool {
+        if !self.started || !self.options.iter().any(|o| o.gift_id == gift_id) {
+            return false;
+        }
+        let count = gift_count.max(1);
+        let pts = if diamond_count > 0 { diamond_count * count } else { count };
+        *self.points.entry(gift_id).or_default() += pts;
+        *self.counts.entry(gift_id).or_default() += count;
+        true
+    }
+    pub fn apply_event(&mut self, event: &LiveEvent) -> bool {
+        event.kind == "gift" && self.apply_gift(event.gift_id, event.gift_count, event.diamond_count)
+    }
+    /// Standings, most points first (stable by option order on ties).
+    pub fn leaderboard(&self) -> Vec<WishStanding> {
+        let mut rows: Vec<WishStanding> = self
+            .options
+            .iter()
+            .map(|o| WishStanding {
+                label: o.label.clone(),
+                gift_id: o.gift_id,
+                gift_name: o.gift_name.clone(),
+                points: *self.points.get(&o.gift_id).unwrap_or(&0),
+                gift_count: *self.counts.get(&o.gift_id).unwrap_or(&0),
+            })
+            .collect();
+        rows.sort_by(|a, b| b.points.cmp(&a.points));
+        rows
+    }
+}
+
+/// Rebuild wishes from already-received real events (e.g. after the
+/// panel reopens). Chat text alone never counts as a wish vote:
+/// officially viewers vote by sending the matching Gift.
+pub fn wishes_from_events(
+    options: Vec<WishOption>,
+    layout: WishGiftBarLayout,
+    events: &[LiveEvent],
+) -> Result<ViewerWishes, String> {
+    let mut wishes = ViewerWishes::new(options, layout)?;
+    wishes.start();
+    for e in events {
+        wishes.apply_event(e);
+    }
+    Ok(wishes)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiftInfo {
+    pub id: u64,
+    pub name: String,
+    pub diamond_count: u64,
+}
+
+/// Pure parser for a room gift-catalog payload (offline-testable).
+/// Accepts the shapes the webcast gift list is publicly observed to
+/// use; unknown shapes yield an empty list, never invented gifts.
+pub fn parse_gift_catalog_json(json: &serde_json::Value) -> Vec<GiftInfo> {
+    let list = json["data"]["gifts"]
+        .as_array()
+        .or_else(|| json["data"].as_array())
+        .or_else(|| json["gifts"].as_array());
+    let Some(list) = list else { return Vec::new() };
+    list.iter()
+        .filter_map(|g| {
+            let id = g["id"]
+                .as_u64()
+                .or_else(|| g["id"].as_str().and_then(|s| s.parse().ok()))?;
+            if id == 0 {
+                return None;
+            }
+            Some(GiftInfo {
+                id,
+                name: g["name"].as_str().unwrap_or("").to_owned(),
+                diamond_count: g["diamond_count"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Fetch the room's real gift catalog (id/name/diamond value) for
+/// the user's own LIVE room, so wishes can bind to real gifts.
+/// Session goes only to TikTok. Signing/eligibility refusals are
+/// surfaced honestly.
+pub fn fetch_gift_catalog(session: &Session, room_id: &str) -> Result<Vec<GiftInfo>, String> {
+    if room_id.trim().is_empty() {
+        return Err("Connect Live Feed first (needs a live room) to load the gift catalog.".into());
+    }
+    let path = prepare_platform_path(
+        session,
+        &format!(
+            "/webcast/gift/list/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en&room_id={}",
+            url_encode(room_id.trim())
+        ),
+    );
+    let resp = https_request("GET", "webcast.tiktok.com", &path, &auth_headers(session), None)?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, "Gift catalog"));
+    }
+    let gifts = parse_gift_catalog_json(&resp.json()?);
+    if gifts.is_empty() {
+        return Err("Platform returned no gift catalog for this room (protocol may have changed or gifts are not enabled). No gifts are invented.".into());
+    }
+    Ok(gifts)
+}
+
+// ----- clean signing plumbing (no obfuscated ciphers) -----
+
+impl Session {
+    /// msToken from the user's own session cookies, if present.
+    pub fn ms_token(&self) -> Option<&str> {
+        self.cookies.get("msToken").map(|s| s.as_str()).filter(|s| !s.is_empty())
+    }
+    /// verifyFp is carried by the s_v_web_id cookie on tiktok.com.
+    pub fn verify_fp(&self) -> Option<&str> {
+        self.cookies.get("s_v_web_id").map(|s| s.as_str()).filter(|s| !s.is_empty())
+    }
+}
+
+/// Absorb a rotated msToken from a TikTok response (Set-Cookie).
+/// The token stays in the local protected session; never logged.
+pub fn absorb_ms_token(session: &mut Session, resp: &HttpResponse) {
+    absorb_set_cookies(session, resp);
+}
+
+/// Append query params (url-encoded), choosing ?/& correctly and
+/// skipping keys already present in the path.
+pub fn append_query_params(path: &str, params: &[(String, String)]) -> String {
+    let mut out = path.to_owned();
+    for (k, v) in params {
+        if out.contains(&format!("{k}=")) {
+            continue;
+        }
+        out.push(if out.contains('?') { '&' } else { '?' });
+        out.push_str(&format!("{}={}", url_encode(k), url_encode(v)));
+    }
+    out
+}
+
+/// Consistent web-client parameters matching USER_AGENT, plus the
+/// session's own msToken/verifyFp when present. This is the clean,
+/// documented part of request preparation; X-Bogus/X-Gnarly
+/// generation is deliberately NOT implemented (see PLATFORM_GAP.md).
+pub fn web_client_params(session: &Session) -> Vec<(String, String)> {
+    let mut params = vec![
+        ("aid".into(), "1988".into()),
+        ("app_name".into(), "tiktok_web".into()),
+        ("device_platform".into(), "web_pc".into()),
+        ("browser_name".into(), "Mozilla".into()),
+        ("browser_platform".into(), "Win32".into()),
+        ("browser_language".into(), "en-US".into()),
+        ("language".into(), "en".into()),
+        ("os".into(), "windows".into()),
+        ("cookie_enabled".into(), "true".into()),
+        ("screen_width".into(), "1920".into()),
+        ("screen_height".into(), "1080".into()),
+        ("tz_name".into(), "Asia/Jakarta".into()),
+    ];
+    if let Some(token) = session.ms_token() {
+        params.push(("msToken".into(), token.to_owned()));
+    }
+    if let Some(fp) = session.verify_fp() {
+        params.push(("verifyFp".into(), fp.to_owned()));
+    }
+    params
+}
+
+/// Prepare a platform path: ensure msToken/verifyFp from the user's
+/// own session are attached (only ever sent to TikTok hosts by the
+/// callers in this module).
+pub fn prepare_platform_path(session: &Session, path: &str) -> String {
+    let mut params = Vec::new();
+    if let Some(token) = session.ms_token() {
+        params.push(("msToken".into(), token.to_owned()));
+    }
+    if let Some(fp) = session.verify_fp() {
+        params.push(("verifyFp".into(), fp.to_owned()));
+    }
+    append_query_params(path, &params)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigningRequirement {
+    /// Platform demands X-Bogus/X-Gnarly-style anti-bot signing.
+    AntiBotSignature,
+    /// Session missing/expired rather than a signing problem.
+    SessionRejected,
+}
+
+/// Classify a refusal so the UI can be honest about WHY a call
+/// failed instead of showing a generic error or fake success.
+pub fn classify_signing_error(status: u16, body_text: &str) -> Option<SigningRequirement> {
+    let lower = body_text.to_lowercase();
+    if lower.contains("x-bogus")
+        || lower.contains("x-gnarly")
+        || lower.contains("signature")
+        || lower.contains("sign")
+            && (lower.contains("invalid") || lower.contains("required") || lower.contains("missing"))
+    {
+        return Some(SigningRequirement::AntiBotSignature);
+    }
+    if status == 401 || lower.contains("session") && lower.contains("expired") {
+        return Some(SigningRequirement::SessionRejected);
+    }
+    if status == 403 {
+        // Unsigned webcast calls are commonly refused with a bare
+        // 403; treat it as the signing wall, stated as likely.
+        return Some(SigningRequirement::AntiBotSignature);
+    }
+    None
+}
+
+pub fn signing_error_message(req: SigningRequirement, what: &str) -> String {
+    match req {
+        SigningRequirement::AntiBotSignature => format!(
+            "{what} was refused by the platform, likely because it requires anti-bot request signing (X-Bogus/X-Gnarly) that AdiStudio does not forge and will not outsource to a third-party signer with your session. Nothing was faked; use the official TikTok surface for this action."
+        ),
+        SigningRequirement::SessionRejected => format!(
+            "{what} was refused because the session is missing or expired. Sign in again as yourself."
+        ),
+    }
+}
+
+// ----- Manage Broadcast metadata (mid-live edit) -----
+
+/// Official LIVE Studio limits: title up to 32 characters, LIVE
+/// introduction up to 150 characters.
+pub const BROADCAST_TITLE_MAX_CHARS: usize = 32;
+pub const BROADCAST_INTRO_MAX_CHARS: usize = 150;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastMetadata {
+    pub title: String,
+    pub category: String,
+    pub topic: String,
+    pub introduction: String,
+}
+impl BroadcastMetadata {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.title.trim().is_empty() {
+            return Err("Broadcast title must not be empty.".into());
+        }
+        if self.title.chars().count() > BROADCAST_TITLE_MAX_CHARS {
+            return Err(format!(
+                "Broadcast title is {} characters; TikTok LIVE titles allow up to {BROADCAST_TITLE_MAX_CHARS}.",
+                self.title.chars().count()
+            ));
+        }
+        if self.introduction.chars().count() > BROADCAST_INTRO_MAX_CHARS {
+            return Err(format!(
+                "LIVE introduction allows up to {BROADCAST_INTRO_MAX_CHARS} characters."
+            ));
+        }
+        Ok(())
+    }
+    /// Form body for room create/update (url-encoded).
+    pub fn form_body(&self, room_id: &str) -> String {
+        format!(
+            "room_id={}&title={}&category={}&topic={}&introduction={}",
+            url_encode(room_id),
+            url_encode(self.title.trim()),
+            url_encode(self.category.trim()),
+            url_encode(self.topic.trim()),
+            url_encode(self.introduction.trim())
+        )
+    }
+}
+
+/// Pure parser for a room-update payload (offline-testable).
+pub fn parse_broadcast_update_json(json: &serde_json::Value) -> Result<String, String> {
+    let code = json["status_code"].as_i64().unwrap_or(-1);
+    if code == 0 {
+        Ok("Broadcast updated".into())
+    } else {
+        Err(format!(
+            "Broadcast update refused by platform: {}",
+            json["message"].as_str().unwrap_or("unknown")
+        ))
+    }
+}
+
+/// Pure parser for a room-info payload (offline-testable).
+pub fn parse_broadcast_metadata_json(json: &serde_json::Value) -> BroadcastMetadata {
+    let data = &json["data"];
+    let room = if data["room"].is_object() { &data["room"] } else { data };
+    BroadcastMetadata {
+        title: room["title"].as_str().unwrap_or("").to_owned(),
+        category: room["category"].as_str().unwrap_or("").to_owned(),
+        topic: room["topic"].as_str().unwrap_or("").to_owned(),
+        introduction: room["introduction"]
+            .as_str()
+            .or_else(|| room["live_introduction"].as_str())
+            .unwrap_or("")
+            .to_owned(),
+    }
+}
+
+/// Read current room metadata for the user's own room.
+pub fn fetch_broadcast_metadata(session: &Session, room_id: &str) -> Result<BroadcastMetadata, String> {
+    if room_id.trim().is_empty() {
+        return Err("No live room yet. Start LIVE first, then edit Manage Broadcast.".into());
+    }
+    let path = prepare_platform_path(
+        session,
+        &format!(
+            "/webcast/room/info/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en&room_id={}",
+            url_encode(room_id.trim())
+        ),
+    );
+    let resp = https_request("GET", "webcast.tiktok.com", &path, &auth_headers(session), None)?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, "Reading broadcast metadata"));
+    }
+    Ok(parse_broadcast_metadata_json(&resp.json()?))
+}
+
+/// Mid-live metadata edit. No publicly documented endpoint exists;
+/// this posts the validated metadata to the room/update shape and
+/// surfaces the platform's real answer (including signing or
+/// eligibility refusals). It never reports success it did not get.
+pub fn update_broadcast_metadata(
+    session: &Session,
+    room_id: &str,
+    metadata: &BroadcastMetadata,
+) -> Result<String, String> {
+    if room_id.trim().is_empty() {
+        return Err("No live room yet. Start LIVE first, then edit Manage Broadcast.".into());
+    }
+    metadata.validate()?;
+    let body = metadata.form_body(room_id.trim());
+    let mut headers = auth_headers(session);
+    headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
+    let path = prepare_platform_path(
+        session,
+        "/webcast/room/update/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en",
+    );
+    let resp = https_request("POST", "webcast.tiktok.com", &path, &headers, Some(body.as_bytes()))?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, "Broadcast metadata update"));
+    }
+    parse_broadcast_update_json(&resp.json()?)
+}
+
+#[cfg(test)]
+mod platform_gap_tests {
+    use super::*;
+
+    fn plan() -> BoostPlan {
+        BoostPlan {
+            goal: BoostGoal::BoostLiveViews,
+            budget_minor: 50_000,
+            currency: "IDR".into(),
+            duration_minutes: 60,
+            audience: BoostAudience::default(),
+            use_promotion_pack: false,
+        }
+    }
+
+    #[test]
+    fn boost_eligibility_and_confirmation_gate() {
+        assert_eq!(boost_live_eligibility(Some(20), Some(1_500)), BoostEligibility::Eligible);
+        assert!(matches!(boost_live_eligibility(Some(17), Some(9_999)), BoostEligibility::Ineligible(_)));
+        assert!(matches!(boost_live_eligibility(Some(30), Some(999)), BoostEligibility::Ineligible(_)));
+        assert!(matches!(boost_live_eligibility(None, None), BoostEligibility::Unknown(_)));
+        // No handoff without the explicit typed phrase.
+        assert!(BoostPurchaseConfirmation::new(plan(), "yes").is_err());
+        let ok = BoostPurchaseConfirmation::new(plan(), BOOST_CONFIRM_PHRASE).unwrap();
+        let handoff = boost_purchase_handoff(&ok);
+        assert_eq!(handoff.official_url, "https://www.tiktok.com/promote/web/main");
+        assert_eq!(handoff.qr_payload, handoff.official_url);
+        assert!(!handoff.official_url.contains("session"));
+        let mut bad = plan();
+        bad.budget_minor = 0;
+        assert!(bad.validate().is_err());
+        bad = plan();
+        bad.audience.age_min = Some(16);
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn boost_status_parse() {
+        let none = parse_boost_status_json(&serde_json::json!({"message": "ok", "data": {}}));
+        assert_eq!(none.active, None);
+        assert!(none.summary.contains("no active Boost"));
+        let active = parse_boost_status_json(&serde_json::json!({"data": {"is_active": true}}));
+        assert_eq!(active.active, Some(true));
+    }
+
+    #[test]
+    fn viewer_wishes_rules_and_points() {
+        let opts = vec![
+            WishOption { label: "Dance".into(), gift_id: 1, gift_name: "Rose".into() },
+            WishOption { label: "Song".into(), gift_id: 2, gift_name: "Heart".into() },
+        ];
+        assert!(ViewerWishes::new(opts[..1].to_vec(), WishGiftBarLayout::Vertical).is_err());
+        let dup = vec![opts[0].clone(), opts[0].clone()];
+        assert!(ViewerWishes::new(dup, WishGiftBarLayout::Vertical).is_err());
+        let mut w = ViewerWishes::new(opts, WishGiftBarLayout::Vertical).unwrap();
+        assert!(!w.apply_gift(1, 3, 10)); // not started yet
+        w.start();
+        assert!(w.apply_gift(1, 3, 10)); // 30 points
+        assert!(w.apply_gift(2, 5, 0)); // unknown value: count points
+        assert!(!w.apply_gift(99, 1, 100)); // unmapped gift
+        let board = w.leaderboard();
+        assert_eq!(board[0].label, "Dance");
+        assert_eq!(board[0].points, 30);
+        assert_eq!(board[1].points, 5);
+        assert_eq!(recommended_wish_layout(true, true), WishGiftBarLayout::Vertical);
+        assert_eq!(recommended_wish_layout(false, true), WishGiftBarLayout::Horizontal);
+    }
+
+    #[test]
+    fn gift_catalog_and_metadata_parse() {
+        let gifts = parse_gift_catalog_json(&serde_json::json!({
+            "data": {"gifts": [
+                {"id": 5655, "name": "Rose", "diamond_count": 1},
+                {"id": "7", "name": "Heart", "diamond_count": 5},
+                {"id": 0, "name": "Bogus", "diamond_count": 9}
+            ]}
+        }));
+        assert_eq!(gifts.len(), 2);
+        assert_eq!(gifts[0].name, "Rose");
+        assert!(parse_gift_catalog_json(&serde_json::json!({"data": {}})).is_empty());
+        let meta = parse_broadcast_metadata_json(&serde_json::json!({
+            "data": {"room": {"title": "Halo", "topic": "Gaming", "live_introduction": "intro"}}
+        }));
+        assert_eq!(meta.title, "Halo");
+        assert_eq!(meta.introduction, "intro");
+        assert!(parse_broadcast_update_json(&serde_json::json!({"status_code": 0})).is_ok());
+        assert!(parse_broadcast_update_json(&serde_json::json!({"status_code": 5, "message": "no"})).is_err());
+    }
+
+    #[test]
+    fn metadata_validation_limits() {
+        let ok = BroadcastMetadata { title: "Live santai".into(), ..Default::default() };
+        assert!(ok.validate().is_ok());
+        let long = BroadcastMetadata { title: "x".repeat(33), ..Default::default() };
+        assert!(long.validate().is_err());
+        let body = ok.form_body("123");
+        assert!(body.contains("room_id=123"));
+        assert!(body.contains("title=Live+santai"));
+    }
+
+    #[test]
+    fn signing_plumbing_ms_token_and_classification() {
+        let mut session = Session::default();
+        session.cookies.insert("sessionid".into(), "secret".into());
+        session.cookies.insert("msToken".into(), "tok123".into());
+        session.cookies.insert("s_v_web_id".into(), "verify_abc".into());
+        let path = prepare_platform_path(&session, "/webcast/room/update/?aid=1988");
+        assert!(path.contains("msToken=tok123"));
+        assert!(path.contains("verifyFp=verify_abc"));
+        assert!(!path.contains("secret")); // session id never in URL
+        // idempotent: no duplicate keys
+        let again = prepare_platform_path(&session, &path);
+        assert_eq!(again.matches("msToken=").count(), 1);
+        assert_eq!(
+            classify_signing_error(403, ""),
+            Some(SigningRequirement::AntiBotSignature)
+        );
+        assert_eq!(
+            classify_signing_error(200, "invalid signature"),
+            Some(SigningRequirement::AntiBotSignature)
+        );
+        assert_eq!(classify_signing_error(200, "{\"status_code\":0}"), None);
+        let params = web_client_params(&session);
+        assert!(params.iter().any(|(k, v)| k == "msToken" && v == "tok123"));
+    }
 }

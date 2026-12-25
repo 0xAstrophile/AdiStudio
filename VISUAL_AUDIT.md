@@ -93,3 +93,14 @@ Streaming, Manage Broadcast, Pause LIVE, Start Recording, Studio
 Mode, Settings, Sign In, Boost, Start Virtual Camera, Refresh.
 No tofu boxes, no overlap/truncation seen. Honest deviation: canvas
 readout 1280x720 | 30 FPS for low-spec laptops.
+
+## Update 2026-12-25 (100% gap-closing phase)
+Settings now 9 tabs (Adaptive + Updates added), Boost dialog has plan
+form + typed confirmation, Viewer Wishes labelled local, source search,
+scene templates, transitions Slide/Swipe/Fade to Color in dock.
+Screenshot regeneration in this environment failed (Wine loader /
+libxkbcommon missing on server); screenshots/main.png from previous
+phase remains the visual evidence and must be regenerated on Windows.
+Known visual differences vs reference remain listed in
+RESOLUTION_VISUAL_GAP.md (dock/Live Feed density, readout placement,
+Controls row layout, status bar CPU/GPU).

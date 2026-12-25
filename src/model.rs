@@ -6,17 +6,212 @@ pub enum Orientation {
     Landscape,
 }
 impl Orientation {
+    /// Legacy canvas size: the 720p class. Kept so existing callers keep
+    /// compiling; new code should use `canvas_size_for` with the profile's
+    /// selected `OutputResolution` (see `Profile::canvas_size_for`).
     pub fn canvas_size(self) -> (u32, u32) {
-        match self {
-            Orientation::Portrait => (720, 1280),
-            Orientation::Landscape => (1280, 720),
-        }
+        self.canvas_size_for(OutputResolution::P720)
+    }
+    pub fn canvas_size_for(self, resolution: OutputResolution) -> (u32, u32) {
+        resolution.canvas_size(self)
     }
     pub fn label(self) -> &'static str {
         match self {
             Orientation::Portrait => "Portrait",
             Orientation::Landscape => "Landscape",
         }
+    }
+    pub fn other(self) -> Orientation {
+        match self {
+            Orientation::Landscape => Orientation::Portrait,
+            Orientation::Portrait => Orientation::Landscape,
+        }
+    }
+}
+
+/// Output resolution class. The same class drives both orientations, so
+/// dual output encodes e.g. 1920x1080 landscape + 1080x1920 portrait.
+/// Default is 720p: the lightweight setting for low-spec laptops.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum OutputResolution {
+    #[default]
+    P720,
+    P1080,
+}
+impl OutputResolution {
+    pub fn all() -> [OutputResolution; 2] {
+        [OutputResolution::P720, OutputResolution::P1080]
+    }
+    /// Short class label, e.g. "720p" / "1080p".
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputResolution::P720 => "720p",
+            OutputResolution::P1080 => "1080p",
+        }
+    }
+    pub fn canvas_size(self, orientation: Orientation) -> (u32, u32) {
+        match (self, orientation) {
+            (OutputResolution::P720, Orientation::Landscape) => (1280, 720),
+            (OutputResolution::P720, Orientation::Portrait) => (720, 1280),
+            (OutputResolution::P1080, Orientation::Landscape) => (1920, 1080),
+            (OutputResolution::P1080, Orientation::Portrait) => (1080, 1920),
+        }
+    }
+    pub fn pixels(self) -> u64 {
+        let (w, h) = self.canvas_size(Orientation::Landscape);
+        w as u64 * h as u64
+    }
+}
+
+/// How heavy an output preset is relative to 720p30 (= 1.0x), for UI
+/// warnings on low-spec laptops. Dual output counts both orientations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputLoad {
+    Light,
+    Moderate,
+    Heavy,
+    VeryHeavy,
+}
+impl OutputLoad {
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputLoad::Light => "Light",
+            OutputLoad::Moderate => "Moderate",
+            OutputLoad::Heavy => "Heavy",
+            OutputLoad::VeryHeavy => "Very heavy",
+        }
+    }
+}
+
+/// One selectable output combination: resolution class + frame rate.
+/// Stored in `Profile` as the two fields `output_resolution` and `fps`
+/// (the latter predates presets), so old profile JSON keeps loading.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OutputPreset {
+    pub resolution: OutputResolution,
+    pub fps: u32,
+}
+impl OutputPreset {
+    pub const P720_30: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P720,
+        fps: 30,
+    };
+    pub const P720_60: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P720,
+        fps: 60,
+    };
+    pub const P1080_30: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P1080,
+        fps: 30,
+    };
+    pub const P1080_60: OutputPreset = OutputPreset {
+        resolution: OutputResolution::P1080,
+        fps: 60,
+    };
+    /// Default preset: 1280x720@30 landscape / 720x1280@30 portrait.
+    pub const DEFAULT: OutputPreset = OutputPreset::P720_30;
+
+    /// All presets offered in Settings, lightest first.
+    pub fn all() -> [OutputPreset; 4] {
+        [
+            OutputPreset::P720_30,
+            OutputPreset::P720_60,
+            OutputPreset::P1080_30,
+            OutputPreset::P1080_60,
+        ]
+    }
+    pub fn new(resolution: OutputResolution, fps: u32) -> Self {
+        Self {
+            resolution,
+            fps: fps.clamp(1, 60),
+        }
+    }
+    /// Parse a CLI-style preset name: "720p30", "720p60", "1080p30",
+    /// "1080p60" (case-insensitive, optional '@', e.g. "1080p@60").
+    pub fn parse(s: &str) -> Option<OutputPreset> {
+        let s = s.trim().to_ascii_lowercase().replace('@', "");
+        OutputPreset::all()
+            .into_iter()
+            .find(|p| p.short_label() == s)
+    }
+    /// "720p30" / "1080p60" style label (orientation independent).
+    pub fn short_label(self) -> String {
+        format!("{}{}", self.resolution.label(), self.fps)
+    }
+    pub fn canvas_size(self, orientation: Orientation) -> (u32, u32) {
+        self.resolution.canvas_size(orientation)
+    }
+    /// Settings-row label for one orientation, e.g.
+    /// "1920 x 1080 @ 60 FPS (1080p60)".
+    pub fn label(self, orientation: Orientation) -> String {
+        let (w, h) = self.canvas_size(orientation);
+        format!("{w} x {h} @ {} FPS ({})", self.fps, self.short_label())
+    }
+    /// Canvas readout label, e.g. "1920 x 1080 | 60 FPS".
+    pub fn readout(self, orientation: Orientation) -> String {
+        let (w, h) = self.canvas_size(orientation);
+        format!("{w} x {h} | {} FPS", self.fps)
+    }
+    /// Encode load relative to a single 720p30 output (= 1.0).
+    pub fn relative_load(self, dual_output: bool) -> f32 {
+        let base = OutputResolution::P720.pixels() as f32 * 30.0;
+        let one = self.resolution.pixels() as f32 * self.fps.max(1) as f32 / base;
+        if dual_output {
+            one * 2.0
+        } else {
+            one
+        }
+    }
+    pub fn load(self, dual_output: bool) -> OutputLoad {
+        let load = self.relative_load(dual_output);
+        if load <= 1.05 {
+            OutputLoad::Light
+        } else if load <= 2.3 {
+            OutputLoad::Moderate
+        } else if load <= 4.6 {
+            OutputLoad::Heavy
+        } else {
+            OutputLoad::VeryHeavy
+        }
+    }
+    /// Warning text for the Settings UI; `None` for the light default.
+    pub fn load_warning(self, dual_output: bool) -> Option<String> {
+        let load = self.relative_load(dual_output);
+        match self.load(dual_output) {
+            OutputLoad::Light => None,
+            OutputLoad::Moderate => Some(format!(
+                "{} is about {load:.1}x the encode load of 720p30. \
+                 Fine on most laptops; watch Encoder % / dropped frames on low-spec machines.",
+                self.short_label()
+            )),
+            OutputLoad::Heavy => Some(format!(
+                "{} is about {load:.1}x the encode load of 720p30 and is heavy \
+                 for low-spec laptops: expect high CPU use and possible dropped frames. \
+                 720p30 is recommended there.",
+                self.short_label()
+            )),
+            OutputLoad::VeryHeavy => Some(format!(
+                "{} with dual output is about {load:.1}x the encode load of 720p30 \
+                 (both orientations at once) and is very heavy for low-spec laptops: \
+                 expect high CPU use and dropped frames. Use 720p30, or turn dual output off.",
+                self.short_label()
+            )),
+        }
+    }
+    /// Suggested video bitrate for this preset. Advisory only: applying a
+    /// preset does not overwrite the user's bitrate setting.
+    pub fn recommended_video_bitrate_kbps(self) -> u32 {
+        match (self.resolution, self.fps) {
+            (OutputResolution::P720, 0..=30) => 4500,
+            (OutputResolution::P720, _) => 6000,
+            (OutputResolution::P1080, 0..=30) => 6000,
+            (OutputResolution::P1080, _) => 8000,
+        }
+    }
+}
+impl Default for OutputPreset {
+    fn default() -> Self {
+        OutputPreset::DEFAULT
     }
 }
 
@@ -147,6 +342,24 @@ pub struct Source {
     pub lut_path: String,
     #[serde(default = "default_one")]
     pub lut_strength: f32,
+    /// sharpen filter amount 0..2 (0 = off)
+    #[serde(default)]
+    pub sharpen: f32,
+    /// rounded corners radius as fraction of min(w,h), 0..0.5
+    #[serde(default)]
+    pub rounded_corners: f32,
+    /// border width in canvas pixels at 720p (0 = off)
+    #[serde(default)]
+    pub border_width: f32,
+    #[serde(default = "default_border_color")]
+    pub border_color: [u8; 3],
+    /// face beauty: smooth/brighten/warmth 0..1
+    #[serde(default)]
+    pub beauty_smooth: f32,
+    #[serde(default)]
+    pub beauty_brighten: f32,
+    #[serde(default)]
+    pub beauty_warmth: f32,
 }
 
 pub fn default_true() -> bool { true }
@@ -154,6 +367,7 @@ pub fn default_one() -> f32 { 1.0 }
 pub fn default_chroma_color() -> [u8; 3] { [0, 255, 0] }
 pub fn default_similarity() -> f32 { 0.35 }
 pub fn default_smoothness() -> f32 { 0.10 }
+pub fn default_border_color() -> [u8; 3] { [47, 107, 255] }
 
 impl Source {
     pub fn new(id: u64, kind: SourceKind, n: usize) -> Self {
@@ -203,6 +417,13 @@ impl Source {
             chroma_smoothness: 0.10,
             lut_path: String::new(),
             lut_strength: 1.0,
+            sharpen: 0.0,
+            rounded_corners: 0.0,
+            border_width: 0.0,
+            border_color: [47, 107, 255],
+            beauty_smooth: 0.0,
+            beauty_brighten: 0.0,
+            beauty_warmth: 0.0,
         }
     }
 }
@@ -217,12 +438,27 @@ pub struct Scene {
 pub enum TransitionKind {
     Cut,
     Fade,
+    Slide,
+    Swipe,
+    FadeToColor,
 }
 impl TransitionKind {
+    pub fn all() -> [TransitionKind; 5] {
+        [
+            TransitionKind::Cut,
+            TransitionKind::Fade,
+            TransitionKind::Slide,
+            TransitionKind::Swipe,
+            TransitionKind::FadeToColor,
+        ]
+    }
     pub fn label(self) -> &'static str {
         match self {
             TransitionKind::Cut => "Cut",
             TransitionKind::Fade => "Fade",
+            TransitionKind::Slide => "Slide",
+            TransitionKind::Swipe => "Swipe",
+            TransitionKind::FadeToColor => "Fade to Color",
         }
     }
 }
@@ -234,7 +470,7 @@ pub struct SoundPad {
     pub volume: f32,
 }
 pub fn default_soundboard() -> Vec<SoundPad> {
-    (1..=4)
+    (1..=12)
         .map(|i| SoundPad {
             name: format!("Pad {i}"),
             path: String::new(),
@@ -260,6 +496,10 @@ pub struct Profile {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub fps: u32,
+    /// output resolution class (720p default / 1080p); absent in profiles
+    /// saved before presets existed, hence the serde default
+    #[serde(default)]
+    pub output_resolution: OutputResolution,
     pub record_dir: String,
     pub rtmp_url: String,
     /// stream key is NOT persisted unless user explicitly enables this
@@ -308,6 +548,7 @@ impl Default for Profile {
             video_bitrate_kbps: 4500,
             audio_bitrate_kbps: 128,
             fps: 30,
+            output_resolution: OutputResolution::P720,
             record_dir: String::new(),
             rtmp_url: String::new(),
             remember_stream_key: false,
@@ -359,5 +600,167 @@ impl Profile {
     }
     pub fn scene(&self) -> &Scene {
         &self.scenes[self.active_scene.min(self.scenes.len().saturating_sub(1))]
+    }
+
+    /// Frame rate actually used for output (guards against a hand-edited
+    /// or legacy profile value outside the supported range).
+    pub fn effective_fps(&self) -> u32 {
+        self.fps.clamp(1, 60)
+    }
+    /// Currently selected output preset (resolution class + fps).
+    pub fn output_preset(&self) -> OutputPreset {
+        OutputPreset::new(self.output_resolution, self.effective_fps())
+    }
+    /// Apply a preset from Settings. Takes effect the next time output
+    /// starts; a running output is restarted by the engine. Does not
+    /// change the user's bitrate (see
+    /// `OutputPreset::recommended_video_bitrate_kbps` for a UI hint).
+    pub fn set_output_preset(&mut self, preset: OutputPreset) {
+        self.output_resolution = preset.resolution;
+        self.fps = preset.fps.clamp(1, 60);
+    }
+    /// Snap a legacy fps value (e.g. 24 from the old FPS radio row) to the
+    /// nearest preset fps so exactly one Settings preset is selected.
+    /// Call once after loading a profile; output itself honors any fps
+    /// in 1..=60 even without this.
+    pub fn normalize_output_preset(&mut self) {
+        self.fps = if self.fps > 45 { 60 } else { 30 };
+    }
+    /// Canvas size for the profile's orientation at the selected class.
+    pub fn canvas_size(&self) -> (u32, u32) {
+        self.canvas_size_for(self.orientation)
+    }
+    /// Canvas size for one orientation at the selected class. Dual output
+    /// uses this for both orientations, so both follow the chosen class.
+    pub fn canvas_size_for(&self, orientation: Orientation) -> (u32, u32) {
+        self.output_resolution.canvas_size(orientation)
+    }
+    /// Readout for the canvas row, e.g. "1920 x 1080 | 60 FPS".
+    pub fn output_readout(&self) -> String {
+        self.output_preset().readout(self.orientation)
+    }
+    pub fn output_readout_for(&self, orientation: Orientation) -> String {
+        self.output_preset().readout(orientation)
+    }
+    /// Load warning for the current preset + dual-output combination,
+    /// for display in Settings; `None` at the light 720p30 default.
+    pub fn output_load_warning(&self) -> Option<String> {
+        self.output_preset().load_warning(self.dual_output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_canvas_sizes_both_orientations() {
+        assert_eq!(
+            OutputPreset::P720_30.canvas_size(Orientation::Landscape),
+            (1280, 720)
+        );
+        assert_eq!(
+            OutputPreset::P720_30.canvas_size(Orientation::Portrait),
+            (720, 1280)
+        );
+        assert_eq!(
+            OutputPreset::P1080_60.canvas_size(Orientation::Landscape),
+            (1920, 1080)
+        );
+        assert_eq!(
+            OutputPreset::P1080_60.canvas_size(Orientation::Portrait),
+            (1080, 1920)
+        );
+        // intermediate presets share the same sizes, only fps differs
+        assert_eq!(
+            OutputPreset::P720_60.canvas_size(Orientation::Landscape),
+            (1280, 720)
+        );
+        assert_eq!(
+            OutputPreset::P1080_30.canvas_size(Orientation::Portrait),
+            (1080, 1920)
+        );
+        assert_eq!(OutputPreset::DEFAULT, OutputPreset::P720_30);
+        assert_eq!(OutputPreset::all().len(), 4);
+    }
+
+    #[test]
+    fn profile_default_is_light_720p30_and_preset_round_trips() {
+        let mut p = Profile::default();
+        assert_eq!(p.output_preset(), OutputPreset::P720_30);
+        assert_eq!(p.canvas_size(), (1280, 720));
+        assert_eq!(p.canvas_size_for(Orientation::Portrait), (720, 1280));
+        assert_eq!(p.output_readout(), "1280 x 720 | 30 FPS");
+        assert_eq!(p.output_load_warning(), None);
+
+        p.set_output_preset(OutputPreset::P1080_60);
+        assert_eq!(p.output_resolution, OutputResolution::P1080);
+        assert_eq!(p.fps, 60);
+        assert_eq!(p.canvas_size(), (1920, 1080));
+        // dual output's other orientation follows the same class
+        assert_eq!(p.canvas_size_for(Orientation::Portrait), (1080, 1920));
+        assert_eq!(p.output_readout(), "1920 x 1080 | 60 FPS");
+        assert_eq!(
+            p.output_readout_for(Orientation::Portrait),
+            "1080 x 1920 | 60 FPS"
+        );
+        let warning = p.output_load_warning().expect("1080p60 must warn");
+        assert!(warning.contains("4.5x"), "{warning}");
+        p.dual_output = true;
+        let warning = p.output_load_warning().expect("dual 1080p60 must warn");
+        assert!(warning.contains("9.0x"), "{warning}");
+        assert_eq!(
+            p.output_preset().load(true),
+            OutputLoad::VeryHeavy
+        );
+        // applying a preset must not clobber the user's bitrate
+        assert_eq!(p.video_bitrate_kbps, 4500);
+        assert_eq!(
+            OutputPreset::P1080_60.recommended_video_bitrate_kbps(),
+            8000
+        );
+    }
+
+    #[test]
+    fn legacy_profile_json_without_resolution_loads_as_720p() {
+        // Serialize a current profile, strip the new field, reload: this is
+        // exactly the shape of profiles saved before presets existed.
+        let mut p = Profile::default();
+        p.fps = 60;
+        let mut value = serde_json::to_value(&p).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("output_resolution")
+            .expect("field present in new JSON");
+        let loaded: Profile = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.output_resolution, OutputResolution::P720);
+        // the legacy fps value is preserved, so 720p60 is selected
+        assert_eq!(loaded.output_preset(), OutputPreset::P720_60);
+
+        // legacy 24 fps still loads and outputs; normalize snaps to a preset
+        let mut p24 = Profile::default();
+        p24.fps = 24;
+        let mut value = serde_json::to_value(&p24).unwrap();
+        value.as_object_mut().unwrap().remove("output_resolution");
+        let mut loaded: Profile = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.effective_fps(), 24);
+        loaded.normalize_output_preset();
+        assert_eq!(loaded.output_preset(), OutputPreset::P720_30);
+    }
+
+    #[test]
+    fn preset_parse_and_labels() {
+        assert_eq!(OutputPreset::parse("1080p60"), Some(OutputPreset::P1080_60));
+        assert_eq!(OutputPreset::parse("720p@30"), Some(OutputPreset::P720_30));
+        assert_eq!(OutputPreset::parse(" 1080P30 "), Some(OutputPreset::P1080_30));
+        assert_eq!(OutputPreset::parse("4k60"), None);
+        assert_eq!(
+            OutputPreset::P1080_60.label(Orientation::Portrait),
+            "1080 x 1920 @ 60 FPS (1080p60)"
+        );
+        // legacy wrapper unchanged
+        assert_eq!(Orientation::Landscape.canvas_size(), (1280, 720));
+        assert_eq!(Orientation::Portrait.canvas_size(), (720, 1280));
     }
 }
