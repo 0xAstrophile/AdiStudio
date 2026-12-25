@@ -512,3 +512,189 @@ More gaps closed and server-proven; remaining differences are
 documented with fresh research evidence, and laptop/account
 verification has NOT passed yet. Bar 100% is therefore NOT
 reached and must not be claimed or notified as 100%.
+
+## 100% phase 1.0.4 (2026-12-25, RESEARCH_104_PLATFORM.md)
+
+Method unchanged: unofficial only for Ximena's own account, no
+eligibility/paywall bypass, session local/protected and never to
+third parties, clean licenses + notices, no decompiled/AGPL/
+unlicensed code copied, nothing published/pushed by this pass.
+
+### Implemented + server-proven
+- ReaStream receiver native (replaces the old UDP 58775 "style"
+  receiver; official VST host unchanged): UDP 58710, MRSR magic,
+  47-byte header (u32 size LE, 32-byte NUL-padded identifier,
+  default "default", UI-editable max 31 chars, u8 channels,
+  u32 sample rate, u16 sblocklen max 1200), planar f32
+  de-interleaved to stereo (mono duplicated, extra channels
+  dropped, stated in UI), jitter buffer (40 ms prime, 500 ms cap,
+  re-prime after gaps), linear resample to mixer 48 kHz,
+  identifier mismatch ignored/counted, MIDI mRSR counted and
+  shown (not synthesized), honest bind error (port in use /
+  Windows Firewall guidance). Own implementation from spec
+  facts (1014.org/Frankel; scythe MIT-OR-Apache and
+  dart_reastream MIT checked, notices recorded, no code copied).
+  Tests: header/planar/identifier/mono/invalid/MIDI unit tests;
+  self-built MRSR datagrams (matching vs mismatched identifier,
+  stereo planar, split 1200-sample blocks, 44.1 kHz) through the
+  exact receiver path into jitter -> mixer channel -> final mix
+  (peak > 0.4, L/R preserved); second-bind error test. Actual
+  UDP loopback send is blocked by this server sandbox (EPERM),
+  so the socket-level loopback test stays #[ignore]d with that
+  reason; real DAW + firewall + drift remain laptop proof.
+- LIVE Goal resmi: webcast/goal/commit/ (status=2 active,
+  status=4 cancel, max 3 subgoals {id,type,target}, description
+  <=80), goal/pin/, goal/get/; payload facts only from
+  HadesVks/Projecto-9x (MIT), none of its multi-account/stealth
+  behaviour. UI in Extras: description + gift id + target,
+  Create/Activate, Refresh, Pin, Cancel, state summary,
+  unofficial + risk label, platform refusal (incl. status_code)
+  shown verbatim. Unit tests: commit/cancel/pin payloads,
+  >3-subgoal local rejection, goal/ongoing_goal parse, refusal
+  parse. Without Ximena's account/LIVE this is NOT claimed
+  proven live; signing/eligibility/region may refuse.
+- Metadata mid-live: title update first path POST
+  webcast/room/update_room/ JSON {title, room_id} (fact from
+  PedroZamecki/streamerz MIT), verified via room/info on
+  success, honest refusal otherwise; category/topic keep the
+  previous best-effort path and are labelled as such. Unit
+  tests: payload validation (empty/33-char/no-room) + response
+  parse. Labelled unverified until tested on her own LIVE.
+- LIVE Studio panel handoff via Stream Deck localhost (model
+  dannguyen9x/tiktok-live-studio-mcp MIT, protocol facts read
+  from its PROTOCOL.md): Windows discovery of the running
+  official LIVE Studio process + owned listening ports
+  (PowerShell probe), candidate ports owned-first then known
+  fallbacks, own WebSocket + Engine.IO/Socket.IO client
+  (subprotocol streamdeck_ttls_v1, join_room once,
+  action_emit parameterless envelope, result stream_deck/
+  <context> code 0/-1) for promote/viewerwishes/co-host/
+  multi-guest/livegoal. Code -1 (eligibility/LIVE/panel state)
+  and not-running cases surface honest messages; eligibility,
+  payment and guest choice stay in the official app. Tests:
+  wire encode/decode, envelope, discovery JSON parse, result
+  codes, no-Studio error path, and a mock Socket.IO server on
+  loopback TCP proving handshake -> join -> action -> result
+  (both code 0 and code -1). Real LIVE Studio is laptop proof.
+- Signing: no clean-room signer exists and none was added; no
+  deobfuscation-derived signer copied, session never sent to a
+  third-party signer. Read paths run unsigned; only the user's
+  own session msToken/verifyFp are attached, only to TikTok
+  hosts. Documented in Extras UI (SIGNING_POSTURE), README and
+  THIRD_PARTY_NOTICES.
+
+### Still different / not proven (honest)
+Boost purchase native (official web handoff + Promote panel
+handoff only), Viewer Wishes official gift-bar publish native
+(local standings + panel handoff only), multi-guest invite/
+permit native (guest RTMP + panel handoff only), signing-
+protected writes may refuse, LIVE Goal + update_room acceptance
+on a real account/region, real DAW ReaStream over LAN/firewall,
+real LIVE Studio handoff, plus all previous laptop/account
+items in LAPTOP_TEST.md. Bar 100% is NOT reached and must not
+be claimed or notified as 100%.
+
+## 100% phase 1.0.4 — binary-audit backlog (2026-12-25)
+
+Acuan: binary-audit/BINARY_AUDIT.md §10 + §11 (bedah tahap 2:
+26 dialog, 9 tab, ObsProfile 60 field, HotkeyMap 24 aksi, Eco/Low
+Power cap 10 FPS, remote API 12 aksi). Referensi terbukti UI Rust +
+bridge JS di host Electron TikTok + MediaSDK resmi; AdiStudio tetap
+clean-room Rust sendiri, jalur runtime tertutup itu tidak ditiru.
+Yang ditandai tidak terbukti di §11.6 tidak dikarang.
+
+### PERSIS TERBUKTI (server)
+- Bilingual ID+EN: string table sendiri (80+ kunci, tes kelengkapan
+  dua bahasa), istilah disamakan ke referensi (Sunting, Segarkan
+  perangkat, Mulai/Akhiri LIVE, Mulai/Stop rekaman, Atur siaran,
+  Ekspor/Impor cadangan profil, Widget LIVE, Extension Hub, Kamera
+  & Perangkat, Engine dan pembaruan, API kendali jarak jauh, Kelola
+  plugin, Diagnostik LIVE). Bahasa + skala UI di Pengaturan Umum
+  dan Welcome, tersimpan di profil, Ctrl+0 reset 100%. Font
+  antarmuka sistem: ketik nama keluarga, dimuat dari folder font OS,
+  tombol Bawaan mengembalikan default; gagal = tetap default.
+- Memory Guard: snapshot RAM total/bebas + RSS proses (Linux
+  /proc, Windows GlobalMemoryStatusEx + GetProcessMemoryInfo),
+  ambang tertulis (Reduced <1.5 GB bebas/<20%/>900 MB RSS, Eco
+  <512 MB/<8%/>1.5 GB), Low Power preview cap 10 FPS, Eco preview
+  pause, skala preview 1.0/0.66/0.4, budget cache 256/96/32 MB.
+  Output tidak pernah diturunkan guard. Readout di status bar,
+  Pengaturan Umum, dan Self-Test. Policy unit-tested.
+- Hotkey 24 aksi bindable (daftar sama kelasnya dengan HotkeyMap
+  referensi): click-to-bind + Clear + Reset di tab Pintasan,
+  tersimpan di profil, dispatch nyata untuk semua 24 aksi termasuk
+  undo/redo (stack profil 50 langkah), eco mode, counter/timer,
+  pop-out lock, soundboard stop-all. Ctrl+1-9 scene tetap.
+- Web Remote/API 12 aksi (scene, mic, desktop, record, stream,
+  replay, pad, transition, pause, studio, stop pads, counter),
+  token wajib, halaman remote diperbarui.
+- Auto-adapt nyata: toggle di tab Adaptif; saat stream/record dan
+  dropped frames naik >30 dalam 5 detik, preset turun satu tangga
+  1080p60->1080p30->720p60->720p30 dengan notice. Bukan teks saja.
+- Capture: Auto-Trim black borders (deteksi border near-black,
+  crop fractions, unit test letterbox/sidebar + frame penuh/hitam
+  tidak di-crop), deteksi capture card (Elgato/AVerMedia/HDMI
+  grabber) + hint auto-link audio HDMI di Properties.
+- Audio: broadcast loudness auto makeup gain menuju target RMS
+  (default -14 dB, clamp +18 dB, limiter tetap), unit test sinyal
+  pelan naik ke target dan terbatas.
+- Update terverifikasi: tab Pembaruan cek GitHub Releases API,
+  banding versi, skip versi tersimpan, unduh Setup + SHA256SUMS,
+  SHA-256 implementasi sendiri (test vectors FIPS), installer
+  hanya dijalankan bila hash cocok; mismatch ditolak. Portable
+  zip + SHA256SUMS + PROVENANCE.md via
+  packaging/release/make-release.sh. NOTICE adb diselaraskan
+  platform-tools 37.0.4 di semua dokumen.
+- Lisensi: cargo metadata 469 paket, nol copyleft-only.
+- Pengukuran: --bench-encode (OpenH264 software + RSS). Angka debug
+  server 1.5-core: 720p30 5.3 fps, 1080p60 3.0 fps, RSS 45-62 MB —
+  debug build, bukan angka rilis/laptop; MF hardware path tetap
+  jalur utama di Windows dan hanya terbukti di laptop.
+
+### ADA TAPI BEDA / belum
+- Dialog 26 katalog: sebagian besar ada; Extension Hub dan 5 popup
+  HP sebagai dialog terpisah belum persis (fitur ada di Ekstra),
+  Live Feed settings kaya (filter/suara per event/CSS dock) belum
+  selengkap referensi, diagnostik tabel sampel belum.
+- Config AdiStudio ±50 field nama kunci sendiri (bukan 60 field
+  ObsProfile); orientasi global, bukan portrait_layers per scene.
+- Boost in-app purchase, Viewer Wishes gift-bar resmi, multi-guest
+  invite, metadata mid-live: tetap handoff/jujur, tidak ada dummy.
+- ReaStream UDP kompatibilitas DAW asli belum terbukti; VST host
+  resmi pengguna adalah jalur persisnya.
+
+### HANYA LAPTOP-AKUN
+Semua LAPTOP_TEST.md + RAM/CPU nyata, MF hardware encode realtime,
+WGC/kamera/capture card, WASAPI, QR/login/chat/gift nyata, dual
+LIVE, mobile cast fisik, virtual camera, update terverifikasi
+end-to-end dari release publik. Bar 100% BELUM tercapai; jangan
+klaim/kabari 100% sebelum verifikasi itu ada.
+
+### 1.0.4 tambahan §12 (extract referensi)
+- Skema manifest plugin kompatibel kunci referensi
+  id/name/version/author/description/kind/entry, implementasi
+  sendiri; scanner menerima plugin.json dan manifest.json, sandbox
+  entry tetap (relatif, tanpa .., tanpa .dll/.exe). Contoh plugin
+  jam ditulis AdiStudio sendiri dengan skema penuh.
+- Soundboard 12 pad bawaan disintesis kode AdiStudio sendiri
+  (Ding/Pop/Whoosh/Applause/Drum Roll/Buzzer/Victory/Alert/
+  Cricket/Rimshot/Sad Trombone/Air Horn, stereo 48 kHz, CC0,
+  tanpa sampel pihak ketiga); pad default menunjuk builtin:<nama>,
+  pengguna bisa ganti file sendiri. Unit test 12 pad audible.
+- Visual dari kode (egui), tanpa aset gambar UI — sama seperti
+  referensi terbukti tidak membawa aset gambar UI.
+- Pola rilis setup+portable isi payload sama (exe, VstHost, vcam
+  DLL, scrcpy, LICENSE, THIRD_PARTY_NOTICES, README, ikon) +
+  SHA256SUMS + PROVENANCE.md. Hasil extract referensi hanya audit
+  lokal, tidak ada kode/asetnya yang disalin ke AdiStudio.
+
+### Build / installer 1.0.4
+- `cargo test`: 68 passed, 4 ignored (incl. UDP loopback send
+  blocked by sandbox EPERM, reason recorded on the test).
+- MSVC release via cargo-xwin, static CRT (no VCRUNTIME/MSVCP/
+  api-ms-win-crt imports in strings check), PE32+ GUI x64,
+  version 1.0.4. Wine demo screenshot
+  `screenshots/main-104.png` inspected: no tofu/overlap.
+- NSIS installer `app/AdiStudio-Setup.exe`: 18095803 bytes,
+  SHA256 088bba62ba0f64c29cd1a9bb43bc21841b3904989a4d4ac6815515ba615e98d0.
+- repo/ synced from app/ + docs (no publish/push in this pass).

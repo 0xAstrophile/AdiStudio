@@ -110,6 +110,20 @@ pub fn list_processes() -> Vec<DeviceInfo> {
     }
 }
 
+/// Dedicated HDMI capture-card heuristic from the device name
+/// (Elgato/AVerMedia/generic HDMI grabbers). Used to offer auto-link
+/// of the card's HDMI audio input; never hides a device.
+pub fn is_capture_card(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["elgato", "avermedia", "cam link", "capture card", "hdmi capture", "usb video capture", "magewell", "blackmagic", "atem"]
+        .iter().any(|k| n.contains(k))
+}
+pub fn capture_card_audio_hint(name: &str) -> Option<String> {
+    if is_capture_card(name) {
+        Some(format!("Capture card detected: {name}. Its HDMI audio usually appears as a separate input with a similar name; select it as Mic/Aux or Desktop Audio to auto-link."))
+    } else { None }
+}
+
 pub fn list_cameras() -> Vec<DeviceInfo> {
     match nokhwa::query(nokhwa::utils::ApiBackend::Auto) {
         Ok(cams) => cams
@@ -539,4 +553,17 @@ fn run_media(
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     state.lock().unwrap().running = false;
+}
+
+#[cfg(test)]
+mod capture_card_tests {
+    use super::*;
+    #[test]
+    fn detects_cards_not_webcams() {
+        assert!(is_capture_card("Elgato Cam Link 4K"));
+        assert!(is_capture_card("AVerMedia Live Gamer MINI"));
+        assert!(!is_capture_card("Integrated Webcam"));
+        assert!(capture_card_audio_hint("Elgato HD60 X").is_some());
+        assert!(capture_card_audio_hint("USB Camera").is_none());
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "adistudio"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "AdiStudio - lightweight native Rust live studio for Windows"
@@ -45,6 +45,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_System_SystemInformation",
+    "Win32_System_ProcessStatus",
 ] }
 
 [target.'cfg(not(windows))'.dependencies]

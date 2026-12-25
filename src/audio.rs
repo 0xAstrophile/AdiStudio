@@ -304,8 +304,12 @@ pub fn play_soundboard(state: &SharedAudio, path: &str, volume: f32) -> Result<f
     if path.trim().is_empty() {
         return Err("Set a WAV file path for this pad first".into());
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {path}: {e}"))?;
-    let samples = parse_wav(&bytes)?;
+    let samples = if let Some(name) = path.strip_prefix("builtin:") {
+        synth_builtin_pad(name).ok_or_else(|| format!("Unknown built-in pad {name}"))?
+    } else {
+        let bytes = std::fs::read(path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        parse_wav(&bytes)?
+    };
     let secs = samples.len() as f32 / 2.0 / SAMPLE_RATE as f32;
     let scaled: Vec<f32> = samples.iter().map(|s| s * volume.clamp(0.0, 2.0)).collect();
     let mut st = state.lock().unwrap();
@@ -645,5 +649,113 @@ mod tests {
         stop_soundboard(&state);
         let out = drain_mixed(&state, 2, 1.0, true, 1.0, true);
         assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0]);
+    }
+}
+
+// ================= Built-in soundboard pads (own synthesis, CC0) =================
+pub const BUILTIN_PADS: &[&str] = &[
+    "Ding", "Pop", "Whoosh", "Applause", "Drum Roll", "Buzzer",
+    "Victory", "Alert", "Cricket", "Rimshot", "Sad Trombone", "Air Horn",
+];
+
+/// Synthesize one built-in pad as stereo f32 PCM at SAMPLE_RATE.
+/// Every sound is generated from oscillators/noise here; no samples.
+pub fn synth_builtin_pad(name: &str) -> Option<Vec<f32>> {
+    let sr = SAMPLE_RATE as f32;
+    let mut mono: Vec<f32> = Vec::new();
+    let tone = |mono: &mut Vec<f32>, freq: f32, secs: f32, decay: f32, square: bool| {
+        let n = (sr * secs) as usize;
+        for i in 0..n {
+            let t = i as f32 / sr;
+            let env = (-decay * t).exp();
+            let v = if square {
+                if (2.0 * std::f32::consts::PI * freq * t).sin() >= 0.0 { 0.6 } else { -0.6 }
+            } else {
+                (2.0 * std::f32::consts::PI * freq * t).sin()
+            };
+            mono.push(v * env * 0.8);
+        }
+    };
+    let mut noise_state = 0x12345678u32;
+    let mut noise = move || {
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    match name {
+        "Ding" => { tone(&mut mono, 1318.0, 0.7, 6.0, false); }
+        "Pop" => { tone(&mut mono, 520.0, 0.12, 30.0, false); }
+        "Whoosh" => {
+            let n = (sr * 0.6) as usize;
+            let mut lp = 0.0f32;
+            for i in 0..n {
+                let a = 0.02 + 0.3 * (i as f32 / n as f32);
+                lp += (noise() - lp) * a;
+                mono.push(lp * (i as f32 / n as f32 * std::f32::consts::PI).sin() * 0.9);
+            }
+        }
+        "Applause" => {
+            for burst in 0..24 {
+                let gap = (sr * (0.03 + (burst % 5) as f32 * 0.012)) as usize;
+                mono.extend(std::iter::repeat(0.0).take(gap));
+                for _ in 0..(sr * 0.03) as usize { mono.push(noise() * 0.5); }
+            }
+        }
+        "Drum Roll" => {
+            for hit in 0..40 {
+                let gap = (sr * (0.09 - hit as f32 * 0.0015)) as usize;
+                tone(&mut mono, 180.0, 0.03, 60.0, false);
+                mono.extend(std::iter::repeat(0.0).take(gap));
+            }
+        }
+        "Buzzer" => { tone(&mut mono, 160.0, 0.8, 0.5, true); }
+        "Victory" => {
+            for f in [523.0, 659.0, 784.0, 1046.0] { tone(&mut mono, f, 0.22, 3.0, false); }
+        }
+        "Alert" => {
+            for _ in 0..3 { tone(&mut mono, 880.0, 0.15, 2.0, false); mono.extend(std::iter::repeat(0.0).take((sr * 0.08) as usize)); }
+        }
+        "Cricket" => {
+            for _ in 0..6 { tone(&mut mono, 4200.0, 0.05, 20.0, false); mono.extend(std::iter::repeat(0.0).take((sr * 0.09) as usize)); }
+        }
+        "Rimshot" => {
+            tone(&mut mono, 220.0, 0.08, 40.0, false);
+            tone(&mut mono, 220.0, 0.08, 40.0, false);
+            for _ in 0..(sr * 0.25) as usize { mono.push(noise() * 0.4); }
+        }
+        "Sad Trombone" => {
+            for f in [466.0, 440.0, 415.0, 392.0] { tone(&mut mono, f, 0.35, 1.5, false); }
+        }
+        "Air Horn" => {
+            let n = (sr * 0.9) as usize;
+            for i in 0..n {
+                let t = i as f32 / sr;
+                let v = (2.0 * std::f32::consts::PI * 370.0 * t).sin()
+                    + (2.0 * std::f32::consts::PI * 466.0 * t).sin();
+                mono.push(v * 0.35 * (1.0 - i as f32 / n as f32 * 0.4));
+            }
+        }
+        _ => return None,
+    }
+    // stereo interleave
+    let mut out = Vec::with_capacity(mono.len() * 2);
+    for s in mono { out.push(s); out.push(s); }
+    Some(out)
+}
+
+#[cfg(test)]
+mod builtin_pad_tests {
+    use super::*;
+    #[test]
+    fn twelve_pads_all_audible() {
+        assert_eq!(BUILTIN_PADS.len(), 12);
+        for name in BUILTIN_PADS {
+            let pcm = synth_builtin_pad(name).unwrap_or_else(|| panic!("pad {name}"));
+            assert!(pcm.len() > 4800, "{name} too short");
+            let peak = pcm.iter().fold(0f32, |a, s| a.max(s.abs()));
+            assert!(peak > 0.1 && peak <= 1.0, "{name} peak {peak}");
+        }
+        assert!(synth_builtin_pad("nope").is_none());
     }
 }

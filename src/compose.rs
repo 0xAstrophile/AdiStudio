@@ -35,6 +35,28 @@ impl Frame {
     }
 }
 
+/// Detect uniform near-black borders (emulator/scrcpy frame, letterbox)
+/// and return crop fractions (l,t,r,b) that remove them. Returns None
+/// when the frame is all dark or no meaningful border exists, so the
+/// caller never crops real content by mistake.
+pub fn auto_trim_crop(frame: &Frame) -> Option<(f32, f32, f32, f32)> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w < 16 || h < 16 || frame.rgba.len() < w * h * 4 { return None; }
+    let dark = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        frame.rgba[i] < 24 && frame.rgba[i + 1] < 24 && frame.rgba[i + 2] < 24
+    };
+    let row_dark = |y: usize| (0..w).step_by(4).filter(|&x| dark(x, y)).count() * 20 >= (w / 4) * 19;
+    let col_dark = |x: usize| (0..h).step_by(4).filter(|&y| dark(x, y)).count() * 20 >= (h / 4) * 19;
+    let mut top = 0; while top < h / 2 && row_dark(top) { top += 1; }
+    let mut bottom = 0; while bottom < h / 2 && row_dark(h - 1 - bottom) { bottom += 1; }
+    let mut left = 0; while left < w / 2 && col_dark(left) { left += 1; }
+    let mut right = 0; while right < w / 2 && col_dark(w - 1 - right) { right += 1; }
+    if top + bottom >= h - 8 || left + right >= w - 8 { return None; }
+    if top == 0 && bottom == 0 && left == 0 && right == 0 { return None; }
+    Some((left as f32 / w as f32, top as f32 / h as f32, right as f32 / w as f32, bottom as f32 / h as f32))
+}
+
 pub struct ImageCache {
     map: HashMap<String, Option<Arc<Frame>>>,
 }
@@ -946,4 +968,25 @@ pub fn rgba_to_nv12(frame: &Frame) -> Vec<u8> {
         out.push(v[i]);
     }
     out
+}
+
+#[cfg(test)]
+mod auto_trim_tests {
+    use super::*;
+    #[test]
+    fn trims_letterbox_and_sidebar() {
+        let mut f = Frame::solid(200, 100, [0, 0, 0, 255]);
+        for y in 20..80 { for x in 30..170 {
+            let i = (y * 200 + x) * 4;
+            f.rgba[i] = 200; f.rgba[i + 1] = 100; f.rgba[i + 2] = 50;
+        }}
+        let (l, t, r, b) = auto_trim_crop(&f).expect("border detected");
+        assert!((l - 0.15).abs() < 0.02 && (t - 0.20).abs() < 0.02);
+        assert!((r - 0.15).abs() < 0.02 && (b - 0.20).abs() < 0.02);
+    }
+    #[test]
+    fn no_trim_for_full_or_black_frame() {
+        assert!(auto_trim_crop(&Frame::solid(64, 64, [200, 10, 10, 255])).is_none());
+        assert!(auto_trim_crop(&Frame::solid(64, 64, [0, 0, 0, 255])).is_none());
+    }
 }

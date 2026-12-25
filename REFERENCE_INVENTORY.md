@@ -201,3 +201,27 @@ purchase, official Viewer Wishes gift-bar publish, signing-
 protected write endpoints, multi-guest invite, mid-live metadata,
 ReaStream UDP packet format, cross-origin media-element audio.
 Laptop/account verification NOT yet passed. 100% NOT claimed.
+
+## Status fase 1.0.4 (2026-12-25, RESEARCH_104_PLATFORM.md)
+- ReaStream: receiver native UDP 58710 (MRSR 47B header, identifier
+  default/max31, planar f32, sblocklen<=1200, jitter buffer,
+  resample 48k, MIDI mRSR counted not synthesized, bind/firewall
+  error jujur). Server: unit parse + datagram->jitter->mixer peak
+  terbukti; UDP send loopback diblokir sandbox (EPERM) jadi tes
+  socket asli ignored + DAW asli tetap laptop.
+- LIVE Goal resmi: goal/commit (status 2/4, maks 3 subgoal),
+  goal/pin, goal/get, UI Extras (buat/pin/cancel/refresh, state).
+  Fakta payload Projecto-9x MIT saja. Server: unit payload/parse;
+  penerimaan akun/region/signing belum terbukti live.
+- Metadata mid-live: judul via POST room/update_room {title,
+  room_id} jalur pertama + verifikasi room/info; kategori/topik
+  tetap best-effort lama. Belum terverifikasi akun.
+- Handoff panel LIVE Studio resmi via Stream Deck localhost
+  (promote/viewerwishes/co-host/multi-guest/livegoal,
+  action_emit parameterless, code -1 = eligibility ditolak).
+  Server: mock Socket.IO loopback TCP terbukti; Studio asli
+  laptop. Boost purchase native, Viewer Wishes gift bar native,
+  multi-guest invite native tetap beda.
+- Signing: tidak ada signer clean-room; read-path tanpa signer +
+  msToken sesi sendiri saja, didokumentasikan UI/README.
+Laptop/account verification NOT yet passed. 100% NOT claimed.

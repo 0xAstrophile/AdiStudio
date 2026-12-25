@@ -1,7 +1,7 @@
 //! Phase 1.0.2 inventory extras, all own implementations from public
 //! format facts / lawful open-source material (licenses in
 //! THIRD_PARTY_NOTICES.md): Face AR, pro-audio DSP + ducking,
-//! ReaStream-style UDP DAW receiver, replay buffer, auto-scene
+//! native ReaStream UDP DAW receiver, replay buffer, auto-scene
 //! switcher, plugins, TTS, pin comment + viewer list, CSS presets,
 //! chatbox/counter state, OBS/Streamlabs/.ttls import, scrcpy/AirPlay
 //! launchers, multi-guest local feed, YouTube double-stream config.
@@ -559,7 +559,13 @@ pub struct ProAudio {
     pub ducking_enabled: bool,
     pub ducking_amount_db: f32, // how much desktop ducks under mic
     pub ducking_threshold_db: f32,
+    /// broadcast loudness: auto makeup gain toward target RMS
+    #[serde(default)]
+    pub auto_makeup_enabled: bool,
+    #[serde(default = "default_target_rms_db")]
+    pub target_rms_db: f32,
 }
+pub fn default_target_rms_db() -> f32 { -14.0 }
 impl Default for ProAudio {
     fn default() -> Self {
         Self {
@@ -581,6 +587,8 @@ impl Default for ProAudio {
             ducking_enabled: false,
             ducking_amount_db: -12.0,
             ducking_threshold_db: -35.0,
+            auto_makeup_enabled: false,
+            target_rms_db: -14.0,
         }
     }
 }
@@ -678,6 +686,7 @@ pub struct ProChain {
     eq_mid: Biquad,
     eq_high: Biquad,
     eq_cfg: (f32, f32, f32),
+    makeup_gain: f32,
 }
 impl ProChain {
     pub fn new(cfg: ProAudio) -> Self {
@@ -692,6 +701,7 @@ impl ProChain {
             eq_mid: Biquad::peaking(1000.0, 0.9, cfg.eq_mid_db, 48000.0),
             eq_high: Biquad::shelf(6000.0, cfg.eq_high_db, 48000.0, false),
             eq_cfg: (cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db),
+            makeup_gain: 1.0,
         }
     }
     fn refresh_eq(&mut self) {
@@ -757,6 +767,23 @@ impl ProChain {
                 peak = peak.max(s.abs());
             }
         }
+        if cfg.auto_makeup_enabled {
+            // Smooth auto makeup toward target RMS (broadcast loudness),
+            // clamped to +18 dB headroom and never above the limiter.
+            let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len().max(1) as f32).sqrt();
+            if rms > 1e-5 {
+                let want = db_to_lin(cfg.target_rms_db) / rms;
+                let want = want.clamp(0.25, db_to_lin(18.0));
+                self.makeup_gain += (want - self.makeup_gain) * 0.05;
+            }
+            let g = self.makeup_gain;
+            let ceiling = db_to_lin(cfg.limiter_ceiling_db.min(0.0));
+            peak = 0.0;
+            for s in pcm.iter_mut() {
+                *s = (*s * g).clamp(-ceiling, ceiling);
+                peak = peak.max(s.abs());
+            }
+        }
         self.gain_reduction_db = gr;
         peak
     }
@@ -784,66 +811,275 @@ impl ProChain {
     }
 }
 
-// ================= ReaStream DAW receiver (UDP) =================
-// Cockos ReaStream packet format is not publicly documented; this
-// receiver accepts ReaStream-style UDP broadcast on the reference
-// port and decodes the widely-observed layout used by compatible
-// senders (identifier string + float32 interleaved samples) plus raw
-// float32/int16 PCM fallback. Documented honestly in UI/audit.
+// ================= ReaStream DAW receiver (UDP, native) =================
+// Native receiver for the publicly documented ReaStream wire format
+// (spec attributed to 1014.org / Justin Frankel, Cockos; clean-license
+// references checked: tluijken/scythe MIT-OR-Apache-2.0,
+// niusounds/dart_reastream MIT -- see THIRD_PARTY_NOTICES.md). This is
+// an own implementation from the format facts; no Cockos binary/code
+// is bundled or copied. "ReaStream" is used nominatively.
+//
+// Wire format (little-endian, UDP 58710):
+//   audio: magic "MRSR", u32 size, identifier 32 bytes NUL-padded
+//          (default "default", max 31 chars), u8 channels,
+//          u32 sample rate, u16 sblocklen (samples per channel in
+//          this packet, max 1200), then f32 planar samples
+//          (all of channel 0, then channel 1, ...). Header = 47 B.
+//   MIDI:  magic "mRSR", u32 size, identifier 32 bytes, then raw
+//          MIDI event bytes. AdiStudio counts/displays received
+//          MIDI packets; it does not synthesize them into the mix.
+// There is no sequence number/timestamp/FEC in the format, so loss
+// or reordering on the LAN is audible as-is; a small jitter buffer
+// smooths burst arrival before samples enter the 48 kHz mixer.
 
-pub const REASTREAM_PORT: u16 = 58775;
+pub const REASTREAM_PORT: u16 = 58710;
+pub const REASTREAM_HEADER_LEN: usize = 47;
+pub const REASTREAM_MAX_BLOCK: usize = 1200;
+pub const REASTREAM_DEFAULT_IDENTIFIER: &str = "default";
 
-pub fn parse_reastream_packet(data: &[u8], identifier: &str) -> Option<Vec<f32>> {
-    if data.len() < 8 {
-        return None;
+/// Normalize a user identifier: empty means the DAW default
+/// ("default"); truncated to 31 chars so it always fits the
+/// 32-byte NUL-padded wire field.
+pub fn normalize_reastream_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return REASTREAM_DEFAULT_IDENTIFIER.into();
     }
-    // Observed layout: 32-byte identifier field, then u32 channels,
-    // u32 sample rate, then f32 interleaved samples. Accept also a
-    // bare identifier prefix.
-    let mut offset = 0usize;
-    if data.len() > 40 {
-        let id_field = &data[..32];
-        let id_text: String = id_field
-            .iter()
-            .take_while(|b| **b != 0)
-            .map(|b| *b as char)
-            .collect();
-        if !identifier.is_empty() && !id_text.is_empty() && id_text != identifier {
-            // identifier mismatch: not our stream (only when field is text)
-            if id_text.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-                return None;
-            }
+    trimmed.chars().take(31).collect()
+}
+
+fn reastream_identifier_field(data: &[u8]) -> String {
+    // bytes 8..40, NUL-padded
+    let field = &data[8..40];
+    let end = field.iter().position(|b| *b == 0).unwrap_or(32);
+    String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReaStreamAudioPacket {
+    pub identifier: String,
+    pub channels: u8,
+    pub sample_rate: u32,
+    /// samples per channel carried by this packet (sblocklen)
+    pub block_len: usize,
+    /// interleaved stereo f32 at `sample_rate` (first two channels;
+    /// mono duplicated). Extra channels are dropped for the stereo
+    /// mixer, which is stated in the UI.
+    pub stereo: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReaStreamDatagram {
+    Audio(ReaStreamAudioPacket),
+    Midi { identifier: String, payload: Vec<u8> },
+    /// Identifier did not match ours: another DAW stream on the LAN.
+    IgnoredIdentifier(String),
+    Invalid(String),
+}
+
+/// Parse one UDP datagram. `want_identifier` is matched exactly
+/// (after normalization); mismatches are ignored, never mixed.
+pub fn parse_reastream_datagram(data: &[u8], want_identifier: &str) -> ReaStreamDatagram {
+    let want = normalize_reastream_identifier(want_identifier);
+    if data.len() < 40 {
+        return ReaStreamDatagram::Invalid(format!(
+            "datagram too short ({} bytes)",
+            data.len()
+        ));
+    }
+    let magic = &data[0..4];
+    if magic != b"MRSR" && magic != b"mRSR" {
+        return ReaStreamDatagram::Invalid("not a ReaStream packet (bad magic)".into());
+    }
+    // u32 size: senders variously report total datagram size or the
+    // size after the size field; accept either, reject nonsense.
+    let declared = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    if declared > 65536 {
+        return ReaStreamDatagram::Invalid(format!("declared size {declared} implausible"));
+    }
+    let identifier = reastream_identifier_field(data);
+    if identifier != want {
+        return ReaStreamDatagram::IgnoredIdentifier(identifier);
+    }
+    if magic == b"mRSR" {
+        return ReaStreamDatagram::Midi {
+            identifier,
+            payload: data[40..].to_vec(),
+        };
+    }
+    if data.len() < REASTREAM_HEADER_LEN {
+        return ReaStreamDatagram::Invalid("audio header truncated".into());
+    }
+    let channels = data[40];
+    let sample_rate = u32::from_le_bytes(data[41..45].try_into().unwrap());
+    let block_len = u16::from_le_bytes(data[45..47].try_into().unwrap()) as usize;
+    if channels == 0 || channels > 32 {
+        return ReaStreamDatagram::Invalid(format!("channel count {channels} implausible"));
+    }
+    if !(8000..=192000).contains(&sample_rate) {
+        return ReaStreamDatagram::Invalid(format!("sample rate {sample_rate} implausible"));
+    }
+    if block_len == 0 || block_len > REASTREAM_MAX_BLOCK {
+        return ReaStreamDatagram::Invalid(format!(
+            "sblocklen {block_len} outside 1..={REASTREAM_MAX_BLOCK}"
+        ));
+    }
+    let need = REASTREAM_HEADER_LEN + channels as usize * block_len * 4;
+    if data.len() < need {
+        return ReaStreamDatagram::Invalid(format!(
+            "payload truncated: {} bytes, need {need}",
+            data.len()
+        ));
+    }
+    // planar f32 -> interleaved stereo (ch0, ch1 or ch0 duplicated)
+    let sample = |ch: usize, i: usize| -> f32 {
+        let off = REASTREAM_HEADER_LEN + (ch * block_len + i) * 4;
+        let v = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        if v.is_finite() {
+            v.clamp(-4.0, 4.0)
+        } else {
+            0.0
         }
-        if id_text.chars().all(|c| c.is_ascii_graphic() || c == ' ') && !id_text.is_empty() {
-            offset = 40; // 32 id + channels + rate
+    };
+    let mut stereo = Vec::with_capacity(block_len * 2);
+    for i in 0..block_len {
+        let l = sample(0, i);
+        let r = if channels > 1 { sample(1, i) } else { l };
+        stereo.push(l);
+        stereo.push(r);
+    }
+    ReaStreamDatagram::Audio(ReaStreamAudioPacket {
+        identifier,
+        channels,
+        sample_rate,
+        block_len,
+        stereo,
+    })
+}
+
+/// Build an MRSR audio datagram (own sender for tests/diagnostics;
+/// planar layout, exactly as a DAW would emit it).
+pub fn build_reastream_audio_datagram(
+    identifier: &str,
+    channels: u8,
+    sample_rate: u32,
+    planar: &[Vec<f32>],
+) -> Vec<u8> {
+    let block_len = planar.first().map(|c| c.len()).unwrap_or(0);
+    let total = REASTREAM_HEADER_LEN + channels as usize * block_len * 4;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"MRSR");
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    let id = normalize_reastream_identifier(identifier);
+    let mut field = [0u8; 32];
+    field[..id.len().min(31)].copy_from_slice(&id.as_bytes()[..id.len().min(31)]);
+    out.extend_from_slice(&field);
+    out.push(channels);
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(block_len as u16).to_le_bytes());
+    for ch in 0..channels as usize {
+        for i in 0..block_len {
+            let v = planar.get(ch).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
+            out.extend_from_slice(&v.to_le_bytes());
         }
     }
-    let payload = &data[offset..];
-    if payload.len() % 4 == 0 && payload.len() >= 8 {
-        let samples: Vec<f32> = payload
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        if samples.iter().all(|s| s.is_finite() && s.abs() <= 4.0) {
-            return Some(samples);
+    out
+}
+
+/// Small jitter buffer between bursty UDP arrival and the mixer:
+/// holds 48 kHz stereo, primes at ~40 ms, caps at 500 ms (dropping
+/// oldest) so a stalled DAW cannot build up seconds of latency.
+pub struct ReaStreamJitter {
+    queue: VecDeque<f32>,
+    primed: bool,
+}
+impl Default for ReaStreamJitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl ReaStreamJitter {
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            primed: false,
         }
     }
-    // int16 fallback
-    if payload.len() % 2 == 0 && payload.len() >= 8 {
-        return Some(
-            payload
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes(c.try_into().unwrap()) as f32 / 32768.0)
-                .collect(),
-        );
+    pub fn push_stereo_48k(&mut self, stereo: &[f32]) {
+        self.queue.extend(stereo.iter().copied());
+        let cap = 48000usize; // 500 ms stereo
+        while self.queue.len() > cap {
+            self.queue.pop_front();
+        }
+        if self.queue.len() >= 1920 * 2 {
+            self.primed = true; // >= 40 ms buffered
+        }
     }
-    None
+    pub fn buffered_frames(&self) -> usize {
+        self.queue.len() / 2
+    }
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+    /// Drain up to `frames` stereo frames once primed; before priming
+    /// (or on underrun) returns what is available / empty so the
+    /// mixer pads silence instead of repeating stale audio.
+    pub fn drain_frames(&mut self, frames: usize) -> Vec<f32> {
+        if !self.primed {
+            return Vec::new();
+        }
+        let take = self.buffered_frames().min(frames);
+        let out: Vec<f32> = self.queue.drain(..take * 2).collect();
+        if self.queue.is_empty() {
+            self.primed = false; // re-prime after a gap
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReaStreamStats {
+    pub audio_packets: u64,
+    pub midi_packets: u64,
+    pub ignored_packets: u64,
+    pub invalid_packets: u64,
+    pub last_channels: u8,
+    pub last_sample_rate: u32,
+    pub last_midi_bytes: usize,
+}
+
+/// Feed one datagram through parse + resample + jitter. This is the
+/// exact path the UDP thread uses; factored out so it is testable
+/// in-process (sandboxed CI may forbid UDP send).
+pub fn handle_reastream_datagram(
+    data: &[u8],
+    identifier: &str,
+    jitter: &mut ReaStreamJitter,
+    stats: &mut ReaStreamStats,
+) {
+    match parse_reastream_datagram(data, identifier) {
+        ReaStreamDatagram::Audio(pkt) => {
+            stats.audio_packets += 1;
+            stats.last_channels = pkt.channels;
+            stats.last_sample_rate = pkt.sample_rate;
+            let stereo48 =
+                crate::audio::resample_stereo(&pkt.stereo, pkt.sample_rate, crate::audio::SAMPLE_RATE);
+            jitter.push_stereo_48k(&stereo48);
+        }
+        ReaStreamDatagram::Midi { payload, .. } => {
+            stats.midi_packets += 1;
+            stats.last_midi_bytes = payload.len();
+        }
+        ReaStreamDatagram::IgnoredIdentifier(_) => stats.ignored_packets += 1,
+        ReaStreamDatagram::Invalid(_) => stats.invalid_packets += 1,
+    }
 }
 
 pub struct ReaStreamReceiver {
     stop: Arc<AtomicBool>,
-    pub packets: Arc<Mutex<u64>>,
+    pub stats: Arc<Mutex<ReaStreamStats>>,
     pub port: u16,
+    pub identifier: String,
 }
 impl ReaStreamReceiver {
     pub fn start(
@@ -851,46 +1087,83 @@ impl ReaStreamReceiver {
         identifier: String,
         audio: crate::audio::SharedAudio,
     ) -> Result<Self, String> {
-        let socket = std::net::UdpSocket::bind(("0.0.0.0", port))
-            .map_err(|e| format!("ReaStream UDP bind {port} failed: {e}"))?;
+        let identifier = normalize_reastream_identifier(&identifier);
+        let socket = std::net::UdpSocket::bind(("0.0.0.0", port)).map_err(|e| {
+            format!(
+                "ReaStream: could not bind UDP {port}: {e}. Another receiver (REAPER / ReaStream plug-in) may already use port {port}, or Windows Firewall is blocking AdiStudio - allow AdiStudio for UDP {port}, close the other receiver, then re-enable."
+            )
+        })?;
         socket
-            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .set_read_timeout(Some(std::time::Duration::from_millis(5)))
             .ok();
         let port = socket.local_addr().map(|a| a.port()).unwrap_or(port);
         let stop = Arc::new(AtomicBool::new(false));
-        let packets = Arc::new(Mutex::new(0u64));
+        let stats = Arc::new(Mutex::new(ReaStreamStats::default()));
         {
             let stop = stop.clone();
-            let packets = packets.clone();
+            let stats = stats.clone();
+            let identifier = identifier.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 65536];
+                let mut jitter = ReaStreamJitter::new();
+                let mut local_stats = ReaStreamStats::default();
+                let mut last_drain = std::time::Instant::now();
                 while !stop.load(Ordering::SeqCst) {
                     match socket.recv(&mut buf) {
                         Ok(n) => {
-                            if let Some(samples) = parse_reastream_packet(&buf[..n], &identifier) {
-                                // normalize to stereo
-                                let stereo: Vec<f32> = if samples.len() % 2 == 0 {
-                                    samples
-                                } else {
-                                    samples.iter().flat_map(|s| [*s, *s]).collect()
-                                };
-                                crate::audio::push_reastream_audio(&audio, &stereo);
-                                *packets.lock().unwrap() += 1;
-                            }
+                            handle_reastream_datagram(
+                                &buf[..n],
+                                &identifier,
+                                &mut jitter,
+                                &mut local_stats,
+                            );
+                            *stats.lock().unwrap() = local_stats.clone();
                         }
-                        Err(_) => continue,
+                        Err(_) => {} // timeout: fall through to pacing
+                    }
+                    // Pace jitter -> mixer at real time (10 ms ticks).
+                    let elapsed = last_drain.elapsed();
+                    if elapsed >= std::time::Duration::from_millis(10) {
+                        last_drain = std::time::Instant::now();
+                        let frames =
+                            (elapsed.as_secs_f64() * crate::audio::SAMPLE_RATE as f64) as usize;
+                        let out = jitter.drain_frames(frames.min(4800));
+                        if !out.is_empty() {
+                            crate::audio::push_reastream_audio(&audio, &out);
+                        }
                     }
                 }
             });
         }
         Ok(Self {
             stop,
-            packets,
+            stats,
             port,
+            identifier,
         })
     }
     pub fn packets(&self) -> u64 {
-        *self.packets.lock().unwrap()
+        self.stats.lock().unwrap().audio_packets
+    }
+    pub fn status_line(&self) -> String {
+        let st = self.stats.lock().unwrap();
+        if st.audio_packets == 0 && st.midi_packets == 0 {
+            format!(
+                "Listening on UDP {} for identifier '{}' - set the same identifier in your DAW (Send, not Receive). Ignored {} packet(s) with another identifier.",
+                self.port, self.identifier, st.ignored_packets
+            )
+        } else {
+            format!(
+                "Receiving '{}' on UDP {}: {} audio packet(s) ({} ch, {} Hz -> 48 kHz mix), {} MIDI packet(s) counted (not synthesized), {} ignored (other identifier).",
+                self.identifier,
+                self.port,
+                st.audio_packets,
+                st.last_channels,
+                st.last_sample_rate,
+                st.midi_packets,
+                st.ignored_packets
+            )
+        }
     }
     pub fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -1073,7 +1346,13 @@ pub fn foreground_window_title() -> String {
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct PluginManifest {
+    /// schema compatible with the reference manifest keys
+    /// (id/name/version/author/description/kind/entry), own implementation
+    #[serde(default)]
+    pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub author: String,
     #[serde(default)]
     pub version: String,
     #[serde(default)]
@@ -1103,7 +1382,11 @@ pub fn scan_plugins(dir: &std::path::Path) -> Result<Vec<PluginInfo>, String> {
         if !pdir.is_dir() {
             continue;
         }
-        let manifest_path = pdir.join("plugin.json");
+        let manifest_path = if pdir.join("plugin.json").exists() {
+            pdir.join("plugin.json")
+        } else {
+            pdir.join("manifest.json")
+        };
         let Ok(text) = std::fs::read_to_string(&manifest_path) else {
             continue;
         };
@@ -1143,7 +1426,7 @@ pub fn install_example_plugin(dir: &std::path::Path) -> Result<std::path::PathBu
     std::fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
     std::fs::write(
         pdir.join("plugin.json"),
-        r#"{"name":"Example Clock","version":"1.0.0","description":"Live clock overlay (example plugin)","entry":"overlay.html","kind":"overlay"}"#,
+        r#"{"id":"example-clock","name":"Example Clock","version":"1.0.0","author":"AdiStudio","description":"Live clock overlay (example plugin)","kind":"overlay","entry":"overlay.html"}"#,
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(
@@ -2063,6 +2346,547 @@ pub fn local_ip() -> String {
     "127.0.0.1".into()
 }
 
+
+// ================= LIVE Studio panel handoff (Stream Deck localhost) =================
+// Opens official panels (Promote / Viewer Wishes / Co-host /
+// Multi-Guest / LIVE Goal) in the user's OWN running TikTok LIVE
+// Studio via its localhost Stream Deck Socket.IO channel, so
+// eligibility/payment/guest choice stay inside the official app
+// and no session ever leaves this PC. Protocol facts from
+// dannguyen9x/tiktok-live-studio-mcp (MIT, verified against LIVE
+// Studio 1.33.2; see THIRD_PARTY_NOTICES.md): endpoint
+// ws://127.0.0.1:<process-owned-port>, path /socket.io/,
+// subprotocol streamdeck_ttls_v1, join stream_deck/join_room
+// once, state stream_deck/sync_settings, action
+// stream_deck/action_emit with one JSON string
+// {action, context, payload:{settings:{}}}, result on
+// stream_deck/<context> as JSON string {"code":0|-1}; code -1 =
+// action not available in current LIVE/account/eligibility/panel
+// state. Own minimal WebSocket + Engine.IO/Socket.IO client
+// implementation from those facts; no code copied.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioPanel {
+    Promote,
+    ViewerWishes,
+    CoHost,
+    MultiGuest,
+    LiveGoal,
+}
+impl StudioPanel {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Promote,
+            Self::ViewerWishes,
+            Self::CoHost,
+            Self::MultiGuest,
+            Self::LiveGoal,
+        ]
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Promote => "Promote / Boost panel",
+            Self::ViewerWishes => "Viewer Wishes panel",
+            Self::CoHost => "Co-host panel",
+            Self::MultiGuest => "Multi-Guest panel",
+            Self::LiveGoal => "LIVE Goal panel",
+        }
+    }
+    pub fn action_id(&self) -> &'static str {
+        match self {
+            Self::Promote => "com.tiktok.livestudio.promote",
+            Self::ViewerWishes => "com.tiktok.livestudio.viewerwishes",
+            Self::CoHost => "com.tiktok.livestudio.cohost",
+            Self::MultiGuest => "com.tiktok.livestudio.multiguest",
+            Self::LiveGoal => "com.tiktok.livestudio.livegoal",
+        }
+    }
+}
+
+/// Known fallback ports from published/installed sources; runtime
+/// process ownership takes precedence (discovery below).
+pub const STUDIO_KNOWN_PORTS: [u16; 7] = [28189, 39728, 34246, 42205, 38534, 40825, 40622];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StudioDiscovery {
+    pub running: bool,
+    pub pids: Vec<u32>,
+    pub listening_ports: Vec<u16>,
+}
+
+/// Parse the JSON emitted by the Windows discovery probe
+/// (Get-Process 'TikTok LIVE Studio' + Get-NetTCPConnection
+/// OwningProcess). Pure/offline-testable.
+pub fn parse_studio_discovery_json(text: &str) -> Result<StudioDiscovery, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(text.trim()).map_err(|e| format!("discovery probe: {e}"))?;
+    let mut pids = Vec::new();
+    match &json["processes"] {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(pid) = item["pid"].as_u64() {
+                    pids.push(pid as u32);
+                }
+            }
+        }
+        serde_json::Value::Object(_) => {
+            if let Some(pid) = json["processes"]["pid"].as_u64() {
+                pids.push(pid as u32);
+            }
+        }
+        _ => {}
+    }
+    let mut ports = Vec::new();
+    match &json["listeningPorts"] {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(port) = item.as_u64() {
+                    if port > 0 && port <= 65535 {
+                        ports.push(port as u16);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(port) = n.as_u64() {
+                if port > 0 && port <= 65535 {
+                    ports.push(port as u16);
+                }
+            }
+        }
+        _ => {}
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(StudioDiscovery {
+        running: json["running"].as_bool().unwrap_or(!pids.is_empty()),
+        pids,
+        listening_ports: ports,
+    })
+}
+
+/// Discover a running official LIVE Studio on this PC. Windows:
+/// PowerShell process + owned-listening-port probe (same facts as
+/// the MIT reference). Elsewhere / not running: honest error.
+pub fn discover_live_studio() -> Result<StudioDiscovery, String> {
+    #[cfg(windows)]
+    {
+        // Own probe script from the protocol facts: process name +
+        // listening ports owned by those pids, JSON out.
+        const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; $procs=@(Get-Process -Name 'TikTok LIVE Studio' | ForEach-Object { [pscustomobject]@{pid=$_.Id; name=$_.ProcessName} }); $pids=@($procs | ForEach-Object { $_.pid }); $ports=@(); if ($pids.Count -gt 0) { $ports=@(Get-NetTCPConnection -State Listen | Where-Object { $pids -contains $_.OwningProcess } | Select-Object -ExpandProperty LocalPort -Unique | Sort-Object) }; [pscustomobject]@{running=($procs.Count -gt 0); processes=$procs; listeningPorts=$ports} | ConvertTo-Json -Depth 4 -Compress";
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .output()
+            .map_err(|e| format!("Could not run LIVE Studio discovery probe: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if text.trim().is_empty() {
+            return Err(
+                "TikTok LIVE Studio does not appear to be running. Open the official LIVE Studio, sign in there, then try again."
+                    .into(),
+            );
+        }
+        let found = parse_studio_discovery_json(&text)?;
+        if !found.running {
+            return Err(
+                "TikTok LIVE Studio is not running. Open the official LIVE Studio, sign in there, then try again - AdiStudio only triggers its panel locally, it cannot replace it."
+                    .into(),
+            );
+        }
+        Ok(found)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(
+            "Official LIVE Studio panel handoff needs TikTok LIVE Studio running on this Windows PC; it is not available here."
+                .into(),
+        )
+    }
+}
+
+/// Candidate ports: process-owned first, known fallbacks after.
+pub fn studio_candidate_ports(discovered: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for port in discovered.iter().copied().chain(STUDIO_KNOWN_PORTS) {
+        if !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    out
+}
+
+// ----- Socket.IO / Engine.IO wire helpers (pure, testable) -----
+
+/// Encode one Socket.IO event as an Engine.IO message packet:
+/// `42["event"]` or `42["event",<json>]`.
+pub fn socketio_encode_event(event: &str, payload_json: Option<&str>) -> String {
+    match payload_json {
+        Some(payload) => format!(
+            "42[{},{}]",
+            serde_json::Value::String(event.to_owned()),
+            payload
+        ),
+        None => format!("42[{}]", serde_json::Value::String(event.to_owned())),
+    }
+}
+
+/// The action_emit envelope is ONE JSON string argument:
+/// {"action":..,"context":..,"payload":{"settings":{}}}
+pub fn studio_action_envelope_json(action_id: &str, context: &str) -> String {
+    serde_json::json!({
+        "action": action_id,
+        "context": context,
+        "payload": { "settings": {} }
+    })
+    .to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketIoPacket {
+    EngineOpen,
+    NamespaceConnected,
+    Ping,
+    Event { name: String, args: Vec<serde_json::Value> },
+    Other(String),
+}
+
+pub fn socketio_decode_packet(text: &str) -> SocketIoPacket {
+    if text.starts_with('0') {
+        return SocketIoPacket::EngineOpen;
+    }
+    if text == "2" {
+        return SocketIoPacket::Ping;
+    }
+    if let Some(rest) = text.strip_prefix("40") {
+        if rest.is_empty() || rest.starts_with('{') {
+            return SocketIoPacket::NamespaceConnected;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("42") {
+        if let Ok(serde_json::Value::Array(items)) =
+            serde_json::from_str::<serde_json::Value>(rest)
+        {
+            if let Some(name) = items.first().and_then(|v| v.as_str()) {
+                return SocketIoPacket::Event {
+                    name: name.to_owned(),
+                    args: items[1..].to_vec(),
+                };
+            }
+        }
+    }
+    SocketIoPacket::Other(text.to_owned())
+}
+
+/// Interpret an action result payload: {"code":0} accepted,
+/// {"code":-1} not available in current LIVE/account/eligibility/
+/// panel state. Payload may arrive as JSON string or object.
+pub fn parse_studio_action_result(args: &[serde_json::Value]) -> Result<(), String> {
+    let first = args.first().cloned().unwrap_or(serde_json::Value::Null);
+    let obj = match &first {
+        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text)
+            .unwrap_or(serde_json::Value::Null),
+        other => other.clone(),
+    };
+    match obj["code"].as_i64() {
+        Some(0) => Ok(()),
+        Some(-1) => Err(
+            "LIVE Studio refused the panel (code -1): the action is not available in the current LIVE, account, eligibility, or panel state. Check you are LIVE in the official Studio and eligible for this feature; AdiStudio cannot bypass that."
+                .into(),
+        ),
+        Some(code) => Err(format!("LIVE Studio returned unexpected code {code}.")),
+        None => Err(format!(
+            "LIVE Studio sent an unreadable action result: {first}"
+        )),
+    }
+}
+
+// ----- minimal WebSocket client (RFC 6455, client-masked) -----
+
+fn ws_encode_text_frame(text: &str, mask: [u8; 4]) -> Vec<u8> {
+    let payload = text.as_bytes();
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x81); // FIN + text
+    if payload.len() < 126 {
+        out.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= 65535 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    out
+}
+
+/// Decode one server frame from `buf`; returns (opcode, payload,
+/// bytes consumed) or None when more bytes are needed.
+fn ws_decode_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0f;
+    let masked = buf[1] & 0x80 != 0;
+    let mut len = (buf[1] & 0x7f) as usize;
+    let mut pos = 2usize;
+    if len == 126 {
+        if buf.len() < pos + 2 {
+            return None;
+        }
+        len = u16::from_be_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+    } else if len == 127 {
+        if buf.len() < pos + 8 {
+            return None;
+        }
+        len = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+    }
+    let mask = if masked {
+        if buf.len() < pos + 4 {
+            return None;
+        }
+        let m: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+        pos += 4;
+        Some(m)
+    } else {
+        None
+    };
+    if buf.len() < pos + len {
+        return None;
+    }
+    let mut payload = buf[pos..pos + len].to_vec();
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    Some((opcode, payload, pos + len))
+}
+
+fn pseudo_random_bytes(n: usize) -> Vec<u8> {
+    // Localhost handshake key / frame mask only; not a secret.
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e3779b97f4a7c15)
+        ^ (std::process::id() as u64).wrapping_mul(0x2545f4914f6cdd1d);
+    let mut state = seed | 1;
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect()
+}
+
+/// Trigger one parameterless panel action on a specific localhost
+/// port. Split from discovery so it is testable against a mock
+/// Socket.IO server on loopback TCP.
+pub fn trigger_studio_panel_on_port(
+    port: u16,
+    panel: StudioPanel,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+        format!("Could not connect to LIVE Studio on 127.0.0.1:{port}: {e}")
+    })?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let key = crate::platform::base64_encode(&pseudo_random_bytes(16));
+    let request = format!(
+        "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: streamdeck_ttls_v1\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("LIVE Studio handshake write failed: {e}"))?;
+    // Read HTTP upgrade response headers; keep any frame bytes that
+    // arrived in the same segment.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("LIVE Studio handshake read failed: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "Port {port} closed the connection during the Socket.IO handshake; it may not be LIVE Studio's Stream Deck channel."
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 65536 {
+            return Err("LIVE Studio handshake response too large.".into());
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    if !head.contains("101") {
+        let status = head.lines().next().unwrap_or("").to_owned();
+        return Err(format!(
+            "LIVE Studio refused the WebSocket upgrade on port {port} ({status}). The Stream Deck channel may be busy or the Studio version changed."
+        ));
+    }
+    buf.drain(..header_end);
+
+    let mask = |stream: &mut std::net::TcpStream, text: &str| -> Result<(), String> {
+        let m: [u8; 4] = pseudo_random_bytes(4).try_into().unwrap();
+        stream
+            .write_all(&ws_encode_text_frame(text, m))
+            .map_err(|e| format!("LIVE Studio send failed: {e}"))
+    };
+
+    let context = format!(
+        "adistudio_{}",
+        pseudo_random_bytes(8)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let result_event = format!("stream_deck/{context}");
+    let deadline = std::time::Instant::now() + timeout;
+    let mut joined = false;
+    let mut action_sent = false;
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "Timed out waiting for LIVE Studio to acknowledge the {} (port {port}). The panel may still have opened; check LIVE Studio. AdiStudio did not retry.",
+                panel.label()
+            ));
+        }
+        // Drain complete frames already buffered.
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            if let Some((opcode, payload, consumed)) = ws_decode_frame(&buf) {
+                buf.drain(..consumed);
+                progressed = true;
+                match opcode {
+                    0x1 | 0x2 => {
+                        let text = String::from_utf8_lossy(&payload).to_string();
+                        match socketio_decode_packet(&text) {
+                            SocketIoPacket::EngineOpen => {
+                                mask(&mut stream, "40")?; // connect namespace /
+                            }
+                            SocketIoPacket::Ping => {
+                                mask(&mut stream, "3")?; // pong
+                            }
+                            SocketIoPacket::NamespaceConnected => {
+                                if !joined {
+                                    joined = true;
+                                    mask(
+                                        &mut stream,
+                                        &socketio_encode_event("stream_deck/join_room", None),
+                                    )?;
+                                    let envelope = studio_action_envelope_json(
+                                        panel.action_id(),
+                                        &context,
+                                    );
+                                    let arg =
+                                        serde_json::Value::String(envelope).to_string();
+                                    mask(
+                                        &mut stream,
+                                        &socketio_encode_event(
+                                            "stream_deck/action_emit",
+                                            Some(&arg),
+                                        ),
+                                    )?;
+                                    action_sent = true;
+                                }
+                            }
+                            SocketIoPacket::Event { name, args } => {
+                                if name == result_event {
+                                    parse_studio_action_result(&args)?;
+                                    return Ok(format!(
+                                        "{} opened in official LIVE Studio (127.0.0.1:{port}). Continue there - eligibility/payment/guest choice stay in the official app.",
+                                        panel.label()
+                                    ));
+                                }
+                            }
+                            SocketIoPacket::Other(_) => {}
+                        }
+                    }
+                    0x9 => {
+                        // WS ping -> pong frame
+                        let m: [u8; 4] = pseudo_random_bytes(4).try_into().unwrap();
+                        let mut frame = vec![0x8a, 0x80 | (payload.len().min(125) as u8)];
+                        frame.extend_from_slice(&m);
+                        for (i, b) in payload.iter().take(125).enumerate() {
+                            frame.push(b ^ m[i % 4]);
+                        }
+                        let _ = stream.write_all(&frame);
+                    }
+                    0x8 => {
+                        return Err(
+                            "LIVE Studio closed the Stream Deck connection before acknowledging the panel."
+                                .into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                return Err(if action_sent {
+                    "LIVE Studio closed the connection after the panel action was sent; check whether the panel opened there.".into()
+                } else {
+                    "LIVE Studio closed the Stream Deck connection before the panel action could be sent.".into()
+                });
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("LIVE Studio connection failed: {e}")),
+        }
+    }
+}
+
+/// Full handoff: discover running LIVE Studio, then trigger the
+/// panel on its process-owned port (known fallbacks after).
+pub fn open_studio_panel(panel: StudioPanel) -> Result<String, String> {
+    let found = discover_live_studio()?;
+    let mut last_err = String::new();
+    for port in studio_candidate_ports(&found.listening_ports) {
+        match trigger_studio_panel_on_port(
+            port,
+            panel,
+            std::time::Duration::from_millis(2500),
+        ) {
+            Ok(msg) => return Ok(msg),
+            Err(e) => {
+                // A definitive eligibility refusal (code -1) is the
+                // answer; do not spray other ports after it.
+                if e.contains("code -1") {
+                    return Err(e);
+                }
+                last_err = e;
+            }
+        }
+    }
+    Err(format!(
+        "LIVE Studio is running (pid {}) but its Stream Deck channel did not accept the {} on any candidate port. Last error: {last_err}",
+        found
+            .pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+        panel.label()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2164,17 +2988,132 @@ mod tests {
     }
 
     #[test]
-    fn reastream_packet_parse() {
-        let mut pkt = vec![0u8; 40];
-        pkt[..7].copy_from_slice(b"ADI-DAW");
-        pkt[32..36].copy_from_slice(&2u32.to_le_bytes());
-        pkt[36..40].copy_from_slice(&48000u32.to_le_bytes());
-        for s in [0.5f32, -0.5, 0.25, -0.25] {
-            pkt.extend_from_slice(&s.to_le_bytes());
+    fn reastream_header_parse_planar_and_identifier() {
+        // stereo planar: L block then R block, 44.1 kHz DAW rate
+        let pkt = build_reastream_audio_datagram(
+            "default",
+            2,
+            44100,
+            &[vec![0.5, 0.25], vec![-0.5, -0.25]],
+        );
+        assert_eq!(&pkt[0..4], b"MRSR");
+        assert_eq!(pkt.len(), REASTREAM_HEADER_LEN + 16);
+        match parse_reastream_datagram(&pkt, "default") {
+            ReaStreamDatagram::Audio(p) => {
+                assert_eq!(p.channels, 2);
+                assert_eq!(p.sample_rate, 44100);
+                assert_eq!(p.block_len, 2);
+                // planar de-interleaved to stereo L,R,L,R
+                assert_eq!(p.stereo, vec![0.5, -0.5, 0.25, -0.25]);
+            }
+            other => panic!("expected audio, got {other:?}"),
         }
-        let got = parse_reastream_packet(&pkt, "ADI-DAW").unwrap();
-        assert_eq!(got, vec![0.5, -0.5, 0.25, -0.25]);
-        assert!(parse_reastream_packet(&pkt, "OTHER").is_none());
+        // identifier mismatch ignored, empty identifier = "default"
+        assert!(matches!(
+            parse_reastream_datagram(&pkt, "OTHER"),
+            ReaStreamDatagram::IgnoredIdentifier(_)
+        ));
+        assert!(matches!(
+            parse_reastream_datagram(&pkt, ""),
+            ReaStreamDatagram::Audio(_)
+        ));
+        assert_eq!(normalize_reastream_identifier(""), "default");
+        assert_eq!(normalize_reastream_identifier(&"x".repeat(40)).len(), 31);
+        // mono duplicated; bad magic / truncated / oversize block invalid
+        let mono = build_reastream_audio_datagram("ADI", 1, 48000, &[vec![0.5, 0.5]]);
+        match parse_reastream_datagram(&mono, "ADI") {
+            ReaStreamDatagram::Audio(p) => assert_eq!(p.stereo, vec![0.5, 0.5, 0.5, 0.5]),
+            other => panic!("mono: {other:?}"),
+        }
+        assert!(matches!(
+            parse_reastream_datagram(b"XXXX....", "default"),
+            ReaStreamDatagram::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_reastream_datagram(&pkt[..50], "default"),
+            ReaStreamDatagram::Invalid(_)
+        ));
+        let mut big = pkt.clone();
+        big[45..47].copy_from_slice(&1201u16.to_le_bytes());
+        assert!(matches!(
+            parse_reastream_datagram(&big, "default"),
+            ReaStreamDatagram::Invalid(_)
+        ));
+        // MIDI mRSR: counted, identifier-checked
+        let mut midi = Vec::new();
+        midi.extend_from_slice(b"mRSR");
+        midi.extend_from_slice(&43u32.to_le_bytes());
+        let mut field = [0u8; 32];
+        field[..7].copy_from_slice(b"default");
+        midi.extend_from_slice(&field);
+        midi.extend_from_slice(&[0x90, 60, 100]);
+        assert!(matches!(
+            parse_reastream_datagram(&midi, "default"),
+            ReaStreamDatagram::Midi { .. }
+        ));
+        assert!(matches!(
+            parse_reastream_datagram(&midi, "OTHER"),
+            ReaStreamDatagram::IgnoredIdentifier(_)
+        ));
+    }
+
+    #[test]
+    fn reastream_datagrams_into_mixer_via_jitter() {
+        // Same path the UDP thread runs (handle -> jitter -> mixer
+        // channel), fed with self-built MRSR datagrams: matching
+        // identifier in split blocks reaches the mix at 48 kHz,
+        // mismatched identifier does not.
+        let audio = crate::audio::new_shared();
+        let mut jitter = ReaStreamJitter::new();
+        let mut stats = ReaStreamStats::default();
+        // wrong identifier first: ignored
+        let wrong = build_reastream_audio_datagram(
+            "OTHER",
+            2,
+            48000,
+            &[vec![0.9; 1200], vec![0.9; 1200]],
+        );
+        handle_reastream_datagram(&wrong, "default", &mut jitter, &mut stats);
+        assert_eq!(stats.ignored_packets, 1);
+        assert_eq!(jitter.buffered_frames(), 0);
+        // matching stereo blocks (split, DAW block size 1200 max),
+        // 44.1 kHz source resampled to mixer 48 kHz
+        for _ in 0..4 {
+            let pkt = build_reastream_audio_datagram(
+                "default",
+                2,
+                44100,
+                &[vec![0.5; 1200], vec![0.25; 1200]],
+            );
+            handle_reastream_datagram(&pkt, "default", &mut jitter, &mut stats);
+        }
+        assert_eq!(stats.audio_packets, 4);
+        assert!(jitter.is_primed());
+        let out = jitter.drain_frames(4800);
+        assert!(out.len() >= 4800, "drained {}", out.len());
+        crate::audio::push_reastream_audio(&audio, &out);
+        let peak = audio.lock().unwrap().reastream.peak;
+        assert!(peak > 0.4, "peak into mixer channel {peak}");
+        let mixed = crate::audio::drain_mixed(&audio, 480, 1.0, true, 1.0, true);
+        let mix_peak = mixed.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(mix_peak > 0.4, "peak in final mix {mix_peak}");
+        // L/R preserved (planar, not interleaved-garbled)
+        assert!((mixed[0] - 0.5).abs() < 0.05, "L {}", mixed[0]);
+        assert!((mixed[1] - 0.25).abs() < 0.05, "R {}", mixed[1]);
+    }
+
+    #[test]
+    fn reastream_bind_error_is_honest() {
+        let audio = crate::audio::new_shared();
+        let rx = ReaStreamReceiver::start(0, "default".into(), audio.clone()).unwrap();
+        let port = rx.port;
+        assert!(rx.status_line().contains("Listening"));
+        // second bind on the same port must fail with guidance
+        let err = ReaStreamReceiver::start(port, "default".into(), audio)
+            .err()
+            .expect("second bind must fail");
+        assert!(err.contains("Firewall"), "{err}");
+        rx.stop();
     }
 
     #[test]
@@ -2233,21 +3172,19 @@ mod tests {
     #[ignore = "sandbox blocks UDP send (EPERM); run on a normal machine"]
     fn reastream_udp_loopback_into_mixer() {
         let audio = crate::audio::new_shared();
-        let rx = ReaStreamReceiver::start(0, "TEST".into(), audio.clone()).unwrap();
+        let rx = ReaStreamReceiver::start(0, "default".into(), audio.clone()).unwrap();
         let port = rx.port;
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut pkt = Vec::new();
-        let mut id = [0u8; 32];
-        id[..4].copy_from_slice(b"TEST");
-        pkt.extend_from_slice(&id);
-        pkt.extend_from_slice(&2u32.to_le_bytes());
-        pkt.extend_from_slice(&48000u32.to_le_bytes());
-        for _ in 0..480 {
-            pkt.extend_from_slice(&0.5f32.to_le_bytes());
-            pkt.extend_from_slice(&0.5f32.to_le_bytes());
+        for _ in 0..8 {
+            let pkt = build_reastream_audio_datagram(
+                "default",
+                2,
+                48000,
+                &[vec![0.5; 480], vec![0.5; 480]],
+            );
+            sock.send_to(&pkt, ("127.0.0.1", port)).unwrap();
         }
-        sock.send_to(&pkt, ("127.0.0.1", port)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(600));
         assert!(rx.packets() >= 1);
         let peak = audio.lock().unwrap().reastream.peak;
         assert!(peak > 0.4, "peak {peak}");
@@ -2276,5 +3213,260 @@ mod tests {
         }
         assert!(validate_youtube_key("abcd-efgh-ijkl-mnop").is_ok());
         assert!(validate_youtube_key("short").is_err());
+    }
+}
+
+#[cfg(test)]
+mod loudness_tests {
+    use super::*;
+    #[test]
+    fn auto_makeup_raises_quiet_signal_toward_target() {
+        let mut cfg = ProAudio::default();
+        cfg.enabled = true;
+        cfg.auto_makeup_enabled = true;
+        cfg.gate_threshold_db = -80.0;
+        cfg.comp_threshold_db = 0.0;
+        cfg.comp_makeup_db = 0.0;
+        let mut chain = ProChain::new(cfg);
+        // quiet -34 dB RMS-ish sine, stereo interleaved
+        let mut last_rms = 0.0f32;
+        for _ in 0..200 {
+            let mut pcm: Vec<f32> = (0..960).map(|i| 0.02 * ((i as f32) * 0.1).sin()).collect();
+            chain.process_mic(&mut pcm);
+            last_rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+        }
+        assert!(last_rms > 0.08, "makeup should raise level, rms={last_rms}");
+        assert!(last_rms < 0.6, "makeup must stay bounded, rms={last_rms}");
+    }
+
+    #[test]
+    fn studio_panel_wire_encode_decode() {
+        assert_eq!(StudioPanel::Promote.action_id(), "com.tiktok.livestudio.promote");
+        assert_eq!(StudioPanel::ViewerWishes.action_id(), "com.tiktok.livestudio.viewerwishes");
+        assert_eq!(StudioPanel::CoHost.action_id(), "com.tiktok.livestudio.cohost");
+        assert_eq!(StudioPanel::MultiGuest.action_id(), "com.tiktok.livestudio.multiguest");
+        assert_eq!(StudioPanel::LiveGoal.action_id(), "com.tiktok.livestudio.livegoal");
+        assert_eq!(
+            socketio_encode_event("stream_deck/join_room", None),
+            "42[\"stream_deck/join_room\"]"
+        );
+        let envelope = studio_action_envelope_json(StudioPanel::Promote.action_id(), "ctx1");
+        let arg = serde_json::Value::String(envelope.clone()).to_string();
+        let wire = socketio_encode_event("stream_deck/action_emit", Some(&arg));
+        match socketio_decode_packet(&wire) {
+            SocketIoPacket::Event { name, args } => {
+                assert_eq!(name, "stream_deck/action_emit");
+                // one JSON-string argument, parameterless settings
+                let inner: serde_json::Value =
+                    serde_json::from_str(args[0].as_str().unwrap()).unwrap();
+                assert_eq!(inner["action"], "com.tiktok.livestudio.promote");
+                assert_eq!(inner["context"], "ctx1");
+                assert_eq!(inner["payload"]["settings"], serde_json::json!({}));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(socketio_decode_packet("0{\"sid\":\"x\"}"), SocketIoPacket::EngineOpen);
+        assert_eq!(socketio_decode_packet("40{\"sid\":\"x\"}"), SocketIoPacket::NamespaceConnected);
+        assert_eq!(socketio_decode_packet("2"), SocketIoPacket::Ping);
+        // result codes: 0 ok, -1 honest eligibility refusal
+        assert!(parse_studio_action_result(&[serde_json::json!("{\"code\":0}")]).is_ok());
+        let err = parse_studio_action_result(&[serde_json::json!("{\"code\":-1}")]).unwrap_err();
+        assert!(err.contains("code -1") && err.contains("eligibility"));
+        // discovery parse + candidate order (owned first)
+        let found = parse_studio_discovery_json(
+            "{\"running\":true,\"processes\":[{\"pid\":42}],\"listeningPorts\":[39728]}",
+        )
+        .unwrap();
+        assert!(found.running && found.pids == vec![42]);
+        let cands = studio_candidate_ports(&found.listening_ports);
+        assert_eq!(cands[0], 39728);
+        assert_eq!(cands.iter().filter(|p| **p == 39728).count(), 1);
+        // no Studio here: honest error, never fake success
+        #[cfg(not(windows))]
+        {
+            let err = discover_live_studio().unwrap_err();
+            assert!(err.contains("LIVE Studio"), "{err}");
+            assert!(open_studio_panel(StudioPanel::Promote).is_err());
+        }
+    }
+
+    #[test]
+    fn studio_panel_mock_socketio_loopback() {
+        // Mock LIVE Studio Stream Deck channel on loopback TCP:
+        // HTTP upgrade -> engine open -> namespace -> expects
+        // join_room + action_emit -> replies result code by port
+        // behaviour encoded in a shared flag.
+        use std::io::{Read, Write};
+        fn run_mock(result_code: i64) -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // read upgrade request
+                loop {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                assert!(req.contains("streamdeck_ttls_v1"), "{req}");
+                assert!(req.contains("/socket.io/?EIO=4&transport=websocket"));
+                buf.clear();
+                stream
+                    .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock\r\nSec-WebSocket-Protocol: streamdeck_ttls_v1\r\n\r\n")
+                    .unwrap();
+                let send_text = |stream: &mut std::net::TcpStream, text: &str| {
+                    // server frame: unmasked
+                    let payload = text.as_bytes();
+                    let mut frame = vec![0x81u8];
+                    if payload.len() < 126 {
+                        frame.push(payload.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(payload);
+                    stream.write_all(&frame).unwrap();
+                };
+                send_text(&mut stream, "0{\"sid\":\"mock\",\"pingInterval\":25000}");
+                let mut context = String::new();
+                let mut joined = false;
+                loop {
+                    if let Some((opcode, payload, consumed)) = ws_decode_frame(&buf) {
+                        buf.drain(..consumed);
+                        if opcode != 0x1 {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&payload).to_string();
+                        if text == "40" {
+                            send_text(&mut stream, "40{\"sid\":\"mock\"}");
+                        } else if text.contains("join_room") {
+                            joined = true;
+                        } else if text.contains("action_emit") {
+                            assert!(joined, "join_room must come first");
+                            match socketio_decode_packet(&text) {
+                                SocketIoPacket::Event { args, .. } => {
+                                    let inner: serde_json::Value =
+                                        serde_json::from_str(args[0].as_str().unwrap()).unwrap();
+                                    assert_eq!(
+                                        inner["action"],
+                                        "com.tiktok.livestudio.viewerwishes"
+                                    );
+                                    context = inner["context"].as_str().unwrap().to_owned();
+                                }
+                                other => panic!("{other:?}"),
+                            }
+                            let result = format!(
+                                "42[\"stream_deck/{context}\",\"{{\\\"code\\\":{result_code}}}\"]"
+                            );
+                            send_text(&mut stream, &result);
+                            return;
+                        }
+                        continue;
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            });
+            port
+        }
+        let ok_port = run_mock(0);
+        let msg = trigger_studio_panel_on_port(
+            ok_port,
+            StudioPanel::ViewerWishes,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(msg.contains("Viewer Wishes"), "{msg}");
+        // eligibility refusal from Studio surfaces honestly
+        let refuse_port = run_mock(-1);
+        let err = trigger_studio_panel_on_port(
+            refuse_port,
+            StudioPanel::ViewerWishes,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("code -1"), "{err}");
+        // nothing listening: honest connect error
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert!(trigger_studio_panel_on_port(
+            dead_port,
+            StudioPanel::Promote,
+            std::time::Duration::from_millis(500),
+        )
+        .is_err());
+    }
+}
+
+// ================= Bindable hotkeys (24 actions) =================
+pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
+    ("toggle_stream", "Ctrl+Shift+L"),
+    ("toggle_record", "Ctrl+R"),
+    ("toggle_replay_buffer", ""),
+    ("save_replay_clip", ""),
+    ("toggle_studio_mode", ""),
+    ("studio_transition", ""),
+    ("toggle_eco_mode", ""),
+    ("toggle_preview", ""),
+    ("toggle_mute_mic", ""),
+    ("toggle_mute_desktop", ""),
+    ("fill_source", ""),
+    ("toggle_source_visible", ""),
+    ("toggle_source_lock", ""),
+    ("duplicate_source", "Ctrl+D"),
+    ("remove_source", "Delete"),
+    ("rename_scene", ""),
+    ("undo", "Ctrl+Z"),
+    ("redo", "Ctrl+Y"),
+    ("toggle_live_feed_popout_lock", "Ctrl+Shift+K"),
+    ("counter_increment", ""),
+    ("counter_decrement", ""),
+    ("counter_reset", ""),
+    ("timer_toggle", ""),
+    ("soundboard_stop_all", ""),
+];
+pub fn default_hotkey_map() -> std::collections::HashMap<String, String> {
+    HOTKEY_ACTIONS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+/// Parse "Ctrl+Shift+L" -> (ctrl, alt, shift, key-name). Empty = unbound.
+pub fn parse_hotkey(s: &str) -> Option<(bool, bool, bool, String)> {
+    let s = s.trim();
+    if s.is_empty() { return None; }
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    let mut key = String::new();
+    for part in s.split('+') {
+        match part.trim().to_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            other => key = other.to_uppercase(),
+        }
+    }
+    if key.is_empty() { None } else { Some((ctrl, alt, shift, key)) }
+}
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+    #[test]
+    fn twenty_four_actions_and_parse() {
+        assert_eq!(HOTKEY_ACTIONS.len(), 24);
+        assert_eq!(default_hotkey_map().len(), 24);
+        assert_eq!(parse_hotkey("Ctrl+Shift+L"), Some((true, false, true, "L".into())));
+        assert_eq!(parse_hotkey("Delete"), Some((false, false, false, "DELETE".into())));
+        assert_eq!(parse_hotkey(""), None);
     }
 }

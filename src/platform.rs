@@ -1863,6 +1863,409 @@ pub fn update_broadcast_metadata(
     parse_broadcast_update_json(&resp.json()?)
 }
 
+
+// ----- LIVE Goal (official goal bar) + mid-live title (1.0.4) -----
+// Endpoint/payload FACTS from clean-license references (see
+// RESEARCH_104_PLATFORM.md + THIRD_PARTY_NOTICES.md):
+// * HadesVks/Projecto-9x (MIT): webcast/goal/commit/ (status=2
+//   active, status=4 cancel, max 3 subgoals {id,type,target},
+//   description <=80 chars; >3 subgoals rejected status_code
+//   10014), webcast/goal/pin/ {room_id, goal_id, sub_goal_id,
+//   type}, webcast/goal/get/ ?type=1&goal_scene=1&room_id=..
+//   Response: data.goal / data.ongoing_goal {id_str, description,
+//   sub_goals[{id_str, pin_info{pin_ready_time}}]}.
+//   Only payload facts were taken; none of that repo's
+//   multi-account/stealth code or behaviour is used here.
+// * PedroZamecki/streamerz (MIT): POST webcast/room/update_room/
+//   JSON {title, room_id} changes the title (author notes live
+//   acceptance was still unverified on a real broadcast).
+// AdiStudio sends these unsigned with the user's OWN session +
+// msToken from that session only (no signer, no third party).
+// The platform may refuse (signing/eligibility/region); refusals
+// are surfaced verbatim, never faked. Unofficial: account risk.
+
+pub const LIVE_GOAL_STATUS_ACTIVE: i64 = 2;
+pub const LIVE_GOAL_STATUS_CANCEL: i64 = 4;
+pub const LIVE_GOAL_MAX_SUBGOALS: usize = 3;
+pub const LIVE_GOAL_DESCRIPTION_MAX: usize = 80;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveGoalSubgoal {
+    /// gift id the subgoal tracks
+    pub gift_id: u64,
+    /// subgoal type (1 = gift, as used by the reference payload)
+    pub kind: i64,
+    pub target: u64,
+}
+impl LiveGoalSubgoal {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.gift_id == 0 {
+            return Err("LIVE Goal subgoal needs a gift id (pick a gift first).".into());
+        }
+        if self.target == 0 || self.target > 999_999 {
+            return Err("LIVE Goal target must be between 1 and 999999.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveGoalState {
+    pub goal_id: String,
+    pub description: String,
+    pub status: i64,
+    /// (sub_goal_id, gift_id, target, current) as reported, best effort
+    pub subgoals: Vec<(String, u64, u64, u64)>,
+    pub pinned_sub_goal_id: String,
+}
+impl LiveGoalState {
+    pub fn summary(&self) -> String {
+        if self.goal_id.is_empty() {
+            return "No active LIVE Goal reported by the platform.".into();
+        }
+        let subs = self
+            .subgoals
+            .iter()
+            .map(|(id, gift, target, current)| {
+                format!("sub {id}: gift {gift} {current}/{target}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "LIVE Goal {} (status {}): {}{}",
+            self.goal_id,
+            self.status,
+            self.description,
+            if subs.is_empty() {
+                String::new()
+            } else {
+                format!(" [{subs}]")
+            }
+        )
+    }
+}
+
+fn numeric_id(value: &serde_json::Value) -> String {
+    value
+        .as_str()
+        .map(|s| s.to_owned())
+        .or_else(|| value.as_i64().map(|n| n.to_string()))
+        .or_else(|| value.as_u64().map(|n| n.to_string()))
+        .unwrap_or_default()
+}
+
+/// Pure payload builder for goal/commit (offline-testable).
+pub fn live_goal_commit_payload(
+    room_id: &str,
+    description: &str,
+    subgoals: &[LiveGoalSubgoal],
+    status: i64,
+    goal_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let room: u64 = room_id
+        .trim()
+        .parse()
+        .map_err(|_| "No live room yet. Go LIVE / Connect Live Feed first.".to_string())?;
+    if room == 0 {
+        return Err("No live room yet. Go LIVE / Connect Live Feed first.".into());
+    }
+    if status != LIVE_GOAL_STATUS_ACTIVE && status != LIVE_GOAL_STATUS_CANCEL {
+        return Err(format!("Unsupported LIVE Goal status {status} (2=active, 4=cancel)."));
+    }
+    if subgoals.len() > LIVE_GOAL_MAX_SUBGOALS {
+        return Err(format!(
+            "LIVE Goal allows at most {LIVE_GOAL_MAX_SUBGOALS} subgoals; the platform rejects more (status_code 10014)."
+        ));
+    }
+    if status == LIVE_GOAL_STATUS_ACTIVE && subgoals.is_empty() {
+        return Err("Add at least one subgoal (gift + target) for the LIVE Goal.".into());
+    }
+    for sg in subgoals {
+        sg.validate()?;
+    }
+    let description: String = description
+        .trim()
+        .chars()
+        .take(LIVE_GOAL_DESCRIPTION_MAX)
+        .collect();
+    let mut payload = serde_json::json!({
+        "room_id": room,
+        "room_id_str": room.to_string(),
+        "type": 1,
+        "status": status,
+        "description": description,
+    });
+    if let Some(gid) = goal_id.filter(|g| !g.trim().is_empty()) {
+        let gid_num: u64 = gid
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid LIVE Goal id.".to_string())?;
+        payload["goal_id"] = serde_json::json!(gid_num);
+        payload["goal_id_str"] = serde_json::json!(gid_num.to_string());
+    }
+    if !subgoals.is_empty() {
+        payload["subgoals"] = serde_json::Value::Array(
+            subgoals
+                .iter()
+                .map(|sg| {
+                    serde_json::json!({
+                        "id": sg.gift_id,
+                        "type": sg.kind,
+                        "target": sg.target,
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(payload)
+}
+
+/// Pure payload builder for goal/pin (offline-testable).
+pub fn live_goal_pin_payload(
+    room_id: &str,
+    goal_id: &str,
+    sub_goal_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let room: u64 = room_id
+        .trim()
+        .parse()
+        .map_err(|_| "No live room yet. Go LIVE / Connect Live Feed first.".to_string())?;
+    let goal: u64 = goal_id
+        .trim()
+        .parse()
+        .map_err(|_| "No LIVE Goal id yet. Create or refresh the goal first.".to_string())?;
+    let mut payload = serde_json::json!({
+        "room_id": room,
+        "room_id_str": room.to_string(),
+        "goal_id": goal,
+        "goal_id_str": goal.to_string(),
+        "type": 1,
+    });
+    if let Some(sg) = sub_goal_id.filter(|g| !g.trim().is_empty()) {
+        let sg_num: u64 = sg
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid sub-goal id.".to_string())?;
+        payload["sub_goal_id"] = serde_json::json!(sg_num);
+        payload["sub_goal_id_str"] = serde_json::json!(sg_num.to_string());
+    }
+    Ok(payload)
+}
+
+/// Pure parser for goal/get + goal/commit responses (offline-testable).
+pub fn parse_live_goal_json(json: &serde_json::Value) -> Result<LiveGoalState, String> {
+    let code = json["status_code"].as_i64().unwrap_or(-1);
+    if code != 0 {
+        let msg = json["data"]["message"]
+            .as_str()
+            .or_else(|| json["data"]["prompts"].as_str())
+            .or_else(|| json["message"].as_str())
+            .unwrap_or("unknown");
+        return Err(format!(
+            "LIVE Goal refused by platform (status_code={code}): {msg}"
+        ));
+    }
+    let data = &json["data"];
+    let goal = if data["ongoing_goal"].is_object() {
+        &data["ongoing_goal"]
+    } else if data["goal"].is_object() {
+        &data["goal"]
+    } else {
+        data
+    };
+    let mut state = LiveGoalState {
+        goal_id: numeric_id(&goal["id_str"]).if_empty_then(|| numeric_id(&goal["id"])),
+        description: goal["description"].as_str().unwrap_or("").to_owned(),
+        status: goal["status"].as_i64().unwrap_or(0),
+        ..Default::default()
+    };
+    if let Some(subs) = goal["sub_goals"].as_array().or_else(|| goal["subgoals"].as_array()) {
+        for item in subs {
+            let sub_id = numeric_id(&item["id_str"]).if_empty_then(|| numeric_id(&item["id"]));
+            let gift_id = item["gift_id"]
+                .as_u64()
+                .or_else(|| item["id"].as_u64())
+                .unwrap_or(0);
+            let target = item["target"].as_u64().unwrap_or(0);
+            let current = item["current"]
+                .as_u64()
+                .or_else(|| item["count"].as_u64())
+                .or_else(|| item["progress"].as_u64())
+                .unwrap_or(0);
+            if item["pin_info"]["is_pinned"].as_bool() == Some(true) {
+                state.pinned_sub_goal_id = sub_id.clone();
+            }
+            state.subgoals.push((sub_id, gift_id, target, current));
+        }
+    }
+    Ok(state)
+}
+
+trait IfEmptyThen {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String;
+}
+impl IfEmptyThen for String {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String {
+        if self.is_empty() {
+            f()
+        } else {
+            self
+        }
+    }
+}
+
+fn goal_post(
+    session: &Session,
+    path: &str,
+    payload: &serde_json::Value,
+    what: &str,
+) -> Result<LiveGoalState, String> {
+    let mut headers = auth_headers(session);
+    headers.push(("Content-Type".into(), "application/json".into()));
+    let full = prepare_platform_path(
+        session,
+        &format!("{path}?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en"),
+    );
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let resp = https_request("POST", "webcast.tiktok.com", &full, &headers, Some(&body))?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, what));
+    }
+    parse_live_goal_json(&resp.json()?)
+}
+
+/// Create/activate (status=2) or cancel (status=4) the official
+/// LIVE Goal for the user's own live room. Unofficial; refusal
+/// (signing/eligibility/region) is returned honestly.
+pub fn commit_live_goal(
+    session: &Session,
+    room_id: &str,
+    description: &str,
+    subgoals: &[LiveGoalSubgoal],
+    status: i64,
+    goal_id: Option<&str>,
+) -> Result<LiveGoalState, String> {
+    let payload = live_goal_commit_payload(room_id, description, subgoals, status, goal_id)?;
+    goal_post(session, "/webcast/goal/commit/", &payload, "LIVE Goal update")
+}
+
+pub fn pin_live_goal(
+    session: &Session,
+    room_id: &str,
+    goal_id: &str,
+    sub_goal_id: Option<&str>,
+) -> Result<LiveGoalState, String> {
+    let payload = live_goal_pin_payload(room_id, goal_id, sub_goal_id)?;
+    goal_post(session, "/webcast/goal/pin/", &payload, "LIVE Goal pin")
+}
+
+pub fn fetch_live_goal(session: &Session, room_id: &str) -> Result<LiveGoalState, String> {
+    let room = room_id.trim();
+    if room.is_empty() {
+        return Err("No live room yet. Go LIVE / Connect Live Feed first.".into());
+    }
+    let path = prepare_platform_path(
+        session,
+        &format!(
+            "/webcast/goal/get/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en&type=1&goal_scene=1&room_id={}",
+            url_encode(room)
+        ),
+    );
+    let resp = https_request(
+        "GET",
+        "webcast.tiktok.com",
+        &path,
+        &auth_headers(session),
+        None,
+    )?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, "Reading LIVE Goal"));
+    }
+    parse_live_goal_json(&resp.json()?)
+}
+
+/// Pure payload builder for room/update_room (offline-testable).
+pub fn update_room_title_payload(room_id: &str, title: &str) -> Result<serde_json::Value, String> {
+    let room = room_id.trim();
+    if room.is_empty() {
+        return Err("No live room yet. Go LIVE / Connect Live Feed first.".into());
+    }
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Broadcast title must not be empty.".into());
+    }
+    if title.chars().count() > BROADCAST_TITLE_MAX_CHARS {
+        return Err(format!(
+            "Broadcast title is {} characters; TikTok LIVE titles allow up to {BROADCAST_TITLE_MAX_CHARS}.",
+            title.chars().count()
+        ));
+    }
+    // room_id as number when numeric (streamerz fact), else string.
+    let room_value = match room.parse::<u64>() {
+        Ok(n) => serde_json::json!(n),
+        Err(_) => serde_json::json!(room),
+    };
+    Ok(serde_json::json!({ "title": title, "room_id": room_value }))
+}
+
+/// Pure parser for an update_room response (offline-testable).
+pub fn parse_update_room_json(json: &serde_json::Value) -> Result<String, String> {
+    let code = json["status_code"].as_i64().unwrap_or(-1);
+    if code == 0 {
+        Ok("Title updated on the platform (update_room accepted).".into())
+    } else {
+        let msg = json["data"]["message"]
+            .as_str()
+            .or_else(|| json["message"].as_str())
+            .unwrap_or("unknown");
+        Err(format!(
+            "Mid-live title update refused by platform (status_code={code}): {msg}. Title may only be changeable before LIVE or in the official app; nothing was faked."
+        ))
+    }
+}
+
+/// Mid-live title update, first path: POST webcast/room/update_room/
+/// {title, room_id} (streamerz MIT fact; live acceptance still
+/// unverified until tested on the user's own LIVE). On success the
+/// new title is verified via room/info when readable. Category /
+/// topic have no such endpoint and are not claimed.
+pub fn update_room_title_mid_live(
+    session: &Session,
+    room_id: &str,
+    title: &str,
+) -> Result<String, String> {
+    let payload = update_room_title_payload(room_id, title)?;
+    let mut headers = auth_headers(session);
+    headers.push(("Content-Type".into(), "application/json".into()));
+    let path = prepare_platform_path(
+        session,
+        "/webcast/room/update_room/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en",
+    );
+    let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let resp = https_request("POST", "webcast.tiktok.com", &path, &headers, Some(&body))?;
+    if let Some(req) = classify_signing_error(resp.status, &resp.text()) {
+        return Err(signing_error_message(req, "Mid-live title update"));
+    }
+    let msg = parse_update_room_json(&resp.json()?)?;
+    // Verify via room/info when possible; a read failure does not
+    // undo the accepted update, it is reported alongside.
+    match fetch_broadcast_metadata(session, room_id) {
+        Ok(meta) if !meta.title.is_empty() => Ok(format!(
+            "{msg} Verified title now reads: \"{}\"",
+            meta.title
+        )),
+        Ok(_) => Ok(format!("{msg} (room/info returned no title to verify against)")),
+        Err(e) => Ok(format!("{msg} (could not verify via room/info: {e})")),
+    }
+}
+
+/// Signing posture, stated in UI/README (1.0.4): there is no
+/// clean-room X-Bogus/X-Gnarly signer; deobfuscation-derived ports
+/// are not copied and the session is never sent to a third-party
+/// signer. Read paths run unsigned; only the user's own session
+/// msToken/verifyFp are attached, only to TikTok hosts.
+pub const SIGNING_POSTURE: &str = "No request signer: AdiStudio does not forge X-Bogus/X-Gnarly signatures and never sends your session to a third-party signer. Read paths (Live Feed, room/goal reads) run unsigned with only your own session msToken; signing-protected writes may be refused by the platform and the refusal is shown honestly.";
+
 #[cfg(test)]
 mod platform_gap_tests {
     use super::*;
@@ -2027,5 +2430,84 @@ mod platform_gap_tests {
         assert_eq!(classify_signing_error(200, "{\"status_code\":0}"), None);
         let params = web_client_params(&session);
         assert!(params.iter().any(|(k, v)| k == "msToken" && v == "tok123"));
+    }
+
+    #[test]
+    fn live_goal_payloads_and_parse() {
+        let subs = vec![
+            LiveGoalSubgoal { gift_id: 5655, kind: 1, target: 50 },
+            LiveGoalSubgoal { gift_id: 5487, kind: 1, target: 15 },
+        ];
+        let payload =
+            live_goal_commit_payload("123456", "Meta LIVE", &subs, LIVE_GOAL_STATUS_ACTIVE, None)
+                .unwrap();
+        assert_eq!(payload["room_id"], 123456);
+        assert_eq!(payload["room_id_str"], "123456");
+        assert_eq!(payload["type"], 1);
+        assert_eq!(payload["status"], 2);
+        assert_eq!(payload["subgoals"][0]["id"], 5655);
+        assert_eq!(payload["subgoals"][0]["target"], 50);
+        // cancel carries goal id + status 4
+        let cancel = live_goal_commit_payload(
+            "123456",
+            "",
+            &[],
+            LIVE_GOAL_STATUS_CANCEL,
+            Some("987"),
+        )
+        .unwrap();
+        assert_eq!(cancel["status"], 4);
+        assert_eq!(cancel["goal_id_str"], "987");
+        // >3 subgoals rejected locally (platform: status_code 10014)
+        let four = vec![subs[0].clone(); 4];
+        assert!(live_goal_commit_payload("1", "x", &four, 2, None).is_err());
+        assert!(live_goal_commit_payload("", "x", &subs, 2, None).is_err());
+        assert!(live_goal_commit_payload("1", "x", &[], 2, None).is_err());
+        // pin payload
+        let pin = live_goal_pin_payload("123456", "987", Some("555")).unwrap();
+        assert_eq!(pin["sub_goal_id_str"], "555");
+        assert_eq!(pin["type"], 1);
+        assert!(live_goal_pin_payload("123456", "", None).is_err());
+        // parse commit/get sample responses
+        let state = parse_live_goal_json(&serde_json::json!({
+            "status_code": 0,
+            "data": {"goal": {"id_str": "987", "description": "Meta LIVE", "status": 2,
+                "sub_goals": [{"id_str": "555", "gift_id": 5655, "target": 50, "current": 3,
+                               "pin_info": {"is_pinned": true}}]}}
+        }))
+        .unwrap();
+        assert_eq!(state.goal_id, "987");
+        assert_eq!(state.subgoals.len(), 1);
+        assert_eq!(state.pinned_sub_goal_id, "555");
+        assert!(state.summary().contains("3/50"));
+        let ongoing = parse_live_goal_json(&serde_json::json!({
+            "status_code": 0, "data": {"ongoing_goal": {"id": 42, "description": "d"}}
+        }))
+        .unwrap();
+        assert_eq!(ongoing.goal_id, "42");
+        // platform refusal surfaced with its code/message
+        let err = parse_live_goal_json(&serde_json::json!({
+            "status_code": 10014, "data": {"message": "too many subgoals"}
+        }))
+        .unwrap_err();
+        assert!(err.contains("10014") && err.contains("too many"));
+    }
+
+    #[test]
+    fn update_room_title_payload_and_parse() {
+        let payload = update_room_title_payload("123456", "Judul baru").unwrap();
+        assert_eq!(payload["title"], "Judul baru");
+        assert_eq!(payload["room_id"], 123456);
+        assert!(update_room_title_payload("", "x").is_err());
+        assert!(update_room_title_payload("1", "   ").is_err());
+        assert!(update_room_title_payload("1", &"x".repeat(33)).is_err());
+        assert!(parse_update_room_json(&serde_json::json!({"status_code": 0})).is_ok());
+        let err = parse_update_room_json(&serde_json::json!({
+            "status_code": 7, "message": "not allowed"
+        }))
+        .unwrap_err();
+        assert!(err.contains("not allowed"));
+        // signing posture: no signer, own msToken only
+        assert!(SIGNING_POSTURE.contains("never sends your session"));
     }
 }

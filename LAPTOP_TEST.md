@@ -40,6 +40,18 @@ berisi session cookie, stream key, atau token.
      Feed, kirim chat dari AdiStudio, Alert Box bunyi saat gift,
      Viewer Wishes menghitung gift, Boost status sesuai akun.
    - Pause LIVE: layar jeda tampil, koneksi tidak putus.
+   - 1.0.4 LIVE Goal (Extras): buat goal gift+target, pin, refresh,
+     cancel; catat persis pesan platform bila ditolak.
+   - 1.0.4 judul mid-live: Manage Broadcast > Update Title
+     (mid-live) saat LIVE; cek judul berubah di HP penonton.
+   - 1.0.4 panel LIVE Studio: buka TikTok LIVE Studio resmi +
+     login, lalu Extras > panel Promote/Viewer Wishes/Co-host/
+     Multi-Guest/LIVE Goal; panel harus terbuka di Studio resmi
+     (code -1 = eligibility/LIVE state menolak, catat).
+   - 1.0.4 ReaStream asli: DAW (REAPER/FL) ReaStream Send
+     identifier "default" ke IP laptop ini, AdiStudio Settings >
+     Audio > ReaStream aktif, izinkan firewall UDP 58710; suara
+     DAW masuk mixer tanpa putus-putus berarti.
    - Dual LIVE landscape+portrait bila eligible.
    - Sesi panjang 30+ menit: stabil, RAM/CPU dicatat.
 7. Di Self-Test, centang item MANUAL yang benar-benar lulus.

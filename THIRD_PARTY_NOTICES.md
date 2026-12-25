@@ -49,7 +49,7 @@ Unlicense / Unicode). No GPL code is included.
 
 - **scrcpy v5.2 bundled** (official unmodified win64 release,
   SHA256 f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa)
-  as a separate subprocess in `scrcpy/`: scrcpy/adb Apache-2.0
+  as a separate subprocess in `scrcpy/`: scrcpy Apache-2.0; bundled adb is Android platform-tools 37.0.4, Apache-2.0
   (LICENSE.txt + NOTICE-platform-tools.txt included), FFmpeg 9.1
   and libusb LGPL-2.1-or-later DLLs (LGPL-2.1.txt included,
   corresponding source at ffmpeg.org/releases and
@@ -68,3 +68,41 @@ Unlicense / Unicode). No GPL code is included.
   — MIT License, Copyright (c) 2020 Shiqi Yu, via OpenCV Zoo;
   full text in `assets/YUNET_LICENSE.txt`. Inference via **tract**
   0.23.12 (MIT OR Apache-2.0), pure Rust, no native ML runtime.
+
+## 1.0.4 additions (materials checked one by one, RESEARCH_104_PLATFORM.md)
+
+- **ReaStream native receiver**: own implementation from the
+  publicly documented wire-format facts (spec attributed to
+  1014.org / Justin Frankel, Cockos: UDP 58710, MRSR/mRSR,
+  47-byte header, planar f32). Clean-license references checked:
+  tluijken/scythe (MIT OR Apache-2.0), niusounds/dart_reastream
+  (MIT). No Cockos code/binary bundled or copied; "ReaStream"
+  used nominatively. The official VST host (user's own ReaPlugs
+  DLL) remains available.
+- **LIVE Goal endpoints**: payload facts only from
+  HadesVks/Projecto-9x (MIT) — webcast/goal/commit|pin|get
+  shapes. None of that repo's multi-account/stealth code or
+  behaviour is used; AdiStudio acts only on the user's own
+  account/session, stored locally.
+- **Mid-live title**: endpoint fact from PedroZamecki/streamerz
+  (MIT) — POST webcast/room/update_room/ {title, room_id}.
+  Live acceptance unverified until tested on the user's LIVE.
+- **LIVE Studio panel handoff**: protocol facts from
+  dannguyen9x/tiktok-live-studio-mcp (MIT) — localhost Stream
+  Deck Socket.IO channel (subprotocol streamdeck_ttls_v1,
+  join_room/action_emit, code 0/-1). Own minimal WebSocket +
+  Socket.IO client; no code copied. Panels open in the user's
+  own official LIVE Studio; no session leaves the PC.
+- **Signing**: no signer added. X-Bogus/X-Gnarly ports are
+  deobfuscation-derived and were not copied; the session is
+  never sent to a third-party signer. Only the user's own
+  session msToken/verifyFp are attached, only to TikTok hosts.
+
+## 1.0.4 additions
+
+- No new third-party dependencies. Bilingual UI strings, Memory
+  Guard, verified updater (own SHA-256 implementation), bindable
+  hotkeys, auto-trim, capture-card detection and broadcast-loudness
+  makeup are AdiStudio's own Rust code. Bundled adb version aligned
+  everywhere as Android platform-tools 37.0.4 (see
+  `scrcpy/NOTICE-AdiStudio.txt`).

@@ -112,6 +112,15 @@ impl OutputPreset {
     pub const DEFAULT: OutputPreset = OutputPreset::P720_30;
 
     /// All presets offered in Settings, lightest first.
+    /// One step down the adaptive ladder 1080p60->1080p30->720p60->720p30.
+    pub fn step_down(self) -> Option<Self> {
+        match (self.resolution, self.fps) {
+            (OutputResolution::P1080, 60) => Some(Self::P1080_30),
+            (OutputResolution::P1080, _) => Some(Self::P720_60),
+            (OutputResolution::P720, 60) => Some(Self::P720_30),
+            _ => None,
+        }
+    }
     pub fn all() -> [OutputPreset; 4] {
         [
             OutputPreset::P720_30,
@@ -508,10 +517,14 @@ pub struct SoundPad {
     pub volume: f32,
 }
 pub fn default_soundboard() -> Vec<SoundPad> {
-    (1..=12)
-        .map(|i| SoundPad {
-            name: format!("Pad {i}"),
-            path: String::new(),
+    // 12 built-in pads synthesized by AdiStudio itself (CC0, no
+    // third-party samples); path "builtin:<name>" is rendered by
+    // audio::synth_builtin_pad. Users can replace with own files.
+    crate::audio::BUILTIN_PADS
+        .iter()
+        .map(|name| SoundPad {
+            name: name.to_string(),
+            path: format!("builtin:{name}"),
             volume: 0.8,
         })
         .collect()
@@ -595,19 +608,48 @@ pub struct Profile {
     pub auto_scene_rules: Vec<crate::extras::AutoSceneRule>,
     #[serde(default)]
     pub reastream_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_reastream_identifier")]
     pub reastream_identifier: String,
     /// Path to the user's own official ReaStream VST2 DLL (ReaPlugs);
     /// hosted in the isolated AdiStudio-VstHost helper process.
     #[serde(default)]
     pub reastream_vst_path: String,
+    /// UI language: false = English, true = Bahasa Indonesia
+    #[serde(default)]
+    pub language_id: bool,
+    /// UI scale percent (100/110/125/150), Ctrl+0 resets to 100
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u32,
+    /// Memory Guard lowers preview detail under RAM pressure
+    #[serde(default = "default_true")]
+    pub memory_guard_enabled: bool,
+    /// update version the user chose to skip ("" = none)
+    #[serde(default)]
+    pub skipped_update_version: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// system UI font family name ("" = AdiStudio default)
+    #[serde(default)]
+    pub ui_font_family: String,
+    /// bindable hotkeys: action -> "Ctrl+Shift+L" (24 actions)
+    #[serde(default = "default_hotkeys")]
+    pub hotkeys: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub auto_adapt_enabled: bool,
 }
+pub fn default_hotkeys() -> std::collections::HashMap<String, String> {
+    crate::extras::default_hotkey_map()
+}
+pub fn default_ui_scale_percent() -> u32 { 100 }
 
 pub fn default_record_format() -> String {
     "mp4".into()
 }
 pub fn default_encoder_pref() -> String {
     "auto".into()
+}
+pub fn default_reastream_identifier() -> String {
+    "default".into()
 }
 pub fn default_remote_port() -> u16 {
     8765
@@ -658,8 +700,16 @@ impl Default for Profile {
             auto_scene_enabled: false,
             auto_scene_rules: Vec::new(),
             reastream_enabled: false,
-            reastream_identifier: String::new(),
+            reastream_identifier: default_reastream_identifier(),
             reastream_vst_path: String::new(),
+            language_id: false,
+            ui_scale_percent: 100,
+            memory_guard_enabled: true,
+            skipped_update_version: String::new(),
+            auto_check_updates: true,
+            ui_font_family: String::new(),
+            hotkeys: default_hotkeys(),
+            auto_adapt_enabled: false,
         };
         let mut main = Scene {
             name: "Main".into(),

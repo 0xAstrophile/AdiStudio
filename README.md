@@ -35,7 +35,18 @@ with the system Microsoft Edge in an isolated module (see below).
 - **Sign In / Account / Manage Broadcast / Boost** — QR login or
   browser-session login for your own account, broadcast
   title/category/topic, create LIVE room to fill Server URL + stream
-  key, and real Boost status. Unofficial connection: see warning.
+  key, mid-live title update attempt (room/update_room, unverified
+  until tested on your own LIVE), official LIVE Goal
+  create/pin/cancel/refresh (Extras), and real Boost status.
+  Promote / Viewer Wishes / Co-host / Multi-Guest / LIVE Goal
+  panels can also be opened in your own running official LIVE
+  Studio via its localhost Stream Deck channel (Extras), so
+  eligibility/payment/guest choice stay in the official app.
+  Unofficial connection: see warning. No request signer is used:
+  AdiStudio does not forge X-Bogus/X-Gnarly signatures and never
+  sends your session to a third-party signer; read paths run
+  unsigned with only your own session msToken, and
+  signing-protected writes may be refused honestly.
 - **Dual output** — encode landscape + portrait simultaneously
   (dual recording files and optional second stream URL), plus Double
   Layout preview.
@@ -52,7 +63,7 @@ with the system Microsoft Edge in an isolated module (see below).
   encoder self-test in Settings → About.
 - **1.0.2 extras** — Face AR (built-in detection: Glow/Glasses/
   Sticker/Elongate), pro-audio expert chain (gate/EQ/compressor/
-  limiter) + sidechain ducking, ReaStream-style DAW UDP receiver,
+  limiter) + sidechain ducking, native ReaStream DAW UDP receiver (UDP 58710, identifier-matched, planar f32),
   Web Remote/API (token QR, phone browser), local sandboxed Plugins
   with example clock overlay, Replay Buffer, Auto-Scene Switcher,
   multi-track MKV recording (mix/mic/desktop/extras), MP4/MKV/FLV
@@ -62,6 +73,20 @@ with the system Microsoft Edge in an isolated module (see below).
   launchers, guest RTMP feed, YouTube double stream, Media
   Foundation hardware encoder (NVENC/QSV/AMF) with OpenH264 fallback,
   and browser-source page audio into the mixer.
+
+- **1.0.4 (binary-audit backlog)** — full English/Bahasa Indonesia UI
+  (menus, docks, 9 Settings tabs, Welcome/Tutorial; language + UI
+  scale in Settings → General and Welcome, persisted), Memory Guard
+  (RAM/process monitoring, Low Power preview cap 10 FPS, Eco preview
+  pause; output never degraded), bindable hotkeys for 24 actions
+  (click-to-bind, Clear, Reset) + undo/redo, Web Remote expanded to
+  12 actions, auto-adapt preset step-down when frames drop,
+  Auto-Trim black borders, capture-card detection with HDMI audio
+  hint, broadcast-loudness auto makeup gain, system UI font picker,
+  verified in-app updater (installer only launches after SHA256
+  matches the release SHA256SUMS.txt; skip-version supported),
+  portable zip + SHA256SUMS + PROVENANCE.md per release, and
+  `--bench-encode` for honest encode/RSS measurement.
 
 ## Streaming to TikTok (or anywhere)
 

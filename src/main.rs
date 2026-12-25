@@ -15,7 +15,9 @@ mod diagnostics;
 mod encode;
 mod engine;
 mod extras;
+mod i18n;
 mod ingest;
+mod memguard;
 mod media;
 mod mfenc;
 mod model;
@@ -24,6 +26,7 @@ mod mux;
 mod platform;
 mod probe;
 mod rtmp;
+mod update;
 mod vcam;
 mod webremote;
 
@@ -230,10 +233,27 @@ struct AdiStudio {
     auto_rule_scene: String,
     last_auto_check: Instant,
     extras_status: String,
+    // 1.0.4: LIVE Goal + LIVE Studio panel handoff
+    goal_description: String,
+    goal_gift_id: String,
+    goal_target: u32,
+    goal_status: String,
+    goal_state: Option<platform::LiveGoalState>,
+    studio_panel_status: String,
     show_selftest: bool,
     selftest_checks: Vec<diagnostics::Check>,
     selftest_manual: Vec<bool>,
     selftest_status: String,
+    update_status: String,
+    update_info: Option<update::ReleaseInfo>,
+    mem_snapshot: memguard::MemSnapshot,
+    last_mem_check: Instant,
+    undo_stack: Vec<Profile>,
+    redo_stack: Vec<Profile>,
+    binding_action: Option<String>,
+    eco_mode: bool,
+    last_dropped: u64,
+    last_adapt_check: Instant,
 }
 
 impl AdiStudio {
@@ -333,15 +353,35 @@ impl AdiStudio {
             auto_rule_scene: String::new(),
             last_auto_check: Instant::now(),
             extras_status: String::new(),
+            goal_description: String::new(),
+            goal_gift_id: String::new(),
+            goal_target: 10,
+            goal_status: String::new(),
+            goal_state: None,
+            studio_panel_status: String::new(),
             show_selftest: false,
             selftest_checks: Vec::new(),
             selftest_manual: Vec::new(),
             selftest_status: String::new(),
+            update_status: String::new(),
+            update_info: None,
+            mem_snapshot: memguard::snapshot(),
+            last_mem_check: Instant::now(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            binding_action: None,
+            eco_mode: false,
+            last_dropped: 0,
+            last_adapt_check: Instant::now(),
         };
+        app.language_id = app.profile.language_id;
+        app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
         app.sync_providers();
         app
     }
 
+    fn lang(&self) -> i18n::Lang { i18n::Lang::from_id(self.language_id) }
+    fn tr(&self, key: &str) -> &'static str { i18n::t(self.lang(), key) }
     fn sync_providers(&mut self) {
         fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
             if src.kind.is_capture() {
@@ -961,6 +1001,29 @@ impl eframe::App for AdiStudio {
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root_ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_millis(66));
+        if self.last_mem_check.elapsed() > Duration::from_secs(2) {
+            self.mem_snapshot = memguard::snapshot();
+            self.last_mem_check = Instant::now();
+        }
+        if self.profile.auto_adapt_enabled && self.last_adapt_check.elapsed() > Duration::from_secs(5) {
+            self.last_adapt_check = Instant::now();
+            let (dropped, active) = {
+                let st = self.engine.stats.lock().unwrap();
+                (st.dropped_frames, st.streaming || st.recording)
+            };
+            if active && dropped > self.last_dropped + 30 {
+                if let Some(next) = self.profile.output_preset().step_down() {
+                    self.profile.set_output_preset(next);
+                    self.notice = Some(format!("Auto-adapt: stepped down to {}", next.short_label()));
+                }
+            }
+            self.last_dropped = dropped;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Num0)) {
+            self.ui_scale = 1.0;
+            self.profile.ui_scale_percent = 100;
+            ctx.set_pixels_per_point(1.0);
+        }
         // sync engine config
         {
             let mut cfg = self.engine.config.lock().unwrap();
@@ -1008,13 +1071,13 @@ impl eframe::App for AdiStudio {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.menu_button("File", |ui| {
-                            if ui.button("Save Profile").clicked() {
+                        ui.menu_button(self.tr("file"), |ui| {
+                            if ui.button(self.tr("save_profile")).clicked() {
                                 save_profile(&self.profile);
                                 self.notice = Some("Profile saved.".into());
                                 ui.close();
                             }
-                            if ui.button("Export Profile").clicked() {
+                            if ui.button(self.tr("export_profile")).clicked() {
                                 let dir = PathBuf::from(&self.profile.record_dir);
                                 let _ = std::fs::create_dir_all(&dir);
                                 let path = dir.join("adistudio-profile.json");
@@ -1031,79 +1094,81 @@ impl eframe::App for AdiStudio {
                                 }
                                 ui.close();
                             }
-                            if ui.button("Import Profile...").clicked() {
+                            if ui.button(self.tr("import_profile")).clicked() {
                                 self.show_import = true;
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Exit").clicked() {
+                            if ui.button(self.tr("exit")).clicked() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         });
-                        ui.menu_button("Edit", |ui| {
-                            if ui.button("Add Scene").clicked() {
+                        ui.menu_button(self.tr("edit"), |ui| {
+                            if ui.button(self.tr("add_scene")).clicked() {
                                 self.add_scene();
                                 ui.close();
                             }
-                            if ui.button("Duplicate Scene").clicked() {
+                            if ui.button(self.tr("duplicate_scene")).clicked() {
                                 self.duplicate_scene();
                                 ui.close();
                             }
-                            if ui.button("Rename Scene...").clicked() {
+                            if ui.button(self.tr("rename_scene")).clicked() {
                                 self.rename_scene = Some(self.active_scene().name.clone());
                                 ui.close();
                             }
-                            if ui.button("Delete Scene").clicked() {
+                            if ui.button(self.tr("delete_scene")).clicked() {
                                 self.delete_scene();
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Add Source...").clicked() {
+                            if ui.button(self.tr("add_source")).clicked() {
                                 self.open_add_source();
                                 ui.close();
                             }
-                            if ui.button("Duplicate Source").clicked() {
+                            if ui.button(self.tr("duplicate_source")).clicked() {
                                 self.duplicate_source();
                                 ui.close();
                             }
-                            if ui.button("Delete Source").clicked() {
+                            if ui.button(self.tr("delete_source")).clicked() {
                                 self.delete_source();
                                 ui.close();
                             }
                         });
-                        ui.menu_button("View", |ui| {
-                            if ui.checkbox(&mut self.studio_mode, "Studio Mode").changed() {
+                        ui.menu_button(self.tr("view"), |ui| {
+                            let lbl_studio_mode = self.tr("studio_mode");
+                            if ui.checkbox(&mut self.studio_mode, lbl_studio_mode).changed() {
                                 if !self.studio_mode {
                                     self.program_scene = self.profile.active_scene;
                                 }
                             }
-                            if ui.checkbox(&mut self.show_live_feed, "Live Feed").changed() {}
-                            if ui.button("Reset Zoom").clicked() {
+                            let lbl_live_feed = self.tr("live_feed");
+                            if ui.checkbox(&mut self.show_live_feed, lbl_live_feed).changed() {}
+                            if ui.button(self.tr("reset_zoom")).clicked() {
                                 self.zoom = 1.0;
                                 ui.close();
                             }
                         });
-                        ui.menu_button("Docks", |ui| {
-                            if ui.checkbox(&mut self.show_live_feed, "Live Feed").changed() {}
-                            if ui.checkbox(&mut self.studio_mode, "Studio Mode").changed() {
+                        ui.menu_button(self.tr("docks"), |ui| {
+                            let lbl_live_feed = self.tr("live_feed");
+                            if ui.checkbox(&mut self.show_live_feed, lbl_live_feed).changed() {}
+                            let lbl_studio_mode = self.tr("studio_mode");
+                            if ui.checkbox(&mut self.studio_mode, lbl_studio_mode).changed() {
                                 if !self.studio_mode {
                                     self.program_scene = self.profile.active_scene;
                                 }
                             }
-                            if ui
-                                .checkbox(&mut self.double_layout, "Double Layout")
-                                .changed()
+                            let lbl_double = self.tr("double_layout");
+                            if ui.checkbox(&mut self.double_layout, lbl_double).changed()
                             {}
-                            if ui
-                                .checkbox(&mut self.show_soundboard, "Soundboard")
-                                .changed()
+                            let lbl_sb = self.tr("soundboard");
+                            if ui.checkbox(&mut self.show_soundboard, lbl_sb).changed()
                             {}
-                            if ui.button("Reset Zoom").clicked() {
+                            if ui.button(self.tr("reset_zoom")).clicked() {
                                 self.zoom = 1.0;
                                 ui.close();
                             }
                         });
-                        ui.menu_button("Scenes", |ui| {
+                        ui.menu_button(self.tr("scenes"), |ui| {
                             let names: Vec<String> =
                                 self.profile.scenes.iter().map(|s| s.name.clone()).collect();
                             for (i, name) in names.iter().enumerate() {
@@ -1113,7 +1178,7 @@ impl eframe::App for AdiStudio {
                                 }
                             }
                         });
-                        ui.menu_button("Sources", |ui| {
+                        ui.menu_button(self.tr("sources"), |ui| {
                             for kind in SourceKind::all() {
                                 if ui.button(format!("Add {}", kind.label())).clicked() {
                                     self.add_kind = kind;
@@ -1122,22 +1187,22 @@ impl eframe::App for AdiStudio {
                                 }
                             }
                         });
-                        ui.menu_button("Tools", |ui| {
-                            if ui.button("Self-Test / Diagnostics").clicked() {
+                        ui.menu_button(self.tr("tools"), |ui| {
+                            if ui.button(self.tr("self_test")).clicked() {
                                 self.show_selftest = true;
                                 ui.close();
                             }
-                            if ui.button("Hardware Probe").clicked() {
+                            if ui.button(self.tr("hardware_probe")).clicked() {
                                 self.probe = Some(probe::run());
                                 self.settings_tab = SettingsTab::About;
                                 self.show_settings = true;
                                 ui.close();
                             }
-                            if ui.button("Open Recordings Folder").clicked() {
+                            if ui.button(self.tr("open_recordings")).clicked() {
                                 open_folder(&self.profile.record_dir);
                                 ui.close();
                             }
-                            if ui.button("Refresh Devices").clicked() {
+                            if ui.button(self.tr("refresh_devices")).clicked() {
                                 self.refresh_devices();
                                 ui.close();
                             }
@@ -1145,44 +1210,44 @@ impl eframe::App for AdiStudio {
                                 self.show_soundboard = true;
                                 ui.close();
                             }
-                            if ui.button("Viewer Wishes").clicked() {
+                            if ui.button(self.tr("viewer_wishes")).clicked() {
                                 self.profile.viewer_wishes = !self.profile.viewer_wishes;
                                 ui.close();
                             }
-                            if ui.button("Goody Bag (Local)").clicked() {
+                            if ui.button(self.tr("goody_bag")).clicked() {
                                 self.show_goody_bag = true;
                                 ui.close();
                             }
-                            if ui.button("LIVE Summary").clicked() {
+                            if ui.button(self.tr("live_summary")).clicked() {
                                 self.show_live_summary = true;
                                 ui.close();
                             }
-                            if ui.button("Tutorial").clicked() {
+                            if ui.button(self.tr("tutorial")).clicked() {
                                 self.show_tutorial = true;
                                 ui.close();
                             }
                             if ui
-                                .button("Extras: Remote / Plugins / Cast / Guest")
+                                .button(self.tr("extras"))
                                 .clicked()
                             {
                                 self.show_extras = true;
                                 ui.close();
                             }
-                            if ui.button("Save Replay Clip").clicked() {
+                            if ui.button(self.tr("save_replay")).clicked() {
                                 self.save_replay();
                                 ui.close();
                             }
-                            if ui.button("Welcome / Language / UI Scale").clicked() {
+                            if ui.button(self.tr("welcome_lang_scale")).clicked() {
                                 self.show_welcome = true;
                                 ui.close();
                             }
                         });
-                        ui.menu_button("Help", |ui| {
-                            if ui.button("Keyboard Shortcuts").clicked() {
+                        ui.menu_button(self.tr("help"), |ui| {
+                            if ui.button(self.tr("shortcuts")).clicked() {
                                 self.show_shortcuts = true;
                                 ui.close();
                             }
-                            if ui.button("About AdiStudio").clicked() {
+                            if ui.button(self.tr("about")).clicked() {
                                 self.show_about = true;
                                 ui.close();
                             }
@@ -1230,7 +1295,7 @@ impl eframe::App for AdiStudio {
                             );
                         }
                     } else {
-                        ui.label(egui::RichText::new("Offline").color(DIM).size(12.0));
+                        ui.label(egui::RichText::new(self.tr("offline")).color(DIM).size(12.0));
                     }
                     if stats.recording {
                         ui.label(
@@ -1244,8 +1309,11 @@ impl eframe::App for AdiStudio {
                             self.settings_tab = SettingsTab::Stream;
                             self.show_settings = true;
                         }
-                        if ui.button("Settings").clicked() {
+                        if ui.button(self.tr("settings")).clicked() {
                             self.show_settings = true;
+                        }
+                        if self.profile.memory_guard_enabled {
+                            ui.label(egui::RichText::new(memguard::describe(&self.mem_snapshot)).color(DIM).size(11.0));
                         }
                         ui.label(
                             egui::RichText::new(format!(
@@ -1435,7 +1503,29 @@ impl eframe::App for AdiStudio {
 }
 
 impl AdiStudio {
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.profile.clone());
+        if self.undo_stack.len() > 50 { self.undo_stack.remove(0); }
+        self.redo_stack.clear();
+    }
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.profile.clone());
+            self.profile = prev;
+            self.program_scene = self.profile.active_scene;
+            self.sync_providers();
+        }
+    }
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.profile.clone());
+            self.profile = next;
+            self.program_scene = self.profile.active_scene;
+            self.sync_providers();
+        }
+    }
     fn add_scene(&mut self) {
+        self.push_undo();
         let n = self.profile.scenes.len() + 1;
         let mut scene = model::Scene {
             name: format!("Scene {n}"),
@@ -1449,6 +1539,7 @@ impl AdiStudio {
         self.switch_scene(idx);
     }
     fn duplicate_scene(&mut self) {
+        self.push_undo();
         let mut scene = self.active_scene().clone();
         scene.name = format!("{} Copy", scene.name);
         for src in scene.sources.iter_mut() {
@@ -1461,6 +1552,7 @@ impl AdiStudio {
         self.sync_providers();
     }
     fn delete_scene(&mut self) {
+        self.push_undo();
         if self.profile.scenes.len() <= 1 {
             self.notice = Some("At least one scene is required.".into());
             return;
@@ -1492,6 +1584,7 @@ impl AdiStudio {
         self.show_add_source = true;
     }
     fn duplicate_source(&mut self) {
+        self.push_undo();
         if let Some(src) = self.selected().cloned() {
             let mut copy = src;
             copy.id = self.profile.next_id;
@@ -1506,6 +1599,7 @@ impl AdiStudio {
         }
     }
     fn delete_source(&mut self) {
+        self.push_undo();
         if let Some(id) = self.selected_source {
             self.active_scene_mut().sources.retain(|s| s.id != id);
             self.selected_source = None;
@@ -1520,7 +1614,7 @@ impl AdiStudio {
     }
 
     fn dock_scenes(&mut self, ui: &mut egui::Ui) {
-        dock_header(ui, "Scenes");
+        dock_header(ui, self.tr("scenes"));
         ui.horizontal(|ui| {
             for (orient, label) in [
                 (Orientation::Landscape, "Landscape"),
@@ -1654,7 +1748,7 @@ impl AdiStudio {
 
     fn dock_sources(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            dock_header(ui, "Sources");
+            dock_header(ui, self.tr("sources"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     egui::RichText::new(self.profile.orientation.label())
@@ -1761,14 +1855,14 @@ impl AdiStudio {
     }
 
     fn dock_mixer(&mut self, ui: &mut egui::Ui) {
-        dock_header(ui, "Audio Mixer");
+        dock_header(ui, self.tr("audio_mixer"));
         self.mixer_channel(ui, "Desktop Audio", false);
         ui.add_space(6.0);
         self.mixer_channel(ui, "Mic/Aux", true);
     }
 
     fn dock_transitions(&mut self, ui: &mut egui::Ui) {
-        dock_header(ui, "Scene Transitions");
+        dock_header(ui, self.tr("scene_transitions"));
         egui::ComboBox::from_id_salt("transition")
             .selected_text(self.profile.transition.label())
             .show_ui(ui, |ui| {
@@ -1799,7 +1893,7 @@ impl AdiStudio {
     }
 
     fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
-        dock_header(ui, "Controls");
+        dock_header(ui, self.tr("controls"));
         let stream_label = if stats.streaming {
             format!("Stop Streaming {}", fmt_duration(stats.stream_secs))
         } else {
@@ -1953,7 +2047,7 @@ impl AdiStudio {
                 ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
                 ui.label(egui::RichText::new("Live Feed").color(TEXT).strong().size(14.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Settings").clicked() {
+                    if ui.button(self.tr("settings")).clicked() {
                         self.settings_tab = SettingsTab::Stream;
                         self.show_settings = true;
                     }
@@ -2316,53 +2410,92 @@ impl AdiStudio {
         }
     }
 
-    fn hotkeys(&mut self, ctx: &egui::Context) {
-        let (record, stream, pause, delete, duplicate, scenes) = ctx.input(|i| {
-            let mut scenes = None;
-            for n in 1..=9usize {
-                let key = match n {
-                    1 => egui::Key::Num1,
-                    2 => egui::Key::Num2,
-                    3 => egui::Key::Num3,
-                    4 => egui::Key::Num4,
-                    5 => egui::Key::Num5,
-                    6 => egui::Key::Num6,
-                    7 => egui::Key::Num7,
-                    8 => egui::Key::Num8,
-                    _ => egui::Key::Num9,
-                };
-                if i.modifiers.ctrl && i.key_pressed(key) {
-                    scenes = Some(n - 1);
-                }
+    fn run_hotkey_action(&mut self, action: &str) {
+        match action {
+            "toggle_stream" => self.toggle_stream(),
+            "toggle_record" => self.toggle_record(),
+            "toggle_replay_buffer" => {
+                self.profile.replay_secs = if self.profile.replay_secs == 0 { 60 } else { 0 };
             }
-            (
-                i.modifiers.ctrl && i.key_pressed(egui::Key::R),
-                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::L),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::P),
-                i.key_pressed(egui::Key::Delete),
-                i.modifiers.ctrl && i.key_pressed(egui::Key::D),
-                scenes,
-            )
-        });
-        if record {
-            self.toggle_record();
-        }
-        if stream {
-            self.toggle_stream();
-        }
-        if pause {
-            self.pause_live = !self.pause_live;
-        }
-        if delete {
-            self.delete_source();
-        }
-        if duplicate {
-            self.duplicate_source();
-        }
-        if let Some(idx) = scenes {
-            self.switch_scene(idx);
+            "save_replay_clip" => self.save_replay(),
+            "toggle_studio_mode" => self.studio_mode = !self.studio_mode,
+            "studio_transition" => self.transition(),
+            "toggle_eco_mode" => self.eco_mode = !self.eco_mode,
+            "toggle_preview" => self.show_live_feed = !self.show_live_feed,
+            "toggle_mute_mic" => self.profile.mic_muted = !self.profile.mic_muted,
+            "toggle_mute_desktop" => self.profile.desktop_muted = !self.profile.desktop_muted,
+            "fill_source" => self.fit_source(true),
+            "toggle_source_visible" => {
+                if let Some(s) = self.selected_mut() { s.visible = !s.visible; }
+            }
+            "toggle_source_lock" => {
+                if let Some(s) = self.selected_mut() { s.locked = !s.locked; }
+            }
+            "duplicate_source" => self.duplicate_source(),
+            "remove_source" => self.delete_source(),
+            "rename_scene" => self.rename_scene = Some(self.active_scene().name.clone()),
+            "undo" => self.undo(),
+            "redo" => self.redo(),
+            "toggle_live_feed_popout_lock" => self.live_feed_popout = !self.live_feed_popout,
+            "counter_increment" => self.counter_value += 1,
+            "counter_decrement" => self.counter_value -= 1,
+            "counter_reset" => self.counter_value = 0,
+            "timer_toggle" => {
+                self.timer_started = if self.timer_started.is_some() { None } else { Some(Instant::now()) };
+            }
+            "soundboard_stop_all" => audio::stop_soundboard(&self.audio_state),
+            _ => {}
         }
     }
+
+    fn hotkeys(&mut self, ctx: &egui::Context) {
+        // click-to-bind capture: next key press becomes the binding
+        if let Some(action) = self.binding_action.clone() {
+            let captured = ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                        if *key == egui::Key::Escape { return Some(String::new()); }
+                        let mut parts = Vec::new();
+                        if modifiers.ctrl { parts.push("Ctrl".to_string()); }
+                        if modifiers.alt { parts.push("Alt".to_string()); }
+                        if modifiers.shift { parts.push("Shift".to_string()); }
+                        parts.push(format!("{key:?}"));
+                        return Some(parts.join("+"));
+                    }
+                }
+                None
+            });
+            if let Some(binding) = captured {
+                if !binding.is_empty() {
+                    self.profile.hotkeys.insert(action, binding);
+                }
+                self.binding_action = None;
+            }
+            return;
+        }
+        // scene switch Ctrl+1..9 (fixed, like reference)
+        let scene = ctx.input(|i| {
+            if !i.modifiers.ctrl { return None; }
+            [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5,
+             egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9]
+                .iter().position(|k| i.key_pressed(*k))
+        });
+        if let Some(idx) = scene { self.switch_scene(idx); }
+        // bindable actions
+        let mut fired: Vec<String> = Vec::new();
+        for (action, binding) in self.profile.hotkeys.clone() {
+            let Some((ctrl, alt, shift, key_name)) = extras::parse_hotkey(&binding) else { continue };
+            let pressed = ctx.input(|i| {
+                i.modifiers.ctrl == ctrl && i.modifiers.alt == alt && i.modifiers.shift == shift
+                    && i.events.iter().any(|ev| matches!(ev,
+                        egui::Event::Key { key, pressed: true, .. }
+                        if format!("{key:?}").to_uppercase() == key_name))
+            });
+            if pressed { fired.push(action); }
+        }
+        for action in fired { self.run_hotkey_action(&action); }
+    }
+
 }
 
 fn open_url(url: &str) {
@@ -2501,7 +2634,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.3");
+                    ui.heading("AdiStudio 1.0.4");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -2878,6 +3011,10 @@ impl AdiStudio {
                     webremote::RemoteAction::ToggleStream => self.toggle_stream(),
                     webremote::RemoteAction::SaveReplay => self.save_replay(),
                     webremote::RemoteAction::Transition => self.transition(),
+                    webremote::RemoteAction::TogglePauseLive => self.pause_live = !self.pause_live,
+                    webremote::RemoteAction::ToggleStudioMode => self.studio_mode = !self.studio_mode,
+                    webremote::RemoteAction::SoundboardStopAll => audio::stop_soundboard(&self.audio_state),
+                    webremote::RemoteAction::CounterIncrement => self.counter_value += 1,
                     webremote::RemoteAction::SoundPad(i) => {
                         if let Some(pad) = self.profile.soundboard.get(i).cloned() {
                             let _ =
@@ -2887,7 +3024,16 @@ impl AdiStudio {
                 }
             }
         }
-        // ReaStream receiver lifecycle
+        // ReaStream receiver lifecycle (restart when identifier changes)
+        if let Some(rx) = &self.reastream_rx {
+            if rx.identifier
+                != extras::normalize_reastream_identifier(&self.profile.reastream_identifier)
+            {
+                if let Some(old) = self.reastream_rx.take() {
+                    old.stop();
+                }
+            }
+        }
         if self.profile.reastream_enabled && self.reastream_rx.is_none() {
             match extras::ReaStreamReceiver::start(
                 extras::REASTREAM_PORT,
@@ -2952,6 +3098,144 @@ impl AdiStudio {
                             self.live_extras.pin(&u, &t);
                         }
                     }
+                    ui.separator();
+                    ui.label(egui::RichText::new("LIVE Goal (official goal bar)").strong().color(TEXT));
+                    ui.label(egui::RichText::new("Creates/pins/cancels the official LIVE Goal for your own LIVE via unofficial endpoints (own account, session stays on this PC). The platform may refuse (signing/eligibility/region); refusals are shown, never faked. Unofficial-client risk applies.").size(11.0).color(AMBER));
+                    ui.horizontal(|ui| {
+                        ui.label("Description");
+                        ui.add(egui::TextEdit::singleline(&mut self.goal_description).desired_width(220.0).hint_text("e.g. 50 Roses = wheel spin"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Gift id");
+                        ui.add(egui::TextEdit::singleline(&mut self.goal_gift_id).desired_width(90.0).hint_text("e.g. 5655"));
+                        ui.label("Target");
+                        ui.add(egui::DragValue::new(&mut self.goal_target).range(1..=999999));
+                    });
+                    ui.label(egui::RichText::new("Gift id: use the id from a real gift event / gift catalog for your room. One subgoal here; platform allows up to 3.").size(11.0).color(DIM));
+                    ui.horizontal(|ui| {
+                        if ui.button("Create / Activate Goal").clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    let gift_id: u64 = self.goal_gift_id.trim().parse().unwrap_or(0);
+                                    let subs = vec![platform::LiveGoalSubgoal {
+                                        gift_id,
+                                        kind: 1,
+                                        target: self.goal_target as u64,
+                                    }];
+                                    let existing = self.goal_state.as_ref().map(|g| g.goal_id.clone());
+                                    match platform::commit_live_goal(
+                                        sess,
+                                        &room_id,
+                                        &self.goal_description.clone(),
+                                        &subs,
+                                        platform::LIVE_GOAL_STATUS_ACTIVE,
+                                        existing.as_deref().filter(|g| !g.is_empty()),
+                                    ) {
+                                        Ok(state) => {
+                                            self.goal_status = state.summary();
+                                            self.goal_state = Some(state);
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => {
+                                    self.show_signin = true;
+                                    self.goal_status = "Sign in with your own account first.".into();
+                                }
+                            }
+                        }
+                        if ui.button("Refresh Goal").clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    match platform::fetch_live_goal(sess, &room_id) {
+                                        Ok(state) => {
+                                            self.goal_status = state.summary();
+                                            self.goal_state = Some(state);
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => self.show_signin = true,
+                            }
+                        }
+                        if ui.button("Pin Goal").clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    let (goal_id, sub_id) = match &self.goal_state {
+                                        Some(g) => (
+                                            g.goal_id.clone(),
+                                            g.subgoals.first().map(|s| s.0.clone()),
+                                        ),
+                                        None => (String::new(), None),
+                                    };
+                                    match platform::pin_live_goal(
+                                        sess,
+                                        &room_id,
+                                        &goal_id,
+                                        sub_id.as_deref(),
+                                    ) {
+                                        Ok(state) => {
+                                            self.goal_status = format!("Pinned. {}", state.summary());
+                                            if !state.goal_id.is_empty() {
+                                                self.goal_state = Some(state);
+                                            }
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => self.show_signin = true,
+                            }
+                        }
+                        if ui.button("Cancel Goal").clicked() {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                    let existing = self.goal_state.as_ref().map(|g| g.goal_id.clone());
+                                    match platform::commit_live_goal(
+                                        sess,
+                                        &room_id,
+                                        &self.goal_description.clone(),
+                                        &[],
+                                        platform::LIVE_GOAL_STATUS_CANCEL,
+                                        existing.as_deref().filter(|g| !g.is_empty()),
+                                    ) {
+                                        Ok(state) => {
+                                            self.goal_status = "LIVE Goal cancelled.".into();
+                                            self.goal_state = Some(state);
+                                        }
+                                        Err(e) => self.goal_status = e,
+                                    }
+                                }
+                                _ => self.show_signin = true,
+                            }
+                        }
+                    });
+                    if let Some(state) = &self.goal_state {
+                        ui.label(egui::RichText::new(state.summary()).size(11.5).color(TEXT));
+                    }
+                    if !self.goal_status.is_empty() {
+                        ui.label(egui::RichText::new(&self.goal_status).size(11.5).color(AMBER));
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Official LIVE Studio Panels (local handoff)").strong().color(TEXT));
+                    ui.label(egui::RichText::new("Opens the panel in your own running TikTok LIVE Studio via its localhost Stream Deck channel. Eligibility, payment and guest choice stay in the official app; nothing is sent to a third party. LIVE Studio must be running and signed in.").size(11.0).color(DIM));
+                    ui.horizontal_wrapped(|ui| {
+                        for panel in extras::StudioPanel::all() {
+                            if ui.button(panel.label()).clicked() {
+                                self.studio_panel_status = match extras::open_studio_panel(panel) {
+                                    Ok(msg) => msg,
+                                    Err(e) => e,
+                                };
+                            }
+                        }
+                    });
+                    if !self.studio_panel_status.is_empty() {
+                        ui.label(egui::RichText::new(&self.studio_panel_status).size(11.5).color(AMBER));
+                    }
+                    ui.label(egui::RichText::new(platform::SIGNING_POSTURE).size(11.0).color(DIM));
                     ui.separator();
                     ui.label(egui::RichText::new("Plugins (local, sandboxed)").strong().color(TEXT));
                     let plugins_dir = profile_path().parent().map(|p| p.join("plugins")).unwrap_or_else(|| PathBuf::from("plugins"));
@@ -3038,7 +3322,7 @@ impl AdiStudio {
 
     fn welcome_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Welcome")
+        egui::Window::new(self.tr("welcome"))
             .open(&mut open)
             .collapsible(false)
             .default_width(420.0)
@@ -3051,16 +3335,18 @@ impl AdiStudio {
                 ui.horizontal(|ui| {
                     if ui.radio(!self.language_id, "English").clicked() {
                         self.language_id = false;
+                        self.profile.language_id = false;
                     }
                     if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
                         self.language_id = true;
+                        self.profile.language_id = true;
                     }
                 });
                 ui.label(
                     egui::RichText::new(if self.language_id {
-                        "Bahasa dipilih. Label utama tetap Inggris agar sama dengan referensi."
+                        "Bahasa Indonesia aktif di seluruh label utama."
                     } else {
-                        "English selected. Main labels match the reference."
+                        "English is active across the main labels."
                     })
                     .size(11.5)
                     .color(DIM),
@@ -3077,12 +3363,14 @@ impl AdiStudio {
                             .clicked()
                         {
                             self.ui_scale = scale;
+                            self.profile.ui_scale_percent = (scale * 100.0) as u32;
                             ctx.set_pixels_per_point(scale);
                         }
                     }
                 });
                 if ui.button("Reset scale 100% (Ctrl+0)").clicked() {
                     self.ui_scale = 1.0;
+                    self.profile.ui_scale_percent = 100;
                     ctx.set_pixels_per_point(1.0);
                 }
             });
@@ -3093,7 +3381,7 @@ impl AdiStudio {
 
     fn tutorial_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new("Tutorial")
+        egui::Window::new(self.tr("tutorial"))
             .open(&mut open)
             .collapsible(false)
             .default_width(560.0)
@@ -3345,7 +3633,7 @@ impl AdiStudio {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Promotion/Boost eligibility and payment are decided by the platform; AdiStudio shows the real status and never fakes it.",
+                        "Promotion/Boost eligibility and payment are decided by the platform; AdiStudio shows the real status and never fakes it. Mid-live title update uses room/update_room (unverified until tested on your own LIVE); category/topic have no verified mid-live endpoint.",
                     )
                     .size(11.5)
                     .color(DIM),
@@ -3379,7 +3667,32 @@ impl AdiStudio {
                             }
                         }
                     }
-                    if ui.button("Update Title/Category").clicked() {
+                    if ui.button("Update Title (mid-live)").clicked() {
+                        match &self.session {
+                            Some(sess) if sess.is_logged_in() => {
+                                let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                if room_id.is_empty() {
+                                    self.notice = Some(
+                                        "Create a LIVE room or Connect Live Feed first.".into(),
+                                    );
+                                } else {
+                                    // First path: room/update_room {title, room_id}.
+                                    // Unverified until tested on your own LIVE;
+                                    // platform refusal is shown honestly.
+                                    match platform::update_room_title_mid_live(
+                                        sess,
+                                        &room_id,
+                                        &self.profile.broadcast_title.clone(),
+                                    ) {
+                                        Ok(msg) => self.notice = Some(msg),
+                                        Err(e) => self.notice = Some(e),
+                                    }
+                                }
+                            }
+                            _ => self.show_signin = true,
+                        }
+                    }
+                    if ui.button("Update Category/Topic (best effort)").clicked() {
                         match &self.session {
                             Some(sess) if sess.is_logged_in() => {
                                 let room_id = self.live.state.lock().unwrap().room_id.clone();
@@ -4186,7 +4499,22 @@ impl AdiStudio {
                         }
                     });
                 }
-                if ui.button("Close").clicked() {
+                if ui.button("Auto-Trim black borders").clicked() {
+                    let frame = self.providers.frames().get(&src.id).cloned();
+                    match frame.as_deref().and_then(compose::auto_trim_crop) {
+                        Some((l, t, r, b)) => {
+                            if let Some(s2) = self.selected_mut() {
+                                s2.crop_l = l; s2.crop_t = t; s2.crop_r = r; s2.crop_b = b;
+                            }
+                            self.notice = Some("Auto-Trim applied.".into());
+                        }
+                        None => self.notice = Some("Auto-Trim: no black border detected on the current frame.".into()),
+                    }
+                }
+                if let Some(hint) = capture::capture_card_audio_hint(&src.name) {
+                    ui.label(egui::RichText::new(hint).size(11.0).color(DIM));
+                }
+                if ui.button(self.tr("close")).clicked() {
                     self.show_properties = false;
                 }
             });
@@ -4358,24 +4686,25 @@ impl AdiStudio {
 
     fn settings_dialog(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
         let mut open = true;
-        egui::Window::new("Settings")
+        egui::Window::new(self.tr("settings"))
             .open(&mut open)
             .collapsible(false)
             .default_width(640.0)
             .default_height(460.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (SettingsTab::General, "General"),
-                        (SettingsTab::Stream, "Stream"),
-                        (SettingsTab::Output, "Output"),
-                        (SettingsTab::Audio, "Audio"),
-                        (SettingsTab::Video, "Video"),
-                        (SettingsTab::Adaptive, "Adaptive"),
-                        (SettingsTab::Hotkeys, "Hotkeys"),
-                        (SettingsTab::Updates, "Updates"),
-                        (SettingsTab::About, "About"),
+                    for (tab, key) in [
+                        (SettingsTab::General, "general"),
+                        (SettingsTab::Stream, "stream"),
+                        (SettingsTab::Output, "output"),
+                        (SettingsTab::Audio, "audio"),
+                        (SettingsTab::Video, "video"),
+                        (SettingsTab::Adaptive, "adaptive"),
+                        (SettingsTab::Hotkeys, "hotkeys"),
+                        (SettingsTab::Updates, "updates"),
+                        (SettingsTab::About, "about"),
                     ] {
+                        let label = self.tr(key);
                         let btn = egui::Button::new(label).fill(if self.settings_tab == tab {
                             BLUE
                         } else {
@@ -4406,7 +4735,7 @@ impl AdiStudio {
                                 save_profile(&self.profile);
                                 self.notice = Some("Profile saved.".into());
                             }
-                            if ui.button("Refresh Devices").clicked() {
+                            if ui.button(self.tr("refresh_devices")).clicked() {
                                 self.refresh_devices();
                             }
                         });
@@ -4425,6 +4754,44 @@ impl AdiStudio {
                                 }
                             }
                         });
+                        ui.add_space(8.0);
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(self.tr("language")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            if ui.radio(!self.language_id, "English").clicked() {
+                                self.language_id = false; self.profile.language_id = false;
+                            }
+                            if ui.radio(self.language_id, "Bahasa Indonesia").clicked() {
+                                self.language_id = true; self.profile.language_id = true;
+                            }
+                        });
+                        ui.label(egui::RichText::new(self.tr("ui_scale")).strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            for pct in [100u32, 110, 125, 150] {
+                                if ui.radio(self.profile.ui_scale_percent == pct, format!("{pct}%")).clicked() {
+                                    self.profile.ui_scale_percent = pct;
+                                    self.ui_scale = pct as f32 / 100.0;
+                                    ctx.set_pixels_per_point(self.ui_scale);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(self.tr("memory_guard")).strong().color(TEXT));
+                        ui.checkbox(&mut self.profile.memory_guard_enabled, "Lower preview detail under RAM pressure (output unaffected)");
+                        ui.label(egui::RichText::new(memguard::describe(&self.mem_snapshot)).size(11.5).color(DIM));
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Interface font / Font antarmuka").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.profile.ui_font_family);
+                            if ui.button("Default / Bawaan").clicked() {
+                                self.profile.ui_font_family.clear();
+                                apply_theme(ctx);
+                            }
+                            if ui.button("Apply font").clicked() {
+                                apply_named_font(ctx, &self.profile.ui_font_family);
+                            }
+                        });
+                        ui.label(egui::RichText::new("Type a system font family installed on this PC (e.g. Segoe UI). Empty = AdiStudio default.").size(11.5).color(DIM));
                     }
                     SettingsTab::Stream => {
                         ui.label(egui::RichText::new("RTMP / RTMPS publishing").strong().color(TEXT));
@@ -4538,7 +4905,7 @@ impl AdiStudio {
                         ui.horizontal(|ui| {
                             ui.label("Replay buffer seconds (0=off)");
                             ui.add(egui::DragValue::new(&mut self.profile.replay_secs).range(0..=300).speed(5));
-                            if ui.button("Save Replay Clip").clicked() {
+                            if ui.button(self.tr("save_replay")).clicked() {
                                 self.save_replay();
                             }
                         });
@@ -4725,15 +5092,25 @@ impl AdiStudio {
                                 ui.label("Threshold dB");
                                 ui.add(egui::DragValue::new(&mut pa.ducking_threshold_db).range(-60.0..=0.0).speed(0.5));
                             });
+                            ui.checkbox(&mut pa.auto_makeup_enabled, "Broadcast loudness auto makeup gain");
+                            ui.horizontal(|ui| {
+                                ui.label("Target RMS dB");
+                                ui.add(egui::DragValue::new(&mut pa.target_rms_db).range(-30.0..=-6.0).speed(0.5));
+                            });
+                            ui.horizontal(|ui| {
+                            });
                         }
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("ReaStream DAW Receiver").strong().color(TEXT));
-                        ui.checkbox(&mut self.profile.reastream_enabled, "Receive DAW audio over UDP 58775 into mixer");
+                        ui.checkbox(&mut self.profile.reastream_enabled, "Receive DAW audio over UDP 58710 into mixer (native ReaStream)");
                         ui.horizontal(|ui| {
                             ui.label("Identifier");
-                            ui.text_edit_singleline(&mut self.profile.reastream_identifier);
+                            ui.add(egui::TextEdit::singleline(&mut self.profile.reastream_identifier).desired_width(180.0).hint_text("default"));
                         });
-                        ui.label(egui::RichText::new("Packet format is not publicly documented by Cockos; AdiStudio accepts ReaStream-style UDP. If your DAW does not connect, route via desktop/per-app audio.").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new("Set the same identifier in your DAW's ReaStream (Send) - default is 'default', max 31 chars. First two channels enter the stereo mix, resampled to 48 kHz. Allow AdiStudio through Windows Firewall for UDP 58710. MIDI packets are counted, not synthesized.").size(11.0).color(DIM));
+                        if let Some(rx) = &self.reastream_rx {
+                            ui.label(egui::RichText::new(rx.status_line()).size(11.0).color(GREEN));
+                        }
                         ui.label(egui::RichText::new("Official ReaStream VST (your ReaPlugs install)").strong().color(TEXT));
                         ui.label(egui::RichText::new("Path to reastream-standalone.dll from your own ReaPlugs installation. AdiStudio hosts it in an isolated helper; set Identifier + Receive + Enabled in the plug-in window. AdiStudio does not bundle Cockos binaries.").size(11.0).color(DIM));
                         ui.text_edit_singleline(&mut self.profile.reastream_vst_path);
@@ -4854,41 +5231,82 @@ impl AdiStudio {
                             stats.dropped_frames,
                             stats.encoder_load_pct
                         ));
+                        ui.checkbox(&mut self.profile.auto_adapt_enabled, "Auto-adapt: step down preset when frames drop (1080p60 -> 1080p30 -> 720p60 -> 720p30)");
                         if ui.button("Use 720p30 (recommended)").clicked() {
                             self.profile.set_output_preset(OutputPreset::P720_30);
                         }
                     }
                     SettingsTab::Updates => {
-                        ui.label(egui::RichText::new("Updates").strong().color(TEXT));
-                        ui.label("AdiStudio 1.0.3. Updates are published as GitHub Releases on 0xAstrophile/AdiStudio.");
-                        if ui.button("Check for Updates (GitHub Releases)").clicked() {
-                            open_url("https://github.com/0xAstrophile/AdiStudio/releases");
+                        ui.label(egui::RichText::new(self.tr("updates")).strong().color(TEXT));
+                        ui.label(format!("AdiStudio {}. GitHub: 0xAstrophile/AdiStudio", update::CURRENT_VERSION));
+                        ui.checkbox(&mut self.profile.auto_check_updates, "Check automatically / Cek otomatis");
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr("check_updates")).clicked() {
+                                match update::check_latest() {
+                                    Ok(info) => {
+                                        if update::is_newer(&info.version, update::CURRENT_VERSION) {
+                                            if info.version == self.profile.skipped_update_version {
+                                                self.update_status = format!("{} {} (skipped)", info.tag, self.tr("skip_version"));
+                                            } else {
+                                                self.update_status = format!("Update available: {}", info.tag);
+                                            }
+                                        } else {
+                                            self.update_status = "AdiStudio is up to date.".into();
+                                        }
+                                        self.update_info = Some(info);
+                                    }
+                                    Err(e) => self.update_status = e,
+                                }
+                            }
+                            if let Some(info) = self.update_info.clone() {
+                                if update::is_newer(&info.version, update::CURRENT_VERSION) {
+                                    if ui.button(self.tr("download_install_update")).clicked() {
+                                        // Verified download only: SHA256 must match
+                                        // the release SHA256SUMS.txt or nothing runs.
+                                        match update::download_verified_setup(&info) {
+                                            Ok(path) => {
+                                                self.update_status = format!("Verified {}. Launching installer...", path.display());
+                                                let _ = std::process::Command::new(&path).spawn();
+                                            }
+                                            Err(e) => self.update_status = e,
+                                        }
+                                    }
+                                    if ui.button(self.tr("skip_version")).clicked() {
+                                        self.profile.skipped_update_version = info.version.clone();
+                                        self.update_status = format!("Skipped {}", info.tag);
+                                    }
+                                }
+                            }
+                        });
+                        if !self.update_status.is_empty() {
+                            ui.label(egui::RichText::new(&self.update_status).size(11.5).color(DIM));
                         }
-                        ui.label(
-                            egui::RichText::new(
-                                "Download AdiStudio-Setup.exe from the latest release and run it over the old install; your profile and session are preserved.",
-                            )
-                            .size(11.5)
-                            .color(DIM),
-                        );
+                        ui.label(egui::RichText::new("The installer is only launched after its SHA256 matches the release SHA256SUMS.txt. Profile and session are preserved.").size(11.5).color(DIM));
                     }
                     SettingsTab::Hotkeys => {
-                        for (k, v) in [
-                            ("Ctrl+1-9", "Switch scene"),
-                            ("Ctrl+R", "Start/stop recording"),
-                            ("Ctrl+Shift+L", "Start/stop streaming"),
-                            ("Ctrl+P", "Pause LIVE (local)"),
-                            ("Ctrl+D", "Duplicate selected source"),
-                            ("Delete", "Delete selected source"),
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(k).strong().color(TEXT));
-                                ui.label(egui::RichText::new(v).color(DIM));
-                            });
+                        ui.label(egui::RichText::new("Click Bind, then press the key combination. Esc cancels.").size(11.5).color(DIM));
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for (action, _default) in extras::HOTKEY_ACTIONS {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(*action).size(12.0).color(TEXT));
+                                    let current = self.profile.hotkeys.get(*action).cloned().unwrap_or_default();
+                                    ui.label(egui::RichText::new(if current.is_empty() { "(unbound)".into() } else { current }).size(12.0).color(DIM));
+                                    if ui.button("Bind").clicked() {
+                                        self.binding_action = Some(action.to_string());
+                                    }
+                                    if ui.button("Clear").clicked() {
+                                        self.profile.hotkeys.insert(action.to_string(), String::new());
+                                    }
+                                });
+                            }
+                        });
+                        if ui.button("Reset hotkeys").clicked() {
+                            self.profile.hotkeys = extras::default_hotkey_map();
                         }
+                        ui.label(egui::RichText::new("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.").size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.3");
+                        ui.heading("AdiStudio 1.0.4");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -4916,6 +5334,42 @@ impl AdiStudio {
             self.show_settings = false;
         }
     }
+}
+
+/// Load a system font by family name from the OS font folder and use
+/// it as the proportional UI font. Returns false (keeping the default
+/// theme) when no matching font file exists; never fakes success.
+fn apply_named_font(ctx: &egui::Context, family: &str) -> bool {
+    let family = family.trim();
+    if family.is_empty() { apply_theme(ctx); return true; }
+    let dirs: Vec<PathBuf> = if cfg!(windows) {
+        vec![PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts")]
+    } else {
+        vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")]
+    };
+    let needle = family.to_lowercase().replace(' ', "");
+    for dir in dirs {
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() { stack.push(path); continue; }
+                let name = path.file_stem().map(|n| n.to_string_lossy().to_lowercase().replace([' ', '-', '_'], "")).unwrap_or_default();
+                let ext_ok = path.extension().map(|x| ["ttf", "otf"].contains(&x.to_string_lossy().to_lowercase().as_str())).unwrap_or(false);
+                if ext_ok && name.starts_with(&needle) {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        let mut fonts = egui::FontDefinitions::default();
+                        fonts.font_data.insert("user-ui".into(), egui::FontData::from_owned(bytes).into());
+                        fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "user-ui".into());
+                        ctx.set_fonts(fonts);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn apply_theme(ctx: &egui::Context) {
@@ -4954,6 +5408,46 @@ fn apply_theme(ctx: &egui::Context) {
 
 /// Headless integration modes used by the audit tests (same engine as UI).
 fn cli_modes(args: &[String]) -> Option<i32> {
+    if args.iter().any(|a| a == "--bench-encode") {
+        // Honest encode measurement: software OpenH264 path timing +
+        // process RSS. Hardware MF timing is laptop-only (probe lists it).
+        for preset in [OutputPreset::P720_30, OutputPreset::P720_60, OutputPreset::P1080_30, OutputPreset::P1080_60] {
+            let (w, h) = preset.canvas_size(Orientation::Landscape);
+            let mut enc = match encode::Encoders::new(w, h, preset.fps, preset.recommended_video_bitrate_kbps(), 128) {
+                Ok(e) => e,
+                Err(e) => { println!("bench {}: FAIL {e}", preset.short_label()); continue; }
+            };
+            let mut frame = compose::Frame::solid(w, h, [30, 60, 90, 255]);
+            let frames = preset.fps * 2;
+            let t0 = Instant::now();
+            let mut bytes = 0usize;
+            for i in 0..frames {
+                // moving block so inter-frame coding does real work
+                let x = ((i * 17) % (w - 80)) as usize;
+                for y in 40..120usize {
+                    for xx in x..x + 80 {
+                        let idx = (y * w as usize + xx) * 4;
+                        frame.rgba[idx] = 220; frame.rgba[idx + 1] = 80; frame.rgba[idx + 2] = 40;
+                    }
+                }
+                match enc.encode_video(&frame, (i as u64) * 1000 / preset.fps as u64, i == 0) {
+                    Ok(out) => bytes += out.iter().map(|o| o.avcc.len()).sum::<usize>(),
+                    Err(e) => { println!("bench {}: FAIL {e}", preset.short_label()); break; }
+                }
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            let snap = memguard::snapshot();
+            println!(
+                "bench {} {}x{}@{}: {} frames in {:.2}s = {:.1} fps encode, {} bytes, RSS {:.0} MB, realtime={}",
+                preset.short_label(), w, h, preset.fps, frames, secs,
+                frames as f64 / secs.max(0.001), bytes,
+                snap.process_rss_bytes as f64 / 1048576.0,
+                if frames as f64 / secs.max(0.001) >= preset.fps as f64 { "yes" } else { "no" }
+            );
+        }
+        println!("{}", memguard::describe(&memguard::snapshot()));
+        return Some(0);
+    }
     if let Some(pos) = args.iter().position(|a| a == "--probe") {
         let _ = pos;
         let probe = probe::run();

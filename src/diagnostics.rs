@@ -254,6 +254,12 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
     };
     out.push(check(
         g,
+        "Memory Guard",
+        Status::Pass,
+        crate::memguard::describe(&crate::memguard::snapshot()),
+    ));
+    out.push(check(
+        g,
         "Recording folder writable",
         if writable { Status::Pass } else { Status::Fail },
         record_dir.to_string(),

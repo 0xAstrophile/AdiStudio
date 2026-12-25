@@ -29,6 +29,10 @@ pub enum RemoteAction {
     SaveReplay,
     SoundPad(usize),
     Transition,
+    TogglePauseLive,
+    ToggleStudioMode,
+    SoundboardStopAll,
+    CounterIncrement,
 }
 
 pub struct WebRemote {
@@ -69,7 +73,7 @@ button.on{background:#2563eb}.red{background:#dc2626}
 <button onclick="act('desktop')">Desktop Mute</button>
 <button class="red" onclick="act('stream')">Stream</button>
 <button onclick="act('record')">Record</button>
-<button onclick="act('replay')">Save Replay</button></div>
+<button onclick="act('replay')">Save Replay</button><button onclick="act('pause')">Pause LIVE</button><button onclick="act('studio')">Studio Mode</button><button onclick="act('stop_pads')">Stop Soundboard</button><button onclick="act('counter')">Counter +1</button></div>
 <div id="pads"></div>
 <script>
 const q=new URLSearchParams(location.search);const tok=q.get('token')||'';
@@ -193,6 +197,10 @@ fn handle(
                 "replay" => Some(RemoteAction::SaveReplay),
                 "pad" => Some(RemoteAction::SoundPad(i)),
                 "transition" => Some(RemoteAction::Transition),
+                "pause" => Some(RemoteAction::TogglePauseLive),
+                "studio" => Some(RemoteAction::ToggleStudioMode),
+                "stop_pads" => Some(RemoteAction::SoundboardStopAll),
+                "counter" => Some(RemoteAction::CounterIncrement),
                 _ => None,
             };
             match action {
