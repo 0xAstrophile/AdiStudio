@@ -1,0 +1,4090 @@
+//! AdiStudio - lightweight native Rust live studio.
+//! Layout follows the reference studio workspace: menu bar, canvas +
+//! Live Feed, source toolbar, five bottom docks, status bar.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod browser;
+mod capture;
+#[cfg(not(windows))]
+mod capture_linux;
+#[cfg(windows)]
+mod capture_windows;
+mod compose;
+mod encode;
+mod engine;
+mod ingest;
+mod media;
+mod model;
+mod mp4;
+mod platform;
+mod probe;
+mod rtmp;
+mod vcam;
+
+use capture::Providers;
+use compose::ImageCache;
+use engine::{Engine, EngineCmd};
+use model::{Orientation, Profile, Source, SourceKind, TransitionKind};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const BG: egui::Color32 = egui::Color32::from_rgb(13, 16, 23);
+const PANEL: egui::Color32 = egui::Color32::from_rgb(22, 27, 38);
+const PANEL2: egui::Color32 = egui::Color32::from_rgb(28, 34, 48);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(42, 50, 68);
+const TEXT: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
+const DIM: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+const BLUE: egui::Color32 = egui::Color32::from_rgb(37, 99, 235);
+const RED: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
+
+fn profile_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+        PathBuf::from(base).join("AdiStudio").join("profile.json")
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .unwrap_or_else(|_| format!("{}/.config", std::env::var("HOME").unwrap_or_default()));
+        PathBuf::from(base).join("adistudio").join("profile.json")
+    }
+}
+
+fn default_record_dir() -> String {
+    #[cfg(windows)]
+    {
+        let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
+        PathBuf::from(base)
+            .join("Videos")
+            .join("AdiStudio")
+            .display()
+            .to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "{}/Videos/AdiStudio",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    }
+}
+
+fn load_profile() -> Profile {
+    let path = profile_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(mut p) = serde_json::from_str::<Profile>(&text) {
+            if p.scenes.is_empty() {
+                p = Profile::default();
+            }
+            if p.record_dir.is_empty() {
+                p.record_dir = default_record_dir();
+            }
+            p.active_scene = p.active_scene.min(p.scenes.len() - 1);
+            return p;
+        }
+    }
+    let mut p = Profile::default();
+    p.record_dir = default_record_dir();
+    p
+}
+
+fn save_profile(profile: &Profile) {
+    let path = profile_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(profile) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn demo_profile() -> Profile {
+    let mut p = Profile::default();
+    p.record_dir = default_record_dir();
+    for scene in p.scenes.iter_mut() {
+        for src in scene.sources.iter_mut() {
+            if src.kind.is_capture() {
+                src.kind = SourceKind::Color;
+                src.color = if src.name.contains("Camera") {
+                    [37, 99, 235]
+                } else {
+                    [23, 37, 66]
+                };
+            }
+        }
+    }
+    p
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsTab {
+    General,
+    Stream,
+    Output,
+    Audio,
+    Video,
+    Hotkeys,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragMode {
+    Move,
+    Resize,
+}
+
+struct AdiStudio {
+    profile: Profile,
+    program_scene: usize,
+    studio_mode: bool,
+    pause_live: bool,
+    providers: Providers,
+    audio_state: audio::SharedAudio,
+    audio_capture: Option<audio::AudioCapture>,
+    engine: Engine,
+    images: ImageCache,
+    selected_source: Option<u64>,
+    preview_texture: Option<egui::TextureHandle>,
+    program_texture: Option<egui::TextureHandle>,
+    zoom: f32,
+    show_live_feed: bool,
+    show_settings: bool,
+    settings_tab: SettingsTab,
+    show_add_source: bool,
+    add_kind: SourceKind,
+    add_name: String,
+    add_device_id: String,
+    add_visible: bool,
+    show_properties: bool,
+    show_filters: bool,
+    show_about: bool,
+    double_layout: bool,
+    show_soundboard: bool,
+    live_feed_popout: bool,
+    show_shortcuts: bool,
+    show_import: bool,
+    import_path: String,
+    rename_scene: Option<String>,
+    stream_key: String,
+    notice: Option<String>,
+    probe: Option<probe::Probe>,
+    drag: Option<(u64, DragMode, egui::Vec2)>,
+    mic_peak_display: f32,
+    desktop_peak_display: f32,
+    last_save: Instant,
+    demo: bool,
+    // platform (own account, unofficial-lawful)
+    session: Option<platform::Session>,
+    live: platform::LiveFeed,
+    show_signin: bool,
+    show_manage_broadcast: bool,
+    show_boost: bool,
+    show_account: bool,
+    chat_input: String,
+    cookie_paste: String,
+    qr_texture: Option<egui::TextureHandle>,
+    qr_status: String,
+    qr_login: Option<platform::QrLogin>,
+    account_status: String,
+    boost_status: String,
+    group_child_kind: SourceKind,
+}
+
+impl AdiStudio {
+    fn new(demo: bool) -> Self {
+        let profile = if demo { demo_profile() } else { load_profile() };
+        let program_scene = profile.active_scene;
+        let mut providers = Providers::new();
+        let audio_state = audio::new_shared();
+        providers.set_audio(audio_state.clone());
+        let audio_capture = Some(audio::AudioCapture::start_with_app(
+            audio_state.clone(),
+            &profile.mic_device,
+            &profile.desktop_device,
+            profile.desktop_app_pid,
+        ));
+        let engine = Engine::start(profile.clone(), audio_state.clone(), providers.registry());
+        let mut app = Self {
+            profile,
+            program_scene,
+            studio_mode: false,
+            pause_live: false,
+            providers,
+            audio_state,
+            audio_capture,
+            engine,
+            images: ImageCache::new(),
+            selected_source: None,
+            preview_texture: None,
+            program_texture: None,
+            zoom: 1.0,
+            show_live_feed: true,
+            show_settings: false,
+            settings_tab: SettingsTab::General,
+            show_add_source: false,
+            add_kind: SourceKind::DisplayCapture,
+            add_name: String::new(),
+            add_device_id: String::new(),
+            add_visible: true,
+            show_properties: false,
+            show_filters: false,
+            show_about: false,
+            double_layout: false,
+            show_soundboard: false,
+            live_feed_popout: false,
+            show_shortcuts: false,
+            show_import: false,
+            import_path: String::new(),
+            rename_scene: None,
+            stream_key: String::new(),
+            notice: None,
+            probe: None,
+            drag: None,
+            mic_peak_display: 0.0,
+            desktop_peak_display: 0.0,
+            last_save: Instant::now(),
+            demo,
+            session: if demo { None } else { platform::load_session() },
+            live: platform::LiveFeed::new(),
+            show_signin: false,
+            show_manage_broadcast: false,
+            show_boost: false,
+            show_account: false,
+            chat_input: String::new(),
+            cookie_paste: String::new(),
+            qr_texture: None,
+            qr_status: String::new(),
+            qr_login: None,
+            account_status: String::new(),
+            boost_status: String::new(),
+            group_child_kind: SourceKind::Text,
+        };
+        app.sync_providers();
+        app
+    }
+
+    fn sync_providers(&mut self) {
+        fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
+            if src.kind.is_capture() {
+                wanted.push((
+                    src.id,
+                    capture::ProviderConfig {
+                        kind: src.kind,
+                        device_id: src.device_id.clone(),
+                        media_path: src.media_path.clone(),
+                        media_playing: src.media_playing,
+                        media_loop: src.media_loop,
+                        media_volume: src.media_volume,
+                    },
+                ));
+            }
+            for child in &src.children {
+                collect(child, wanted);
+            }
+        }
+        let mut wanted = Vec::new();
+        for scene in &self.profile.scenes {
+            for src in &scene.sources {
+                collect(src, &mut wanted);
+            }
+        }
+        self.providers.sync_cfg(&wanted);
+    }
+
+    fn restart_audio(&mut self) {
+        if let Some(cap) = self.audio_capture.take() {
+            cap.stop();
+        }
+        self.audio_capture = Some(audio::AudioCapture::start_with_app(
+            self.audio_state.clone(),
+            &self.profile.mic_device,
+            &self.profile.desktop_device,
+            self.profile.desktop_app_pid,
+        ));
+    }
+
+    fn active_scene(&self) -> &model::Scene {
+        &self.profile.scenes[self.profile.active_scene]
+    }
+    fn active_scene_mut(&mut self) -> &mut model::Scene {
+        let idx = self.profile.active_scene;
+        &mut self.profile.scenes[idx]
+    }
+    fn selected(&self) -> Option<&Source> {
+        let id = self.selected_source?;
+        self.active_scene().sources.iter().find(|s| s.id == id)
+    }
+    fn selected_mut(&mut self) -> Option<&mut Source> {
+        let id = self.selected_source?;
+        self.active_scene_mut()
+            .sources
+            .iter_mut()
+            .find(|s| s.id == id)
+    }
+
+    fn switch_scene(&mut self, idx: usize) {
+        if idx >= self.profile.scenes.len() {
+            return;
+        }
+        self.profile.active_scene = idx;
+        if !self.studio_mode {
+            self.program_scene = idx;
+        }
+        self.selected_source = None;
+    }
+
+    fn transition(&mut self) {
+        std::mem::swap(&mut self.profile.active_scene, &mut self.program_scene);
+        self.selected_source = None;
+    }
+
+    fn start_recording(&mut self) {
+        let dir = PathBuf::from(&self.profile.record_dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notice = Some(format!("Could not create recording folder: {e}"));
+            return;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("AdiStudio-{secs}.mp4"));
+        self.engine.send(EngineCmd::StartRecord(path));
+    }
+
+    fn toggle_stream(&mut self) {
+        let streaming = self.engine.stats.lock().unwrap().streaming;
+        if streaming {
+            self.engine.send(EngineCmd::StopStream);
+            self.pause_live = false;
+        } else {
+            if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
+                self.settings_tab = SettingsTab::Stream;
+                self.show_settings = true;
+                self.notice =
+                    Some("Enter the Server URL and stream key from your platform first.".into());
+                return;
+            }
+            self.engine.send(EngineCmd::StartStream {
+                url: self.profile.rtmp_url.clone(),
+                key: self.stream_key.clone(),
+            });
+        }
+    }
+
+    fn toggle_record(&mut self) {
+        let recording = self.engine.stats.lock().unwrap().recording;
+        if recording {
+            self.engine.send(EngineCmd::StopRecord);
+        } else {
+            self.start_recording();
+        }
+    }
+}
+
+fn fmt_duration(secs: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+fn panel_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(egui::Stroke::new(1.0, BORDER))
+        .inner_margin(egui::Margin::same(8))
+        .corner_radius(6)
+}
+
+fn dock_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(11.0).color(DIM).strong());
+    ui.add_space(4.0);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Eye,
+    EyeOff,
+    Lock,
+    Unlock,
+    Plus,
+    Trash,
+    Gear,
+    Up,
+    Down,
+}
+
+/// Self-drawn pictogram button (no icon font, no copied assets).
+fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+    let painter = ui.painter();
+    let bg = if resp.hovered() { PANEL } else { PANEL2 };
+    painter.rect_filled(rect, 4.0, bg);
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    let color = if active { AMBER } else { TEXT };
+    let stroke = egui::Stroke::new(1.6, color);
+    let c = rect.center();
+    match icon {
+        Icon::Eye | Icon::EyeOff => {
+            // almond outline + pupil; slash when hidden
+            let pts: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0 * std::f32::consts::TAU;
+                    egui::pos2(c.x + t.cos() * 8.0, c.y + t.sin() * 4.5)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, stroke));
+            painter.circle_filled(c, 2.4, color);
+            if icon == Icon::EyeOff {
+                painter.line_segment(
+                    [egui::pos2(c.x - 8.0, c.y + 6.0), egui::pos2(c.x + 8.0, c.y - 6.0)],
+                    egui::Stroke::new(1.8, RED),
+                );
+            }
+        }
+        Icon::Lock | Icon::Unlock => {
+            let body = egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), egui::vec2(11.0, 8.0));
+            painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(egui::pos2(c.x, c.y + 2.5), 1.8, color);
+            let shackle: Vec<egui::Pos2> = (0..=10)
+                .map(|i| {
+                    let t = std::f32::consts::PI + i as f32 / 10.0 * std::f32::consts::PI;
+                    let lift = if icon == Icon::Unlock && i > 5 { -2.5 } else { 0.0 };
+                    egui::pos2(c.x + t.cos() * 4.0, c.y - 1.5 + t.sin() * 4.0 + lift)
+                })
+                .collect();
+            painter.add(egui::Shape::line(shackle, stroke));
+        }
+        Icon::Plus => {
+            painter.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], stroke);
+            painter.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], stroke);
+        }
+        Icon::Trash => {
+            painter.line_segment([egui::pos2(c.x - 6.0, c.y - 4.0), egui::pos2(c.x + 6.0, c.y - 4.0)], stroke);
+            painter.line_segment([egui::pos2(c.x - 2.0, c.y - 7.0), egui::pos2(c.x + 2.0, c.y - 7.0)], stroke);
+            let body = egui::Rect::from_min_max(egui::pos2(c.x - 4.5, c.y - 3.0), egui::pos2(c.x + 4.5, c.y + 7.0));
+            painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([egui::pos2(c.x, c.y - 1.0), egui::pos2(c.x, c.y + 5.0)], stroke);
+        }
+        Icon::Gear => {
+            painter.circle_stroke(c, 4.0, stroke);
+            painter.circle_filled(c, 1.6, color);
+            for i in 0..8 {
+                let t = i as f32 / 8.0 * std::f32::consts::TAU;
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x + t.cos() * 5.0, c.y + t.sin() * 5.0),
+                        egui::pos2(c.x + t.cos() * 7.5, c.y + t.sin() * 7.5),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        Icon::Up | Icon::Down => {
+            let dir = if icon == Icon::Up { -1.0 } else { 1.0 };
+            let pts = vec![
+                egui::pos2(c.x - 5.0, c.y - dir * 3.0),
+                egui::pos2(c.x, c.y + dir * 3.5),
+                egui::pos2(c.x + 5.0, c.y - dir * 3.0),
+            ];
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0, color)));
+        }
+    }
+    resp.on_hover_text(tooltip)
+}
+
+impl AdiStudio {
+    fn render_texture(
+        &mut self,
+        ctx: &egui::Context,
+        scene_idx: usize,
+        slot: u8,
+        orient: Orientation,
+    ) -> egui::TextureId {
+        let (cw, ch) = orient.canvas_size();
+        let scale = 640.0 / cw.max(ch) as f32;
+        let w = (cw as f32 * scale) as u32;
+        let h = (ch as f32 * scale) as u32;
+        let frames = self.providers.frames();
+        let scene = self.profile.scenes[scene_idx].clone();
+        let frame = compose::render_scene(&scene, w, h, &frames, &mut self.images);
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &frame.rgba);
+        let handle_slot = if slot == 0 {
+            &mut self.preview_texture
+        } else {
+            &mut self.program_texture
+        };
+        match handle_slot {
+            Some(handle) => {
+                handle.set(image, egui::TextureOptions::LINEAR);
+                handle.id()
+            }
+            None => {
+                let handle =
+                    ctx.load_texture(format!("canvas{slot}"), image, egui::TextureOptions::LINEAR);
+                let id = handle.id();
+                *handle_slot = Some(handle);
+                id
+            }
+        }
+    }
+
+    /// Draw canvas for a scene inside `rect`. Interactive when editing.
+    fn canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        scene_idx: usize,
+        slot: u8,
+        interactive: bool,
+        orient: Orientation,
+    ) {
+        let (cw, ch) = orient.canvas_size();
+        let aspect = cw as f32 / ch as f32;
+        let mut size = rect.size();
+        if size.x / size.y > aspect {
+            size.x = size.y * aspect;
+        } else {
+            size.y = size.x / aspect;
+        }
+        if interactive {
+            size *= self.zoom;
+        }
+        let canvas_rect = egui::Rect::from_center_size(rect.center(), size);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(5, 6, 10));
+        let tex = self.render_texture(ui.ctx(), scene_idx, slot, orient);
+        painter.image(
+            tex,
+            canvas_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        // safe-area guide
+        let guide = canvas_rect.shrink(canvas_rect.width() * 0.035);
+        painter.rect_stroke(
+            guide,
+            0.0,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if !interactive {
+            return;
+        }
+        // interaction
+        let response = ui.interact(rect, ui.id().with("canvas"), egui::Sense::click_and_drag());
+        let to_norm = |pos: egui::Pos2| -> egui::Vec2 {
+            egui::vec2(
+                (pos.x - canvas_rect.min.x) / canvas_rect.width(),
+                (pos.y - canvas_rect.min.y) / canvas_rect.height(),
+            )
+        };
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let n = to_norm(pos);
+                // resize handle of selected first
+                let mut started = false;
+                if let Some(src) = self.selected().cloned() {
+                    let corner = egui::vec2(src.x + src.w, src.y + src.h);
+                    if (n - corner).length() < 0.035 && !src.locked {
+                        self.drag = Some((src.id, DragMode::Resize, n));
+                        started = true;
+                    }
+                }
+                if !started {
+                    let scene = self.active_scene().clone();
+                    for src in scene.sources.iter().rev() {
+                        if !src.visible {
+                            continue;
+                        }
+                        if n.x >= src.x
+                            && n.x <= src.x + src.w
+                            && n.y >= src.y
+                            && n.y <= src.y + src.h
+                        {
+                            self.selected_source = Some(src.id);
+                            if !src.locked {
+                                self.drag =
+                                    Some((src.id, DragMode::Move, n - egui::vec2(src.x, src.y)));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if response.dragged() {
+            if let (Some(pos), Some((id, mode, offset))) =
+                (response.interact_pointer_pos(), self.drag)
+            {
+                let n = to_norm(pos);
+                if let Some(src) = self
+                    .active_scene_mut()
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                {
+                    match mode {
+                        DragMode::Move => {
+                            src.x = (n.x - offset.x).clamp(-0.5, 1.0);
+                            src.y = (n.y - offset.y).clamp(-0.5, 1.0);
+                        }
+                        DragMode::Resize => {
+                            src.w = (n.x - src.x).clamp(0.03, 2.0);
+                            src.h = (n.y - src.y).clamp(0.03, 2.0);
+                        }
+                    }
+                }
+            }
+        }
+        if response.drag_stopped() {
+            self.drag = None;
+        }
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let n = to_norm(pos);
+                let scene = self.active_scene().clone();
+                let mut hit = None;
+                for src in scene.sources.iter().rev() {
+                    if src.visible
+                        && n.x >= src.x
+                        && n.x <= src.x + src.w
+                        && n.y >= src.y
+                        && n.y <= src.y + src.h
+                    {
+                        hit = Some(src.id);
+                        break;
+                    }
+                }
+                self.selected_source = hit;
+            }
+        }
+        // selection outline + handles + label
+        if let Some(src) = self.selected().cloned() {
+            let r = egui::Rect::from_min_size(
+                egui::pos2(
+                    canvas_rect.min.x + src.x * canvas_rect.width(),
+                    canvas_rect.min.y + src.y * canvas_rect.height(),
+                ),
+                egui::vec2(src.w * canvas_rect.width(), src.h * canvas_rect.height()),
+            );
+            painter.rect_stroke(
+                r,
+                0.0,
+                egui::Stroke::new(2.0, RED),
+                egui::StrokeKind::Inside,
+            );
+            for corner in [
+                r.min,
+                egui::pos2(r.max.x, r.min.y),
+                egui::pos2(r.min.x, r.max.y),
+                r.max,
+            ] {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(corner, egui::vec2(9.0, 9.0)),
+                    1.0,
+                    egui::Color32::WHITE,
+                );
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(corner, egui::vec2(9.0, 9.0)),
+                    1.0,
+                    egui::Stroke::new(1.5, RED),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let (cw, ch) = orient.canvas_size();
+            let label = format!(
+                "{}  {}x{}",
+                src.name,
+                (src.w * cw as f32) as i32,
+                (src.h * ch as f32) as i32
+            );
+            let label_pos = egui::pos2(r.min.x, (r.min.y - 18.0).max(rect.min.y + 2.0));
+            painter.text(
+                label_pos,
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+
+    fn vu_meter(&self, ui: &mut egui::Ui, peak: f32, muted: bool) {
+        let width = ui.available_width().max(60.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let segments = 28;
+        let db = if peak > 0.0001 {
+            20.0 * peak.log10()
+        } else {
+            -60.0
+        };
+        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        for i in 0..segments {
+            let t = i as f32 / segments as f32;
+            let x = rect.min.x + t * rect.width();
+            let seg = egui::Rect::from_min_size(
+                egui::pos2(x, rect.min.y),
+                egui::vec2(rect.width() / segments as f32 - 1.5, rect.height()),
+            );
+            let lit = !muted && t <= level;
+            let color = if t > 0.88 {
+                RED
+            } else if t > 0.72 {
+                AMBER
+            } else {
+                GREEN
+            };
+            painter.rect_filled(
+                seg,
+                1.0,
+                if lit {
+                    color
+                } else {
+                    egui::Color32::from_rgb(38, 45, 60)
+                },
+            );
+        }
+    }
+
+    fn mixer_channel(&mut self, ui: &mut egui::Ui, title: &str, is_mic: bool) {
+        let (peak_raw, device_name, error, running) = {
+            let st = self.audio_state.lock().unwrap();
+            let ch = if is_mic { &st.mic } else { &st.desktop };
+            (
+                ch.peak,
+                ch.device_name.clone(),
+                ch.error.clone(),
+                ch.running,
+            )
+        };
+        let (gain, muted) = if is_mic {
+            (self.profile.mic_volume, self.profile.mic_muted)
+        } else {
+            (self.profile.desktop_volume, self.profile.desktop_muted)
+        };
+        let display = if is_mic {
+            &mut self.mic_peak_display
+        } else {
+            &mut self.desktop_peak_display
+        };
+        *display = (*display * 0.82).max(peak_raw * gain);
+        let peak = *display;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).size(12.0).color(TEXT).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let db = if gain > 0.001 {
+                    format!("{:.1} dB", 20.0 * gain.log10())
+                } else {
+                    "-inf dB".into()
+                };
+                ui.label(egui::RichText::new(db).size(11.0).color(DIM));
+            });
+        });
+        if let Some(err) = error {
+            ui.label(egui::RichText::new(err).size(10.5).color(AMBER));
+        } else if running && !device_name.is_empty() {
+            ui.label(egui::RichText::new(device_name).size(10.5).color(DIM));
+        }
+        self.vu_meter(ui, peak, muted);
+        ui.horizontal(|ui| {
+            let mut g = gain;
+            let slider = egui::Slider::new(&mut g, 0.0..=2.0)
+                .show_value(false)
+                .trailing_fill(true);
+            if ui
+                .add_sized([ui.available_width() - 64.0, 18.0], slider)
+                .changed()
+            {
+                if is_mic {
+                    self.profile.mic_volume = g;
+                } else {
+                    self.profile.desktop_volume = g;
+                }
+            }
+            let label = if muted { "Muted" } else { "Mute" };
+            let btn = egui::Button::new(egui::RichText::new(label).size(11.0)).fill(if muted {
+                RED
+            } else {
+                PANEL2
+            });
+            if ui.add(btn).clicked() {
+                if is_mic {
+                    self.profile.mic_muted = !self.profile.mic_muted;
+                } else {
+                    self.profile.desktop_muted = !self.profile.desktop_muted;
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for AdiStudio {
+    fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &root_ui.ctx().clone();
+        ctx.request_repaint_after(Duration::from_millis(66));
+        // sync engine config
+        {
+            let mut cfg = self.engine.config.lock().unwrap();
+            cfg.profile = self.profile.clone();
+            cfg.program_scene = self.program_scene;
+            cfg.pause_live = self.pause_live;
+            cfg.alert_text = if self.profile.alert_box {
+                self.live
+                    .state
+                    .lock()
+                    .unwrap()
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == "gift" || e.kind == "follow")
+                    .map(|e| format!("{} {}", e.user, e.text))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+        }
+        if self.last_save.elapsed() > Duration::from_secs(5) && !self.demo {
+            save_profile(&self.profile);
+            self.last_save = Instant::now();
+        }
+        self.hotkeys(ctx);
+
+        let stats = self.engine.stats.lock().unwrap().clone();
+
+        // ---------- menu bar ----------
+        egui::Panel::top("menubar")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("AdiStudio")
+                            .color(TEXT)
+                            .strong()
+                            .size(14.0),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.menu_button("File", |ui| {
+                            if ui.button("Save Profile").clicked() {
+                                save_profile(&self.profile);
+                                self.notice = Some("Profile saved.".into());
+                                ui.close();
+                            }
+                            if ui.button("Export Profile").clicked() {
+                                let dir = PathBuf::from(&self.profile.record_dir);
+                                let _ = std::fs::create_dir_all(&dir);
+                                let path = dir.join("adistudio-profile.json");
+                                match serde_json::to_string_pretty(&self.profile)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|t| {
+                                        std::fs::write(&path, t).map_err(|e| e.to_string())
+                                    }) {
+                                    Ok(_) => {
+                                        self.notice =
+                                            Some(format!("Profile exported to {}", path.display()))
+                                    }
+                                    Err(e) => self.notice = Some(format!("Export failed: {e}")),
+                                }
+                                ui.close();
+                            }
+                            if ui.button("Import Profile...").clicked() {
+                                self.show_import = true;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Exit").clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.menu_button("Edit", |ui| {
+                            if ui.button("Add Scene").clicked() {
+                                self.add_scene();
+                                ui.close();
+                            }
+                            if ui.button("Duplicate Scene").clicked() {
+                                self.duplicate_scene();
+                                ui.close();
+                            }
+                            if ui.button("Rename Scene...").clicked() {
+                                self.rename_scene = Some(self.active_scene().name.clone());
+                                ui.close();
+                            }
+                            if ui.button("Delete Scene").clicked() {
+                                self.delete_scene();
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Add Source...").clicked() {
+                                self.open_add_source();
+                                ui.close();
+                            }
+                            if ui.button("Duplicate Source").clicked() {
+                                self.duplicate_source();
+                                ui.close();
+                            }
+                            if ui.button("Delete Source").clicked() {
+                                self.delete_source();
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button("View", |ui| {
+                            if ui.checkbox(&mut self.studio_mode, "Studio Mode").changed() {
+                                if !self.studio_mode {
+                                    self.program_scene = self.profile.active_scene;
+                                }
+                            }
+                            if ui.checkbox(&mut self.show_live_feed, "Live Feed").changed() {}
+                            if ui.button("Reset Zoom").clicked() {
+                                self.zoom = 1.0;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button("Docks", |ui| {
+                            if ui.checkbox(&mut self.show_live_feed, "Live Feed").changed() {}
+                            if ui.checkbox(&mut self.studio_mode, "Studio Mode").changed() {
+                                if !self.studio_mode {
+                                    self.program_scene = self.profile.active_scene;
+                                }
+                            }
+                            if ui
+                                .checkbox(&mut self.double_layout, "Double Layout")
+                                .changed()
+                            {}
+                            if ui
+                                .checkbox(&mut self.show_soundboard, "Soundboard")
+                                .changed()
+                            {}
+                            if ui.button("Reset Zoom").clicked() {
+                                self.zoom = 1.0;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button("Scenes", |ui| {
+                            let names: Vec<String> =
+                                self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+                            for (i, name) in names.iter().enumerate() {
+                                if ui.button(name).clicked() {
+                                    self.switch_scene(i);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("Sources", |ui| {
+                            for kind in SourceKind::all() {
+                                if ui.button(format!("Add {}", kind.label())).clicked() {
+                                    self.add_kind = kind;
+                                    self.open_add_source();
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("Tools", |ui| {
+                            if ui.button("Hardware Probe").clicked() {
+                                self.probe = Some(probe::run());
+                                self.settings_tab = SettingsTab::About;
+                                self.show_settings = true;
+                                ui.close();
+                            }
+                            if ui.button("Open Recordings Folder").clicked() {
+                                open_folder(&self.profile.record_dir);
+                                ui.close();
+                            }
+                            if ui.button("Refresh Devices").clicked() {
+                                self.refresh_devices();
+                                ui.close();
+                            }
+                            if ui.button("Soundboard").clicked() {
+                                self.show_soundboard = true;
+                                ui.close();
+                            }
+                        });
+                        ui.menu_button("Help", |ui| {
+                            if ui.button("Keyboard Shortcuts").clicked() {
+                                self.show_shortcuts = true;
+                                ui.close();
+                            }
+                            if ui.button("About AdiStudio").clicked() {
+                                self.show_about = true;
+                                ui.close();
+                            }
+                        });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let name = self.profile.scenes[self.program_scene].name.clone();
+                        ui.label(egui::RichText::new(name).color(DIM).size(12.0));
+                        let (dot, label) = if stats.streaming {
+                            (RED, "LIVE")
+                        } else if stats.recording {
+                            (AMBER, "REC")
+                        } else {
+                            (GREEN, "Ready")
+                        };
+                        ui.label(egui::RichText::new(label).color(dot).size(12.0).strong());
+                    });
+                });
+            });
+
+        // ---------- status bar ----------
+        egui::Panel::bottom("statusbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    if stats.streaming {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "LIVE {}",
+                                fmt_duration(stats.stream_secs)
+                            ))
+                            .color(RED)
+                            .strong()
+                            .size(12.0),
+                        );
+                        if self.pause_live {
+                            ui.label(
+                                egui::RichText::new("PAUSED (local)")
+                                    .color(AMBER)
+                                    .size(12.0),
+                            );
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("Offline").color(DIM).size(12.0));
+                    }
+                    if stats.recording {
+                        ui.label(
+                            egui::RichText::new(format!("REC {}", fmt_duration(stats.record_secs)))
+                                .color(RED)
+                                .size(12.0),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Stream Key").clicked() {
+                            self.settings_tab = SettingsTab::Stream;
+                            self.show_settings = true;
+                        }
+                        if ui.button("Settings").clicked() {
+                            self.show_settings = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Target {} kbps - {} FPS - Drops {} - Encoder {:.0}%",
+                                self.profile.video_bitrate_kbps + self.profile.audio_bitrate_kbps,
+                                self.profile.fps,
+                                stats.dropped_frames,
+                                stats.encoder_load_pct
+                            ))
+                            .color(DIM)
+                            .size(11.5),
+                        );
+                        if stats.streaming {
+                            ui.label(
+                                egui::RichText::new(format!("{} kbps", stats.stream_bitrate_kbps))
+                                    .color(GREEN)
+                                    .size(11.5),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // ---------- bottom docks ----------
+        egui::Panel::bottom("docks")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(6)),
+            )
+            .default_size(224.0)
+            .size_range(224.0..=224.0)
+            .resizable(false)
+            .show(root_ui, |ui| {
+                let total = ui.available_width();
+                let widths = [0.17, 0.25, 0.27, 0.13, 0.18];
+                ui.horizontal(|ui| {
+                    for (i, frac) in widths.iter().enumerate() {
+                        let w = total * frac - 6.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(w, 212.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                panel_frame().show(ui, |ui| {
+                                    ui.set_min_height(196.0);
+                                    match i {
+                                        0 => self.dock_scenes(ui),
+                                        1 => self.dock_sources(ui),
+                                        2 => self.dock_mixer(ui),
+                                        3 => self.dock_transitions(ui),
+                                        _ => self.dock_controls(ui, &stats),
+                                    }
+                                });
+                            },
+                        );
+                    }
+                });
+            });
+
+        // ---------- central ----------
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::same(6)),
+            )
+            .show(root_ui, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let toolbar_h = 64.0;
+                let main_rect = egui::Rect::from_min_size(
+                    avail.min,
+                    egui::vec2(avail.width(), avail.height() - toolbar_h),
+                );
+                let feed_w = if self.show_live_feed { 300.0 } else { 0.0 };
+                let canvas_area = egui::Rect::from_min_size(
+                    main_rect.min,
+                    egui::vec2(main_rect.width() - feed_w - 6.0, main_rect.height()),
+                );
+                if self.studio_mode {
+                    let half = (canvas_area.width() - 70.0) / 2.0;
+                    let preview_rect = egui::Rect::from_min_size(
+                        canvas_area.min,
+                        egui::vec2(half, canvas_area.height() - 22.0),
+                    );
+                    let program_rect = egui::Rect::from_min_size(
+                        egui::pos2(canvas_area.min.x + half + 70.0, canvas_area.min.y),
+                        egui::vec2(half, canvas_area.height() - 22.0),
+                    );
+                    ui.painter().text(
+                        preview_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Preview",
+                        egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        program_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Program",
+                        egui::FontId::proportional(12.0),
+                        RED,
+                    );
+                    let preview_idx = self.profile.active_scene;
+                    let program_idx = self.program_scene;
+                    let orient = self.profile.orientation;
+                    self.canvas(ui, preview_rect, preview_idx, 0, true, orient);
+                    self.canvas(ui, program_rect, program_idx, 1, false, orient);
+                    let btn_rect = egui::Rect::from_center_size(
+                        egui::pos2(canvas_area.min.x + half + 35.0, canvas_area.center().y),
+                        egui::vec2(64.0, 34.0),
+                    );
+                    if ui
+                        .put(btn_rect, egui::Button::new("Transition").fill(BLUE))
+                        .clicked()
+                    {
+                        self.transition();
+                    }
+                } else if self.double_layout {
+                    // Double Layout: same scene previewed in landscape and
+                    // portrait side by side. Output stays the selected
+                    // orientation (see AUDIT.md deviation note).
+                    let idx = self.profile.active_scene;
+                    let land_w = canvas_area.width() * 0.62;
+                    let land_rect = egui::Rect::from_min_size(
+                        canvas_area.min,
+                        egui::vec2(land_w, canvas_area.height() - 22.0),
+                    );
+                    let port_rect = egui::Rect::from_min_size(
+                        egui::pos2(canvas_area.min.x + land_w + 6.0, canvas_area.min.y),
+                        egui::vec2(
+                            canvas_area.width() - land_w - 6.0,
+                            canvas_area.height() - 22.0,
+                        ),
+                    );
+                    self.canvas(ui, land_rect, idx, 0, true, Orientation::Landscape);
+                    self.canvas(ui, port_rect, idx, 1, false, Orientation::Portrait);
+                    ui.painter().text(
+                        land_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Landscape",
+                        egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                    ui.painter().text(
+                        port_rect.min + egui::vec2(4.0, 2.0),
+                        egui::Align2::LEFT_TOP,
+                        "Portrait",
+                        egui::FontId::proportional(12.0),
+                        DIM,
+                    );
+                } else {
+                    let idx = self.profile.active_scene;
+                    let orient = self.profile.orientation;
+                    self.canvas(ui, canvas_area, idx, 0, true, orient);
+                }
+                if self.show_live_feed {
+                    let feed_rect = egui::Rect::from_min_size(
+                        egui::pos2(main_rect.max.x - feed_w, main_rect.min.y),
+                        egui::vec2(feed_w, main_rect.height()),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(feed_rect), |ui| {
+                        self.live_feed(ui, &stats);
+                    });
+                }
+                // zoom + readout row + source toolbar
+                let toolbar_rect = egui::Rect::from_min_size(
+                    egui::pos2(avail.min.x, avail.max.y - toolbar_h),
+                    egui::vec2(avail.width(), toolbar_h),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
+                    self.source_toolbar(ui);
+                });
+            });
+
+        self.dialogs(ctx, &stats);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.demo {
+            save_profile(&self.profile);
+        }
+        self.providers.stop_all();
+        if let Some(cap) = self.audio_capture.take() {
+            cap.stop();
+        }
+    }
+}
+
+impl AdiStudio {
+    fn add_scene(&mut self) {
+        let n = self.profile.scenes.len() + 1;
+        let mut scene = model::Scene {
+            name: format!("Scene {n}"),
+            sources: vec![],
+        };
+        let mut bg = self.profile.new_source(SourceKind::Color);
+        bg.name = "Background".into();
+        scene.sources.push(bg);
+        self.profile.scenes.push(scene);
+        let idx = self.profile.scenes.len() - 1;
+        self.switch_scene(idx);
+    }
+    fn duplicate_scene(&mut self) {
+        let mut scene = self.active_scene().clone();
+        scene.name = format!("{} Copy", scene.name);
+        for src in scene.sources.iter_mut() {
+            src.id = self.profile.next_id;
+            self.profile.next_id += 1;
+        }
+        self.profile.scenes.push(scene);
+        let idx = self.profile.scenes.len() - 1;
+        self.switch_scene(idx);
+        self.sync_providers();
+    }
+    fn delete_scene(&mut self) {
+        if self.profile.scenes.len() <= 1 {
+            self.notice = Some("At least one scene is required.".into());
+            return;
+        }
+        let idx = self.profile.active_scene;
+        self.profile.scenes.remove(idx);
+        let new_idx = idx.min(self.profile.scenes.len() - 1);
+        self.program_scene = self.program_scene.min(self.profile.scenes.len() - 1);
+        self.switch_scene(new_idx);
+        self.sync_providers();
+    }
+    fn open_add_source(&mut self) {
+        self.add_name = self.add_kind.label().to_string();
+        self.add_device_id = match self.add_kind {
+            SourceKind::DisplayCapture => capture::list_monitors()
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default(),
+            SourceKind::WindowCapture | SourceKind::GameCapture => capture::list_windows()
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default(),
+            SourceKind::Camera => capture::list_cameras()
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.show_add_source = true;
+    }
+    fn duplicate_source(&mut self) {
+        if let Some(src) = self.selected().cloned() {
+            let mut copy = src;
+            copy.id = self.profile.next_id;
+            self.profile.next_id += 1;
+            copy.name = format!("{} Copy", copy.name);
+            copy.x = (copy.x + 0.03).min(0.95);
+            copy.y = (copy.y + 0.03).min(0.95);
+            let id = copy.id;
+            self.active_scene_mut().sources.push(copy);
+            self.selected_source = Some(id);
+            self.sync_providers();
+        }
+    }
+    fn delete_source(&mut self) {
+        if let Some(id) = self.selected_source {
+            self.active_scene_mut().sources.retain(|s| s.id != id);
+            self.selected_source = None;
+            self.sync_providers();
+        }
+    }
+    fn refresh_devices(&mut self) {
+        self.probe = Some(probe::run());
+        self.sync_providers();
+        self.restart_audio();
+        self.notice = Some("Devices refreshed.".into());
+    }
+
+    fn dock_scenes(&mut self, ui: &mut egui::Ui) {
+        dock_header(ui, "Scenes");
+        ui.horizontal(|ui| {
+            for (orient, label) in [
+                (Orientation::Landscape, "Landscape"),
+                (Orientation::Portrait, "Portrait"),
+            ] {
+                let active = self.profile.orientation == orient;
+                let btn = egui::Button::new(egui::RichText::new(label).size(11.5))
+                    .fill(if active { BLUE } else { PANEL2 });
+                if ui.add(btn).clicked() {
+                    self.profile.orientation = orient;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let names: Vec<String> = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+        egui::ScrollArea::vertical()
+            .id_salt("scenes")
+            .max_height(86.0)
+            .show(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    let is_preview = i == self.profile.active_scene;
+                    let is_program = i == self.program_scene;
+                    let label = if self.studio_mode && is_program {
+                        format!("> {name}")
+                    } else {
+                        name.clone()
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
+                        .fill(if is_preview { BLUE } else { PANEL2 });
+                    if ui.add_sized([ui.available_width(), 24.0], btn).clicked() {
+                        self.switch_scene(i);
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Plus, "Add scene", false).clicked() {
+                self.add_scene();
+            }
+            if icon_button(ui, Icon::Trash, "Delete scene", false).clicked() {
+                self.delete_scene();
+            }
+            if icon_button(ui, Icon::Up, "Move scene up", false).clicked() {
+                let i = self.profile.active_scene;
+                if i > 0 {
+                    self.profile.scenes.swap(i, i - 1);
+                    self.profile.active_scene = i - 1;
+                    if self.program_scene == i {
+                        self.program_scene = i - 1;
+                    } else if self.program_scene == i - 1 {
+                        self.program_scene = i;
+                    }
+                }
+            }
+            if icon_button(ui, Icon::Down, "Move scene down", false).clicked() {
+                let i = self.profile.active_scene;
+                if i + 1 < self.profile.scenes.len() {
+                    self.profile.scenes.swap(i, i + 1);
+                    self.profile.active_scene = i + 1;
+                    if self.program_scene == i {
+                        self.program_scene = i + 1;
+                    } else if self.program_scene == i + 1 {
+                        self.program_scene = i;
+                    }
+                }
+            }
+            if ui
+                .button("Import")
+                .on_hover_text("Import profile")
+                .clicked()
+            {
+                self.show_import = true;
+            }
+        });
+        let dbl = egui::Button::new(egui::RichText::new("Double Layout").size(11.5))
+            .fill(if self.double_layout { BLUE } else { PANEL2 });
+        if ui.add_sized([ui.available_width(), 22.0], dbl).clicked() {
+            self.double_layout = !self.double_layout;
+        }
+    }
+
+    fn dock_sources(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            dock_header(ui, "Sources");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(self.profile.orientation.label())
+                        .size(10.5)
+                        .color(DIM),
+                );
+            });
+        });
+        let sources = self.active_scene().sources.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("sources")
+            .max_height(104.0)
+            .show(ui, |ui| {
+                for src in sources.iter().rev() {
+                    ui.horizontal(|ui| {
+                        if icon_button(
+                            ui,
+                            if src.visible { Icon::Eye } else { Icon::EyeOff },
+                            "Show/hide",
+                            !src.visible,
+                        )
+                        .clicked()
+                        {
+                            if let Some(s) = self
+                                .active_scene_mut()
+                                .sources
+                                .iter_mut()
+                                .find(|s| s.id == src.id)
+                            {
+                                s.visible = !s.visible;
+                            }
+                        }
+                        if icon_button(
+                            ui,
+                            if src.locked { Icon::Lock } else { Icon::Unlock },
+                            "Lock/unlock",
+                            src.locked,
+                        )
+                        .clicked()
+                        {
+                            if let Some(s) = self
+                                .active_scene_mut()
+                                .sources
+                                .iter_mut()
+                                .find(|s| s.id == src.id)
+                            {
+                                s.locked = !s.locked;
+                            }
+                        }
+                        let selected = self.selected_source == Some(src.id);
+                        let label = src.name.clone();
+                        let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
+                            .fill(if selected { BLUE } else { PANEL2 });
+                        if ui.add_sized([ui.available_width(), 22.0], btn).clicked() {
+                            self.selected_source = Some(src.id);
+                        }
+                    });
+                }
+            });
+        ui.horizontal(|ui| {
+            if icon_button(ui, Icon::Plus, "Add source", false).clicked() {
+                self.open_add_source();
+            }
+            if icon_button(ui, Icon::Trash, "Delete source", false).clicked() {
+                self.delete_source();
+            }
+            if icon_button(ui, Icon::Gear, "Properties", false).clicked() {
+                if self.selected_source.is_some() {
+                    self.show_properties = true;
+                }
+            }
+            if icon_button(ui, Icon::Up, "Bring forward", false).clicked() {
+                self.move_source(1);
+            }
+            if icon_button(ui, Icon::Down, "Send backward", false).clicked() {
+                self.move_source(-1);
+            }
+        });
+    }
+
+    fn move_source(&mut self, dir: i32) {
+        let Some(id) = self.selected_source else {
+            return;
+        };
+        let scene = self.active_scene_mut();
+        if let Some(pos) = scene.sources.iter().position(|s| s.id == id) {
+            let new = pos as i32 + dir;
+            if new >= 0 && (new as usize) < scene.sources.len() {
+                scene.sources.swap(pos, new as usize);
+            }
+        }
+    }
+
+    fn dock_mixer(&mut self, ui: &mut egui::Ui) {
+        dock_header(ui, "Audio Mixer");
+        self.mixer_channel(ui, "Desktop Audio", false);
+        ui.add_space(6.0);
+        self.mixer_channel(ui, "Mic/Aux", true);
+    }
+
+    fn dock_transitions(&mut self, ui: &mut egui::Ui) {
+        dock_header(ui, "Scene Transitions");
+        egui::ComboBox::from_id_salt("transition")
+            .selected_text(self.profile.transition.label())
+            .show_ui(ui, |ui| {
+                for t in [TransitionKind::Cut, TransitionKind::Fade] {
+                    ui.selectable_value(&mut self.profile.transition, t, t.label());
+                }
+            });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Duration").size(11.5).color(DIM));
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut self.profile.transition_ms)
+                    .range(0..=2000)
+                    .speed(10),
+            );
+            ui.label(egui::RichText::new("ms").size(11.5).color(DIM));
+        });
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{} - {} FPS",
+                self.profile.orientation.label(),
+                self.profile.fps
+            ))
+            .size(11.0)
+            .color(DIM),
+        );
+    }
+
+    fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
+        dock_header(ui, "Controls");
+        let stream_label = if stats.streaming {
+            format!("Stop Streaming {}", fmt_duration(stats.stream_secs))
+        } else {
+            "Start Streaming".into()
+        };
+        if ui
+            .add_sized(
+                [ui.available_width(), 30.0],
+                egui::Button::new(
+                    egui::RichText::new(stream_label)
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                )
+                .fill(RED),
+            )
+            .clicked()
+        {
+            self.toggle_stream();
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized(
+                    [ui.available_width() * 0.58, 24.0],
+                    egui::Button::new("Manage Broadcast"),
+                )
+                .clicked()
+            {
+                self.show_manage_broadcast = true;
+            }
+            let pause_label = if self.pause_live {
+                "Resume LIVE"
+            } else {
+                "Pause LIVE"
+            };
+            let btn =
+                egui::Button::new(pause_label).fill(if self.pause_live { AMBER } else { PANEL2 });
+            if ui.add_sized([ui.available_width(), 24.0], btn).clicked() {
+                self.pause_live = !self.pause_live;
+            }
+        });
+        let rec_label = if stats.recording {
+            format!("Stop Recording {}", fmt_duration(stats.record_secs))
+        } else {
+            "Start Recording".into()
+        };
+        if ui
+            .add_sized([ui.available_width(), 26.0], egui::Button::new(rec_label))
+            .clicked()
+        {
+            self.toggle_record();
+        }
+        ui.horizontal(|ui| {
+            let studio_btn =
+                egui::Button::new("Studio Mode").fill(if self.studio_mode { BLUE } else { PANEL2 });
+            if ui
+                .add_sized([ui.available_width() * 0.52, 24.0], studio_btn)
+                .clicked()
+            {
+                self.studio_mode = !self.studio_mode;
+                if !self.studio_mode {
+                    self.program_scene = self.profile.active_scene;
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 24.0], egui::Button::new("Settings"))
+                .clicked()
+            {
+                self.show_settings = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let account_label = match &self.session {
+                Some(sess) if sess.is_logged_in() => {
+                    if sess.username.is_empty() {
+                        "Account".into()
+                    } else {
+                        format!("@{}", sess.username)
+                    }
+                }
+                _ => "Sign In".into(),
+            };
+            if ui
+                .add_sized([ui.available_width() * 0.52, 24.0], egui::Button::new(account_label))
+                .clicked()
+            {
+                if self.session.as_ref().map(|s| s.is_logged_in()).unwrap_or(false) {
+                    self.show_account = true;
+                } else {
+                    self.show_signin = true;
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 24.0], egui::Button::new("Boost"))
+                .clicked()
+            {
+                self.show_boost = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let vcam_label = if vcam::is_enabled() {
+                "Stop Virtual Camera"
+            } else {
+                "Start Virtual Camera"
+            };
+            if ui
+                .add_sized([ui.available_width() * 0.62, 24.0], egui::Button::new(vcam_label))
+                .clicked()
+            {
+                if vcam::is_enabled() {
+                    vcam::stop();
+                    self.profile.virtual_camera = false;
+                    self.notice = Some("Virtual camera stopped.".into());
+                } else {
+                    match vcam::start() {
+                        Ok(msg) => {
+                            self.profile.virtual_camera = true;
+                            self.notice = Some(msg);
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+            }
+            if ui
+                .add_sized([ui.available_width(), 24.0], egui::Button::new("Refresh"))
+                .on_hover_text("Refresh Devices")
+                .clicked()
+            {
+                self.refresh_devices();
+            }
+        });
+    }
+
+    fn live_feed(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
+        panel_frame().show(ui, |ui| {
+            ui.set_min_height(ui.available_height() - 16.0);
+            ui.horizontal(|ui| {
+                let dot = if stats.streaming { GREEN } else { DIM };
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+                ui.label(egui::RichText::new("Live Feed").color(TEXT).strong().size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Settings").clicked() {
+                        self.settings_tab = SettingsTab::Stream;
+                        self.show_settings = true;
+                    }
+                    if ui.button("Pop out").on_hover_text("Open Live Feed in its own window").clicked() {
+                        self.live_feed_popout = true;
+                    }
+                });
+            });
+            ui.separator();
+            let live_state = self.live.state.lock().unwrap();
+            let viewers = live_state.viewers;
+            let likes = live_state.likes;
+            let connected = live_state.connected;
+            let live_status = live_state.status.clone();
+            let events: Vec<platform::LiveEvent> = live_state.events.clone();
+            drop(live_state);
+            let rows: Vec<(String, String)> = vec![
+                (
+                    "Status".into(),
+                    if stats.streaming {
+                        format!("LIVE {}", fmt_duration(stats.stream_secs))
+                    } else {
+                        "Offline".into()
+                    },
+                ),
+                ("Viewers".into(), viewers.to_string()),
+                ("Likes".into(), likes.to_string()),
+                (
+                    "Recording".into(),
+                    if stats.recording {
+                        fmt_duration(stats.record_secs)
+                    } else {
+                        "Off".into()
+                    },
+                ),
+                ("Stream bitrate".into(), format!("{} kbps", stats.stream_bitrate_kbps)),
+                (
+                    "Canvas".into(),
+                    format!(
+                        "{} - {} FPS{}",
+                        self.profile.orientation.label(),
+                        self.profile.fps,
+                        if stats.dual_recording || stats.dual_streaming {
+                            " + dual"
+                        } else {
+                            ""
+                        }
+                    ),
+                ),
+            ];
+            for (k, v) in rows {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(k).size(12.0).color(DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                    });
+                });
+            }
+            if let Some(err) = &stats.last_error {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).size(11.5).color(AMBER));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.profile.alert_box, "Alert Box");
+                ui.checkbox(&mut self.profile.viewer_wishes, "Viewer Wishes");
+            });
+            ui.horizontal(|ui| {
+                if connected {
+                    if ui.button("Disconnect Live Feed").clicked() {
+                        self.live.disconnect();
+                    }
+                } else if ui.button("Connect Live Feed").clicked() {
+                    match &self.session {
+                        Some(sess) if sess.is_logged_in() => {
+                            self.live.connect(sess.clone(), sess.username.clone());
+                        }
+                        _ => {
+                            self.show_signin = true;
+                            self.notice = Some(
+                                "Sign in with your own account first to connect Live Feed.".into(),
+                            );
+                        }
+                    }
+                }
+                if !live_status.is_empty() {
+                    ui.label(egui::RichText::new(&live_status).size(10.5).color(DIM));
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Chat / gifts / follows").size(11.0).color(DIM).strong());
+            egui::ScrollArea::vertical()
+                .id_salt("live_events")
+                .max_height(200.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if events.is_empty() && stats.events.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No live events yet. Sign in, go LIVE, then Connect Live Feed.")
+                                .size(11.5)
+                                .color(DIM),
+                        );
+                    }
+                    for ev in &stats.events {
+                        ui.label(egui::RichText::new(ev).size(11.0).color(DIM));
+                    }
+                    for ev in &events {
+                        let (color, prefix) = match ev.kind.as_str() {
+                            "gift" => (AMBER, "Gift"),
+                            "follow" => (GREEN, "Follow"),
+                            "join" => (DIM, "Join"),
+                            "system" => (DIM, "System"),
+                            _ => (TEXT, "Chat"),
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("[{prefix}] {}: {}", ev.user, ev.text))
+                                .size(11.5)
+                                .color(color),
+                        );
+                    }
+                    if self.profile.viewer_wishes {
+                        let wishes: Vec<&platform::LiveEvent> = events
+                            .iter()
+                            .filter(|e| e.kind == "chat" && e.text.to_lowercase().contains("wish"))
+                            .collect();
+                        if !wishes.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Viewer Wishes").size(11.0).color(AMBER).strong());
+                            for w in wishes {
+                                ui.label(
+                                    egui::RichText::new(format!("{}: {}", w.user, w.text))
+                                        .size(11.5)
+                                        .color(TEXT),
+                                );
+                            }
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let resp = ui.add_sized(
+                    [ui.available_width() - 64.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.chat_input)
+                        .hint_text("Send a message to your LIVE chat..."),
+                );
+                let send = ui.button("Send").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if send && !self.chat_input.trim().is_empty() {
+                    let text = self.chat_input.trim().to_owned();
+                    match &self.session {
+                        Some(sess) if sess.is_logged_in() => {
+                            let room_id = self.live.state.lock().unwrap().room_id.clone();
+                            match platform::send_chat(sess, &room_id, &text) {
+                                Ok(_) => {
+                                    self.live.push("chat", &sess.username, &text);
+                                    self.chat_input.clear();
+                                }
+                                Err(e) => self.notice = Some(e),
+                            }
+                        }
+                        _ => {
+                            self.show_signin = true;
+                            self.notice =
+                                Some("Sign in with your own account to send chat.".into());
+                        }
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Unofficial connection to your own account. Platform may restrict unofficial clients; AdiStudio never claims this is safe.",
+                )
+                .size(10.5)
+                .color(AMBER),
+            );
+        });
+    }
+
+    fn source_toolbar(&mut self, ui: &mut egui::Ui) {
+        panel_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.button("-").clicked() {
+                    self.zoom = (self.zoom - 0.1).max(0.4);
+                }
+                ui.label(
+                    egui::RichText::new(format!("{}%", (self.zoom * 100.0) as i32))
+                        .size(11.5)
+                        .color(DIM),
+                );
+                if ui.button("+").clicked() {
+                    self.zoom = (self.zoom + 0.1).min(2.0);
+                }
+                if ui.button("Scale to Window").clicked() {
+                    self.zoom = 1.0;
+                }
+                let (cw, ch) = self.profile.orientation.canvas_size();
+                ui.label(
+                    egui::RichText::new(format!("{cw} x {ch} | {} FPS", self.profile.fps))
+                        .size(11.5)
+                        .color(DIM),
+                );
+            });
+            ui.horizontal(|ui| {
+                let Some(src) = self.selected().cloned() else {
+                    ui.label(
+                        egui::RichText::new(
+                            "No source selected - click a source in the canvas or list.",
+                        )
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    return;
+                };
+                ui.label(
+                    egui::RichText::new(&src.name)
+                        .size(12.0)
+                        .color(TEXT)
+                        .strong(),
+                );
+                if ui.button("Properties").clicked() {
+                    self.show_properties = true;
+                }
+                if ui.button("Filters").clicked() {
+                    self.show_filters = true;
+                }
+                let (cw, ch) = self.profile.orientation.canvas_size();
+                let mut x = (src.x * cw as f32) as i32;
+                let mut y = (src.y * ch as f32) as i32;
+                let mut w = (src.w * cw as f32) as i32;
+                let mut h = (src.h * ch as f32) as i32;
+                ui.label(egui::RichText::new("X").size(11.0).color(DIM));
+                let cx = ui
+                    .add(egui::DragValue::new(&mut x).range(-2000..=4000))
+                    .changed();
+                ui.label(egui::RichText::new("Y").size(11.0).color(DIM));
+                let cy = ui
+                    .add(egui::DragValue::new(&mut y).range(-2000..=4000))
+                    .changed();
+                ui.label(egui::RichText::new("W").size(11.0).color(DIM));
+                let cw_changed = ui
+                    .add(egui::DragValue::new(&mut w).range(10..=4000))
+                    .changed();
+                ui.label(egui::RichText::new("H").size(11.0).color(DIM));
+                let ch_changed = ui
+                    .add(egui::DragValue::new(&mut h).range(10..=4000))
+                    .changed();
+                if cx || cy || cw_changed || ch_changed {
+                    if let Some(s) = self.selected_mut() {
+                        s.x = x as f32 / cw as f32;
+                        s.y = y as f32 / ch as f32;
+                        s.w = w as f32 / cw as f32;
+                        s.h = h as f32 / ch as f32;
+                    }
+                }
+                if ui.button("Fit").clicked() {
+                    self.fit_source(false);
+                }
+                if ui.button("Fill").clicked() {
+                    self.fit_source(true);
+                }
+                if ui.button("Stretch").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.x = 0.0;
+                        s.y = 0.0;
+                        s.w = 1.0;
+                        s.h = 1.0;
+                    }
+                }
+                if ui.button("Center").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.x = (1.0 - s.w) / 2.0;
+                        s.y = (1.0 - s.h) / 2.0;
+                    }
+                }
+                if ui.button("Flip H").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.flip_h = !s.flip_h;
+                    }
+                }
+                if ui.button("Flip V").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.flip_v = !s.flip_v;
+                    }
+                }
+                if ui.button("Reset").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        let kind = s.kind;
+                        let id = s.id;
+                        let name = s.name.clone();
+                        let device_id = s.device_id.clone();
+                        *s = Source::new(id, kind, id as usize);
+                        s.name = name;
+                        s.device_id = device_id;
+                    }
+                }
+            });
+        });
+    }
+
+    fn fit_source(&mut self, fill: bool) {
+        let Some(src) = self.selected().cloned() else {
+            return;
+        };
+        // source intrinsic aspect from capture frame or image, else keep
+        let aspect = if src.kind.is_capture() {
+            self.providers
+                .state(src.id)
+                .and_then(|st| {
+                    let st = st.lock().unwrap();
+                    if st.width > 0 && st.height > 0 {
+                        Some(st.width as f32 / st.height as f32)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(16.0 / 9.0)
+        } else if src.kind == SourceKind::Image {
+            16.0 / 9.0
+        } else {
+            return;
+        };
+        let (cw, ch) = self.profile.orientation.canvas_size();
+        let canvas_aspect = cw as f32 / ch as f32;
+        let (w, h) = if (aspect > canvas_aspect) != fill {
+            (1.0, canvas_aspect / aspect)
+        } else {
+            (aspect / canvas_aspect, 1.0)
+        };
+        if let Some(s) = self.selected_mut() {
+            s.w = w;
+            s.h = h;
+            s.x = (1.0 - w) / 2.0;
+            s.y = (1.0 - h) / 2.0;
+        }
+    }
+
+    fn hotkeys(&mut self, ctx: &egui::Context) {
+        let (record, stream, pause, delete, duplicate, scenes) = ctx.input(|i| {
+            let mut scenes = None;
+            for n in 1..=9usize {
+                let key = match n {
+                    1 => egui::Key::Num1,
+                    2 => egui::Key::Num2,
+                    3 => egui::Key::Num3,
+                    4 => egui::Key::Num4,
+                    5 => egui::Key::Num5,
+                    6 => egui::Key::Num6,
+                    7 => egui::Key::Num7,
+                    8 => egui::Key::Num8,
+                    _ => egui::Key::Num9,
+                };
+                if i.modifiers.ctrl && i.key_pressed(key) {
+                    scenes = Some(n - 1);
+                }
+            }
+            (
+                i.modifiers.ctrl && i.key_pressed(egui::Key::R),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::L),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::P),
+                i.key_pressed(egui::Key::Delete),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::D),
+                scenes,
+            )
+        });
+        if record {
+            self.toggle_record();
+        }
+        if stream {
+            self.toggle_stream();
+        }
+        if pause {
+            self.pause_live = !self.pause_live;
+        }
+        if delete {
+            self.delete_source();
+        }
+        if duplicate {
+            self.duplicate_source();
+        }
+        if let Some(idx) = scenes {
+            self.switch_scene(idx);
+        }
+    }
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn open_folder(path: &str) {
+    let _ = std::fs::create_dir_all(path);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+impl AdiStudio {
+    fn dialogs(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
+        if self.live_feed_popout {
+            let stats = stats.clone();
+            let orient = self.profile.orientation;
+            let fps = self.profile.fps;
+            let mut close = false;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("live-feed-popout"),
+                egui::ViewportBuilder::default()
+                    .with_title("AdiStudio - Live Feed")
+                    .with_inner_size([340.0, 520.0])
+                    .with_always_on_top(),
+                |ui, _class| {
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        close = true;
+                    }
+                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Live Feed")
+                                .color(TEXT)
+                                .strong()
+                                .size(15.0),
+                        );
+                        ui.separator();
+                        let rows = [
+                            (
+                                "Status",
+                                if stats.streaming {
+                                    format!("LIVE {}", fmt_duration(stats.stream_secs))
+                                } else {
+                                    "Offline".into()
+                                },
+                            ),
+                            (
+                                "Recording",
+                                if stats.recording {
+                                    fmt_duration(stats.record_secs)
+                                } else {
+                                    "Off".into()
+                                },
+                            ),
+                            (
+                                "Stream bitrate",
+                                format!("{} kbps", stats.stream_bitrate_kbps),
+                            ),
+                            ("Encoded frames", stats.encoded_frames.to_string()),
+                            ("Dropped frames", stats.dropped_frames.to_string()),
+                            ("Canvas", format!("{} - {} FPS", orient.label(), fps)),
+                        ];
+                        for (k, v) in rows {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(k).size(12.0).color(DIM));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                                    },
+                                );
+                            });
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Session events")
+                                .size(11.0)
+                                .color(DIM)
+                                .strong(),
+                        );
+                        if stats.events.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No events yet. Start recording or streaming.")
+                                    .size(11.5)
+                                    .color(DIM),
+                            );
+                        } else {
+                            for ev in stats.events.iter().rev().take(30) {
+                                ui.label(egui::RichText::new(ev).size(11.5).color(TEXT));
+                            }
+                        }
+                    });
+                },
+            );
+            if close {
+                self.live_feed_popout = false;
+            }
+        }
+        if self.show_soundboard {
+            self.soundboard_dialog(ctx);
+        }
+        if let Some(notice) = self.notice.clone() {
+            let mut open = true;
+            egui::Window::new("AdiStudio")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(notice);
+                    if ui.button("OK").clicked() {
+                        self.notice = None;
+                    }
+                });
+            if !open {
+                self.notice = None;
+            }
+        }
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("About AdiStudio")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.heading("AdiStudio 1.0.0");
+                    ui.label("Lightweight native Rust live studio for Windows.");
+                    ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
+                    ui.add_space(6.0);
+                    ui.label("AdiStudio is independent software. It is not affiliated with TikTok, ByteDance, or any streaming platform.");
+                    ui.label("Open source under MIT OR Apache-2.0. Encoder: OpenH264 (BSD-2-Clause), AAC: soundkit-aac (MIT).");
+                });
+            self.show_about = open;
+        }
+        if self.show_shortcuts {
+            let mut open = true;
+            egui::Window::new("Keyboard Shortcuts")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    for (k, v) in [
+                        ("Ctrl+1-9", "Switch scene"),
+                        ("Ctrl+R", "Start/stop recording"),
+                        ("Ctrl+Shift+L", "Start/stop streaming"),
+                        ("Ctrl+P", "Pause LIVE (local)"),
+                        ("Ctrl+D", "Duplicate selected source"),
+                        ("Delete", "Delete selected source"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(k).strong().color(TEXT));
+                            ui.label(egui::RichText::new(v).color(DIM));
+                        });
+                    }
+                });
+            self.show_shortcuts = open;
+        }
+        if self.show_import {
+            let mut open = true;
+            egui::Window::new("Import Profile")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Profile JSON path:");
+                    ui.text_edit_singleline(&mut self.import_path);
+                    ui.horizontal(|ui| {
+                        if ui.button("Import").clicked() {
+                            match std::fs::read_to_string(self.import_path.trim())
+                                .map_err(|e| e.to_string())
+                                .and_then(|t| {
+                                    serde_json::from_str::<Profile>(&t).map_err(|e| e.to_string())
+                                }) {
+                                Ok(mut p) => {
+                                    if p.scenes.is_empty() {
+                                        self.notice = Some("Profile has no scenes.".into());
+                                    } else {
+                                        if p.record_dir.is_empty() {
+                                            p.record_dir = default_record_dir();
+                                        }
+                                        p.active_scene = p.active_scene.min(p.scenes.len() - 1);
+                                        self.program_scene = p.active_scene;
+                                        self.profile = p;
+                                        self.selected_source = None;
+                                        self.sync_providers();
+                                        self.restart_audio();
+                                        self.notice = Some("Profile imported.".into());
+                                        self.show_import = false;
+                                    }
+                                }
+                                Err(e) => self.notice = Some(format!("Import failed: {e}")),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_import = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_import = false;
+            }
+        }
+        if let Some(mut name) = self.rename_scene.clone() {
+            let mut open = true;
+            egui::Window::new("Rename Scene")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut name);
+                    ui.horizontal(|ui| {
+                        if ui.button("Rename").clicked() {
+                            if !name.trim().is_empty() {
+                                self.active_scene_mut().name = name.trim().to_string();
+                            }
+                            self.rename_scene = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.rename_scene = None;
+                        }
+                    });
+                });
+            if self.rename_scene.is_some() {
+                self.rename_scene = Some(name);
+            }
+            if !open {
+                self.rename_scene = None;
+            }
+        }
+        if self.show_add_source {
+            self.add_source_dialog(ctx);
+        }
+        if self.show_properties {
+            self.properties_dialog(ctx);
+        }
+        if self.show_filters {
+            self.filters_dialog(ctx);
+        }
+        if self.show_settings {
+            self.settings_dialog(ctx, stats);
+        }
+        if self.show_signin {
+            self.signin_dialog(ctx);
+        }
+        if self.show_manage_broadcast {
+            self.manage_broadcast_dialog(ctx);
+        }
+        if self.show_boost {
+            self.boost_dialog(ctx);
+        }
+        if self.show_account {
+            self.account_dialog(ctx);
+        }
+    }
+
+    fn signin_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Sign In")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Sign in with your OWN account only. Unofficial connection: the platform may restrict unofficial clients. AdiStudio never claims this is safe, never asks for your password, and stores the session only on this PC (Windows protected storage).",
+                    )
+                    .size(11.5)
+                    .color(AMBER),
+                );
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("QR login").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new("Scan with the TikTok app on your phone, then confirm.")
+                        .size(11.5)
+                        .color(DIM),
+                );
+                if ui.button("Generate QR Code").clicked() {
+                    match platform::qr_login_start() {
+                        Ok(qr) => {
+                            // render QR modules ourselves
+                            match qrcode::QrCode::new(qr.qr_url.as_bytes()) {
+                                Ok(code) => {
+                                    let modules = code.to_colors();
+                                    let w = code.width();
+                                    let scale = 6usize;
+                                    let mut pixels = vec![egui::Color32::WHITE; w * scale * w * scale];
+                                    for y in 0..w {
+                                        for x in 0..w {
+                                            if modules[y * w + x] == qrcode::Color::Dark {
+                                                for dy in 0..scale {
+                                                    for dx in 0..scale {
+                                                        pixels[(y * scale + dy) * (w * scale) + x * scale + dx] =
+                                                            egui::Color32::BLACK;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let image = egui::ColorImage::new([w * scale, w * scale], pixels);
+                                    self.qr_texture = Some(ctx.load_texture(
+                                        "qr-login",
+                                        image,
+                                        egui::TextureOptions::NEAREST,
+                                    ));
+                                    self.qr_status = "Waiting for scan...".into();
+                                }
+                                Err(e) => self.qr_status = format!("QR render failed: {e}"),
+                            }
+                            self.qr_login = Some(qr);
+                        }
+                        Err(e) => self.qr_status = e,
+                    }
+                }
+                if let Some(tex) = &self.qr_texture {
+                    ui.image((tex.id(), egui::vec2(220.0, 220.0)));
+                }
+                if self.qr_login.is_some() && ui.button("I scanned it - Check").clicked() {
+                    if let Some(qr) = self.qr_login.as_mut() {
+                        match platform::qr_login_poll(qr) {
+                            Ok(Some(session)) => {
+                                let name = session.username.clone();
+                                let _ = platform::save_session(&session);
+                                self.session = Some(session);
+                                self.qr_login = None;
+                                self.qr_texture = None;
+                                self.show_signin = false;
+                                self.notice = Some(format!("Signed in as @{name}"));
+                            }
+                            Ok(None) => self.qr_status = "Not confirmed yet. Scan and confirm in the app, then check again.".into(),
+                            Err(e) => self.qr_status = e,
+                        }
+                    }
+                }
+                if !self.qr_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.qr_status).size(11.5).color(DIM));
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Browser login").strong().color(TEXT));
+                ui.label(
+                    egui::RichText::new(
+                        "Log in at tiktok.com in your browser as yourself, then paste your own Cookie header here (DevTools > Network > any tiktok.com request > Cookie). It stays on this PC.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                if ui.button("Open tiktok.com/login in Browser").clicked() {
+                    open_url("https://www.tiktok.com/login");
+                }
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.cookie_paste)
+                        .hint_text("sessionid=...; tt_csrf_token=...")
+                        .desired_rows(3),
+                );
+                if ui.button("Sign In with Browser Session").clicked() {
+                    match platform::Session::from_cookie_header(&self.cookie_paste) {
+                        Ok(mut session) => match platform::fetch_account(&mut session) {
+                            Ok(name) => {
+                                let _ = platform::save_session(&session);
+                                self.session = Some(session);
+                                self.cookie_paste.clear();
+                                self.show_signin = false;
+                                self.notice = Some(format!("Signed in as {name}"));
+                            }
+                            Err(e) => self.qr_status = e,
+                        },
+                        Err(e) => self.qr_status = e,
+                    }
+                }
+            });
+        if !open {
+            self.show_signin = false;
+        }
+    }
+
+    fn manage_broadcast_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Manage Broadcast")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Title").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.broadcast_title);
+                ui.label(egui::RichText::new("Category").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.broadcast_category);
+                ui.label(egui::RichText::new("Topic").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.broadcast_topic);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Promotion/Boost eligibility and payment are decided by the platform; AdiStudio shows the real status and never fakes it.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Create LIVE Room (get Server URL + key)").clicked() {
+                        match &self.session {
+                            Some(sess) if sess.is_logged_in() => {
+                                match platform::create_broadcast(
+                                    sess,
+                                    &self.profile.broadcast_title,
+                                    &self.profile.broadcast_category,
+                                    &self.profile.broadcast_topic,
+                                ) {
+                                    Ok(info) => {
+                                        self.profile.rtmp_url = info.rtmp_url;
+                                        self.stream_key = info.stream_key;
+                                        self.live.state.lock().unwrap().room_id = info.room_id;
+                                        self.notice = Some(format!(
+                                            "{} - Server URL and stream key filled. Press Start Streaming.",
+                                            info.message
+                                        ));
+                                    }
+                                    Err(e) => self.notice = Some(e),
+                                }
+                            }
+                            _ => {
+                                self.show_signin = true;
+                                self.notice =
+                                    Some("Sign in with your own account first.".into());
+                            }
+                        }
+                    }
+                    if ui.button("Update Title/Category").clicked() {
+                        match &self.session {
+                            Some(sess) if sess.is_logged_in() => {
+                                let room_id = self.live.state.lock().unwrap().room_id.clone();
+                                if room_id.is_empty() {
+                                    self.notice = Some(
+                                        "Create a LIVE room or Connect Live Feed first.".into(),
+                                    );
+                                } else {
+                                    match platform::update_broadcast(
+                                        sess,
+                                        &room_id,
+                                        &self.profile.broadcast_title,
+                                        &self.profile.broadcast_category,
+                                        &self.profile.broadcast_topic,
+                                    ) {
+                                        Ok(msg) => self.notice = Some(msg),
+                                        Err(e) => self.notice = Some(e),
+                                    }
+                                }
+                            }
+                            _ => self.show_signin = true,
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Server URL").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.profile.rtmp_url);
+                ui.label(
+                    egui::RichText::new("Stream key (session only, never saved or logged)")
+                        .size(11.5)
+                        .color(DIM),
+                );
+                ui.add(egui::TextEdit::singleline(&mut self.stream_key).password(true));
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Go LIVE").color(egui::Color32::WHITE),
+                        )
+                        .fill(RED),
+                    )
+                    .clicked()
+                {
+                    self.toggle_stream();
+                }
+            });
+        if !open {
+            self.show_manage_broadcast = false;
+        }
+    }
+
+    fn boost_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Boost")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Boost/promotion is a paid, eligibility-gated platform feature. AdiStudio shows your real platform status and cannot bypass payment or eligibility.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                if ui.button("Check Boost Status").clicked() {
+                    match &self.session {
+                        Some(sess) if sess.is_logged_in() => {
+                            self.boost_status = match platform::boost_status(sess) {
+                                Ok(msg) => msg,
+                                Err(e) => e,
+                            };
+                        }
+                        _ => {
+                            self.show_signin = true;
+                            self.boost_status = "Sign in first.".into();
+                        }
+                    }
+                }
+                if !self.boost_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.boost_status).size(11.5).color(TEXT));
+                }
+                if ui.button("Open Promote in Browser").clicked() {
+                    open_url("https://www.tiktok.com/promote");
+                }
+            });
+        if !open {
+            self.show_boost = false;
+        }
+    }
+
+    fn account_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Account")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(400.0)
+            .show(ctx, |ui| {
+                match &self.session {
+                    Some(sess) if sess.is_logged_in() => {
+                        ui.label(
+                            egui::RichText::new(format!("@{}", sess.username))
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT),
+                        );
+                        if !sess.display_name.is_empty() {
+                            ui.label(egui::RichText::new(&sess.display_name).color(DIM));
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Session stored only on this PC (protected). Unofficial client risk applies.",
+                            )
+                            .size(11.5)
+                            .color(AMBER),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Refresh Account").clicked() {
+                                if let Some(mut sess) = self.session.clone() {
+                                    match platform::fetch_account(&mut sess) {
+                                        Ok(name) => {
+                                            let _ = platform::save_session(&sess);
+                                            self.session = Some(sess);
+                                            self.account_status = format!("Signed in as {name}");
+                                        }
+                                        Err(e) => self.account_status = e,
+                                    }
+                                }
+                            }
+                            if ui.button("Switch Account").clicked() {
+                                platform::delete_session();
+                                self.session = None;
+                                self.live.disconnect();
+                                self.show_account = false;
+                                self.show_signin = true;
+                            }
+                            if ui.button("Log Out").clicked() {
+                                platform::delete_session();
+                                self.session = None;
+                                self.live.disconnect();
+                                self.show_account = false;
+                                self.notice =
+                                    Some("Logged out. Session deleted from this PC.".into());
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.label("Not signed in.");
+                        if ui.button("Sign In").clicked() {
+                            self.show_account = false;
+                            self.show_signin = true;
+                        }
+                    }
+                }
+                if !self.account_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.account_status).size(11.5).color(DIM));
+                }
+            });
+        if !open {
+            self.show_account = false;
+        }
+    }
+
+    fn soundboard_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Soundboard")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "WAV clips (PCM 16/24-bit or float) mixed into recording and stream output.",
+                    )
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.add_space(6.0);
+                if self.profile.soundboard.is_empty() {
+                    self.profile.soundboard = model::default_soundboard();
+                }
+                let mut play: Option<usize> = None;
+                for (i, pad) in self.profile.soundboard.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [90.0, 22.0],
+                            egui::TextEdit::singleline(&mut pad.name),
+                        );
+                        ui.add_sized(
+                            [220.0, 22.0],
+                            egui::TextEdit::singleline(&mut pad.path)
+                                .hint_text("C:\\sounds\\clip.wav"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut pad.volume, 0.0..=1.5)
+                                .show_value(false),
+                        );
+                        if ui.button("Play").clicked() {
+                            play = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = play {
+                    let pad = self.profile.soundboard[i].clone();
+                    match audio::play_soundboard(&self.audio_state, &pad.path, pad.volume) {
+                        Ok(secs) => {
+                            self.notice =
+                                Some(format!("Playing {} ({:.1}s) into the mix.", pad.name, secs))
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Stop").clicked() {
+                        audio::stop_soundboard(&self.audio_state);
+                    }
+                    if ui.button("Close").clicked() {
+                        self.show_soundboard = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_soundboard = false;
+        }
+    }
+
+    fn add_source_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(format!("Add {}", self.add_kind.label()))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Source type").size(11.5).color(DIM));
+                ui.horizontal_wrapped(|ui| {
+                    for kind in SourceKind::all() {
+                        let active = self.add_kind == kind;
+                        let btn = egui::Button::new(kind.label()).fill(if active {
+                            BLUE
+                        } else {
+                            PANEL2
+                        });
+                        if ui.add(btn).clicked() {
+                            self.add_kind = kind;
+                            self.add_name = kind.label().to_string();
+                            self.add_device_id = match kind {
+                                SourceKind::DisplayCapture => capture::list_monitors()
+                                    .first()
+                                    .map(|d| d.id.clone())
+                                    .unwrap_or_default(),
+                                SourceKind::WindowCapture | SourceKind::GameCapture => {
+                                    capture::list_windows()
+                                        .first()
+                                        .map(|d| d.id.clone())
+                                        .unwrap_or_default()
+                                }
+                                SourceKind::Camera => capture::list_cameras()
+                                    .first()
+                                    .map(|d| d.id.clone())
+                                    .unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Name").size(11.5).color(DIM));
+                ui.text_edit_singleline(&mut self.add_name);
+                let devices = match self.add_kind {
+                    SourceKind::DisplayCapture => Some(capture::list_monitors()),
+                    SourceKind::WindowCapture | SourceKind::GameCapture => {
+                        Some(capture::list_windows())
+                    }
+                    SourceKind::Camera => Some(capture::list_cameras()),
+                    _ => None,
+                };
+                if matches!(
+                    self.add_kind,
+                    SourceKind::Image
+                        | SourceKind::ImageSlideshow
+                        | SourceKind::Media
+                        | SourceKind::Browser
+                        | SourceKind::MobileCast
+                        | SourceKind::NestedScene
+                ) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(match self.add_kind {
+                            SourceKind::Image => "Image path (PNG/JPEG)",
+                            SourceKind::ImageSlideshow => {
+                                "Slideshow folder (PNG/JPEG, changes every 5s)"
+                            }
+                            SourceKind::Media => "Media file (H.264 + AAC MP4/MOV)",
+                            SourceKind::Browser => "URL (rendered by system Edge, see Properties)",
+                            SourceKind::MobileCast => "RTMP ingest port (default 1935)",
+                            _ => "Scene name to nest",
+                        })
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    if self.add_kind == SourceKind::MobileCast && self.add_device_id.is_empty() {
+                        self.add_device_id = "1935".into();
+                    }
+                    ui.text_edit_singleline(&mut self.add_device_id);
+                }
+                if let Some(devices) = devices {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(match self.add_kind {
+                            SourceKind::DisplayCapture => "Display",
+                            SourceKind::WindowCapture => "Window",
+                            SourceKind::GameCapture => "Game window",
+                            _ => "Camera",
+                        })
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    if devices.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No device detected. Connect one and reopen this dialog.",
+                            )
+                            .color(AMBER)
+                            .size(12.0),
+                        );
+                    } else {
+                        let current = devices
+                            .iter()
+                            .find(|d| d.id == self.add_device_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| devices[0].name.clone());
+                        egui::ComboBox::from_id_salt("add_device")
+                            .selected_text(current)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for d in &devices {
+                                    ui.selectable_value(
+                                        &mut self.add_device_id,
+                                        d.id.clone(),
+                                        &d.name,
+                                    );
+                                }
+                            });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.add_visible, "Make source visible");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.show_add_source = false;
+                    }
+                    let can_add = match self.add_kind { SourceKind::MobileCast => true, _ => !self.add_kind.is_capture() || !self.add_device_id.trim().is_empty() };
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(
+                                egui::RichText::new("Add").color(egui::Color32::WHITE),
+                            )
+                            .fill(BLUE),
+                        )
+                        .clicked()
+                    {
+                        let mut src = self.profile.new_source(self.add_kind);
+                        if !self.add_name.trim().is_empty() {
+                            src.name = self.add_name.trim().to_string();
+                        }
+                        match self.add_kind {
+                            SourceKind::Image | SourceKind::ImageSlideshow => {
+                                src.image_path = self.add_device_id.trim().to_string();
+                            }
+                            SourceKind::Media | SourceKind::Browser => {
+                                src.media_path = self.add_device_id.trim().to_string();
+                            }
+                            SourceKind::NestedScene => {
+                                src.scene_ref = self.add_device_id.trim().to_string();
+                            }
+                            _ => {
+                                src.device_id = self.add_device_id.clone();
+                            }
+                        }
+                        src.visible = self.add_visible;
+                        let id = src.id;
+                        self.active_scene_mut().sources.push(src);
+                        self.selected_source = Some(id);
+                        self.sync_providers();
+                        self.show_add_source = false;
+                    }
+                });
+            });
+        if !open {
+            self.show_add_source = false;
+        }
+    }
+
+    fn properties_dialog(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.selected().cloned() else {
+            self.show_properties = false;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(format!("Properties - {}", src.name))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                let mut name = src.name.clone();
+                ui.label(egui::RichText::new("Name").size(11.5).color(DIM));
+                if ui.text_edit_singleline(&mut name).changed() {
+                    if let Some(s) = self.selected_mut() {
+                        s.name = name;
+                    }
+                }
+                match src.kind {
+                    SourceKind::Color => {
+                        let mut color =
+                            egui::Color32::from_rgb(src.color[0], src.color[1], src.color[2]);
+                        ui.horizontal(|ui| {
+                            ui.label("Color");
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                if let Some(s) = self.selected_mut() {
+                                    s.color = [color.r(), color.g(), color.b()];
+                                }
+                            }
+                        });
+                    }
+                    SourceKind::Text => {
+                        let mut text = src.text.clone();
+                        ui.label(egui::RichText::new("Text").size(11.5).color(DIM));
+                        if ui.text_edit_multiline(&mut text).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                s.text = text;
+                            }
+                        }
+                        let mut size = src.font_size;
+                        ui.horizontal(|ui| {
+                            ui.label("Font size");
+                            if ui.add(egui::Slider::new(&mut size, 12.0..=160.0)).changed() {
+                                if let Some(s) = self.selected_mut() {
+                                    s.font_size = size;
+                                }
+                            }
+                        });
+                        let mut color = egui::Color32::from_rgb(
+                            src.text_color[0],
+                            src.text_color[1],
+                            src.text_color[2],
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Text color");
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                if let Some(s) = self.selected_mut() {
+                                    s.text_color = [color.r(), color.g(), color.b()];
+                                }
+                            }
+                        });
+                    }
+                    SourceKind::Image | SourceKind::ImageSlideshow => {
+                        let mut path = src.image_path.clone();
+                        ui.label(
+                            egui::RichText::new(if src.kind == SourceKind::Image {
+                                "Image path (PNG/JPEG)"
+                            } else {
+                                "Slideshow folder (PNG/JPEG, changes every 5s)"
+                            })
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        if ui.text_edit_singleline(&mut path).changed() {
+                            self.images.invalidate(&src.image_path);
+                            if let Some(s) = self.selected_mut() {
+                                s.image_path = path;
+                            }
+                        }
+                        if !src.image_path.is_empty()
+                            && !std::path::Path::new(&src.image_path).exists()
+                        {
+                            ui.label(
+                                egui::RichText::new("File not found.")
+                                    .color(AMBER)
+                                    .size(11.5),
+                            );
+                        }
+                    }
+                    SourceKind::DisplayCapture
+                    | SourceKind::WindowCapture
+                    | SourceKind::GameCapture
+                    | SourceKind::Camera => {
+                        let devices = match src.kind {
+                            SourceKind::DisplayCapture => capture::list_monitors(),
+                            SourceKind::WindowCapture | SourceKind::GameCapture => {
+                                capture::list_windows()
+                            }
+                            _ => capture::list_cameras(),
+                        };
+                        ui.label(egui::RichText::new("Device").size(11.5).color(DIM));
+                        if devices.is_empty() {
+                            ui.label(egui::RichText::new("No device detected.").color(AMBER));
+                        } else {
+                            let mut device_id = src.device_id.clone();
+                            let current = devices
+                                .iter()
+                                .find(|d| d.id == device_id)
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| "(not found)".into());
+                            egui::ComboBox::from_id_salt("prop_device")
+                                .selected_text(current)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for d in &devices {
+                                        ui.selectable_value(&mut device_id, d.id.clone(), &d.name);
+                                    }
+                                });
+                            if device_id != src.device_id {
+                                if let Some(s) = self.selected_mut() {
+                                    s.device_id = device_id;
+                                }
+                                self.sync_providers();
+                            }
+                        }
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if st.running {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Live - {}x{} - {:.0} FPS",
+                                        st.width, st.height, st.fps
+                                    ))
+                                    .color(GREEN)
+                                    .size(11.5),
+                                );
+                            }
+                        }
+                    }
+
+                    SourceKind::Media => {
+                        let mut path = src.media_path.clone();
+                        ui.label(egui::RichText::new("Media file (H.264 + AAC MP4/MOV)").size(11.5).color(DIM));
+                        if ui.text_edit_singleline(&mut path).changed() {
+                            if let Some(s) = self.selected_mut() { s.media_path = path; }
+                            self.sync_providers();
+                        }
+                        ui.horizontal(|ui| {
+                            let label = if src.media_playing { "Pause" } else { "Play" };
+                            if ui.button(label).clicked() {
+                                if let Some(s) = self.selected_mut() { s.media_playing = !s.media_playing; }
+                                self.sync_providers();
+                            }
+                            let mut loop_ = src.media_loop;
+                            if ui.checkbox(&mut loop_, "Loop").changed() {
+                                if let Some(s) = self.selected_mut() { s.media_loop = loop_; }
+                                self.sync_providers();
+                            }
+                        });
+                        let mut volume = src.media_volume;
+                        ui.horizontal(|ui| {
+                            ui.label("Volume");
+                            if ui.add(egui::Slider::new(&mut volume, 0.0..=1.5)).changed() {
+                                if let Some(s) = self.selected_mut() { s.media_volume = volume; }
+                                self.sync_providers();
+                            }
+                        });
+                        if let Some(state) = self.providers.state(src.id) {
+                            let (pos, dur, err, running) = {
+                                let st = state.lock().unwrap();
+                                (st.position, st.duration, st.error.clone(), st.running)
+                            };
+                            if let Some(err) = err {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if running {
+                                ui.label(egui::RichText::new(format!("{:.1}s / {:.1}s", pos, dur)).color(GREEN).size(11.5));
+                            }
+                            if dur > 0.0 {
+                                let mut seek = pos;
+                                if ui.add(egui::Slider::new(&mut seek, 0.0..=dur).text("Seek")).changed() {
+                                    if let Some(ctl) = self.providers.media_control(src.id) {
+                                        ctl.lock().unwrap().seek_to = Some(seek);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SourceKind::MobileCast => {
+                        let mut port = src.device_id.clone();
+                        if port.is_empty() { port = "1935".into(); }
+                        ui.label(egui::RichText::new("RTMP ingest port (phone publishes to this PC)").size(11.5).color(DIM));
+                        if ui.text_edit_singleline(&mut port).changed() {
+                            if let Some(s) = self.selected_mut() { s.device_id = port; }
+                            self.sync_providers();
+                        }
+                        ui.label(egui::RichText::new(format!(
+                            "In a phone RTMP app (e.g. Larix Broadcaster) set URL rtmp://<this-pc-ip>:{}/live/cast - same Wi-Fi/LAN. Standard RTMP, not a private protocol.",
+                            if src.device_id.is_empty() { "1935" } else { &src.device_id }
+                        )).size(11.5).color(DIM));
+                        let mut volume = src.media_volume;
+                        ui.horizontal(|ui| {
+                            ui.label("Volume");
+                            if ui.add(egui::Slider::new(&mut volume, 0.0..=1.5)).changed() {
+                                if let Some(s) = self.selected_mut() { s.media_volume = volume; }
+                                self.sync_providers();
+                            }
+                        });
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if st.running {
+                                ui.label(egui::RichText::new(format!("Phone connected - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
+                            }
+                        }
+                    }
+                    SourceKind::Browser => {
+                        let mut url = src.media_path.clone();
+                        ui.label(egui::RichText::new("Browser Source URL").size(11.5).color(DIM));
+                        if ui.text_edit_singleline(&mut url).changed() {
+                            if let Some(s) = self.selected_mut() { s.media_path = url; }
+                            self.sync_providers();
+                        }
+                        ui.label(egui::RichText::new(
+                            "Tradeoff: modern JS widgets need a browser engine, so this isolated source renders with system Microsoft Edge (Chromium). AdiStudio UI/core stays native Rust, no Electron/WebView. Refresh is by re-render, best for alert/stat widgets."
+                        ).size(11.5).color(AMBER));
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                            } else if st.running {
+                                ui.label(egui::RichText::new(format!("Rendering - {}x{}", st.width, st.height)).color(GREEN).size(11.5));
+                            }
+                        }
+                    }
+                    SourceKind::Group => {
+                        ui.label(egui::RichText::new(format!("{} source(s) in group", src.children.len())).size(11.5).color(DIM));
+                        for (i, child) in src.children.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}. {} ({})", i + 1, child.name, child.kind.label()));
+                                if ui.small_button("Remove").clicked() {
+                                    if let Some(s) = self.selected_mut() {
+                                        if i < s.children.len() { s.children.remove(i); }
+                                    }
+                                    self.sync_providers();
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("group_child_kind")
+                                .selected_text(self.group_child_kind.label())
+                                .show_ui(ui, |ui| {
+                                    for kind in SourceKind::all() {
+                                        if kind != SourceKind::Group {
+                                            ui.selectable_value(&mut self.group_child_kind, kind, kind.label());
+                                        }
+                                    }
+                                });
+                            if ui.button("Add to Group").clicked() {
+                                let kind = self.group_child_kind;
+                                if let Some(s) = self.selected_mut() {
+                                    let mut child = Source::new((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)) ^ (s.children.len() as u64 + 1), kind, s.children.len() + 1);
+                                    child.x = 0.05; child.y = 0.05; child.w = 0.9; child.h = 0.9;
+                                    s.children.push(child);
+                                }
+                                self.sync_providers();
+                            }
+                        });
+                        ui.label(egui::RichText::new("Group opacity/filters/chroma apply to all children. Child position is relative to the group.").size(11.5).color(DIM));
+                    }
+                    SourceKind::NestedScene => {
+                        ui.label(egui::RichText::new("Scene").size(11.5).color(DIM));
+                        let names: Vec<String> = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
+                        let mut scene_ref = src.scene_ref.clone();
+                        egui::ComboBox::from_id_salt("nested_scene")
+                            .selected_text(if scene_ref.is_empty() { "(choose scene)".into() } else { scene_ref.clone() })
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for name in &names {
+                                    ui.selectable_value(&mut scene_ref, name.clone(), name);
+                                }
+                            });
+                        if scene_ref != src.scene_ref {
+                            if let Some(s) = self.selected_mut() { s.scene_ref = scene_ref; }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                let mut opacity = src.opacity;
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    if ui.add(egui::Slider::new(&mut opacity, 0.0..=1.0)).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.opacity = opacity;
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Crop (fraction of each edge)")
+                        .size(11.5)
+                        .color(DIM),
+                );
+                for (label, value) in [
+                    ("Left", src.crop_l),
+                    ("Top", src.crop_t),
+                    ("Right", src.crop_r),
+                    ("Bottom", src.crop_b),
+                ] {
+                    let mut v = value;
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::Slider::new(&mut v, 0.0..=0.45)).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                match label {
+                                    "Left" => s.crop_l = v,
+                                    "Top" => s.crop_t = v,
+                                    "Right" => s.crop_r = v,
+                                    _ => s.crop_b = v,
+                                }
+                            }
+                        }
+                    });
+                }
+                if ui.button("Close").clicked() {
+                    self.show_properties = false;
+                }
+            });
+        if !open {
+            self.show_properties = false;
+        }
+    }
+
+    fn filters_dialog(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.selected().cloned() else {
+            self.show_filters = false;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(format!("Filters - {}", src.name))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                for (label, value, range) in [
+                    ("Brightness", src.brightness, -0.5f32..=0.5f32),
+                    ("Contrast", src.contrast, 0.5..=1.5),
+                    ("Saturation", src.saturation, 0.0..=2.0),
+                    ("Opacity", src.opacity, 0.0..=1.0),
+                ] {
+                    let mut v = value;
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::Slider::new(&mut v, range)).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                match label {
+                                    "Brightness" => s.brightness = v,
+                                    "Contrast" => s.contrast = v,
+                                    "Saturation" => s.saturation = v,
+                                    _ => s.opacity = v,
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Chroma Key").strong().color(TEXT));
+                let mut chroma = src.chroma_enabled;
+                if ui.checkbox(&mut chroma, "Enable Chroma Key").changed() {
+                    if let Some(s) = self.selected_mut() {
+                        s.chroma_enabled = chroma;
+                    }
+                }
+                let mut key_color =
+                    egui::Color32::from_rgb(src.chroma_color[0], src.chroma_color[1], src.chroma_color[2]);
+                ui.horizontal(|ui| {
+                    ui.label("Key color");
+                    if ui.color_edit_button_srgba(&mut key_color).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.chroma_color = [key_color.r(), key_color.g(), key_color.b()];
+                        }
+                    }
+                });
+                for (label, value, range) in [
+                    ("Similarity", src.chroma_similarity, 0.0f32..=1.0f32),
+                    ("Smoothness", src.chroma_smoothness, 0.01..=0.5),
+                ] {
+                    let mut v = value;
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.add(egui::Slider::new(&mut v, range)).changed() {
+                            if let Some(s) = self.selected_mut() {
+                                if label == "Similarity" {
+                                    s.chroma_similarity = v;
+                                } else {
+                                    s.chroma_smoothness = v;
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("LUT (.cube)").strong().color(TEXT));
+                let mut lut_path = src.lut_path.clone();
+                ui.label(egui::RichText::new("LUT file path").size(11.5).color(DIM));
+                if ui.text_edit_singleline(&mut lut_path).changed() {
+                    if let Some(s) = self.selected_mut() {
+                        s.lut_path = lut_path;
+                    }
+                }
+                if !src.lut_path.is_empty() {
+                    if compose::lut_for(&src.lut_path).is_some() {
+                        ui.label(egui::RichText::new("LUT loaded.").color(GREEN).size(11.5));
+                    } else {
+                        ui.label(
+                            egui::RichText::new("LUT could not be loaded (check .cube file).")
+                                .color(AMBER)
+                                .size(11.5),
+                        );
+                    }
+                }
+                let mut strength = src.lut_strength;
+                ui.horizontal(|ui| {
+                    ui.label("Strength");
+                    if ui.add(egui::Slider::new(&mut strength, 0.0..=1.0)).changed() {
+                        if let Some(s) = self.selected_mut() {
+                            s.lut_strength = strength;
+                        }
+                    }
+                });
+                if ui.button("Reset Filters").clicked() {
+                    if let Some(s) = self.selected_mut() {
+                        s.brightness = 0.0;
+                        s.contrast = 1.0;
+                        s.saturation = 1.0;
+                        s.opacity = 1.0;
+                        s.chroma_enabled = false;
+                        s.lut_path = String::new();
+                        s.lut_strength = 1.0;
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    self.show_filters = false;
+                }
+            });
+        if !open {
+            self.show_filters = false;
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context, stats: &engine::EngineStats) {
+        let mut open = true;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(640.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (SettingsTab::General, "General"),
+                        (SettingsTab::Stream, "Stream"),
+                        (SettingsTab::Output, "Output"),
+                        (SettingsTab::Audio, "Audio"),
+                        (SettingsTab::Video, "Video"),
+                        (SettingsTab::Hotkeys, "Hotkeys"),
+                        (SettingsTab::About, "About"),
+                    ] {
+                        let btn = egui::Button::new(label).fill(if self.settings_tab == tab {
+                            BLUE
+                        } else {
+                            PANEL2
+                        });
+                        if ui.add(btn).clicked() {
+                            self.settings_tab = tab;
+                            if tab == SettingsTab::About && self.probe.is_none() {
+                                self.probe = Some(probe::run());
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                match self.settings_tab {
+                    SettingsTab::General => {
+                        ui.label(egui::RichText::new("Profile").strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Profile file: {}",
+                                profile_path().display()
+                            ))
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Save Profile Now").clicked() {
+                                save_profile(&self.profile);
+                                self.notice = Some("Profile saved.".into());
+                            }
+                            if ui.button("Refresh Devices").clicked() {
+                                self.refresh_devices();
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Canvas orientation").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            for (orient, label) in [
+                                (Orientation::Landscape, "Landscape 16:9"),
+                                (Orientation::Portrait, "Portrait 9:16"),
+                            ] {
+                                if ui
+                                    .radio(self.profile.orientation == orient, label)
+                                    .clicked()
+                                {
+                                    self.profile.orientation = orient;
+                                }
+                            }
+                        });
+                    }
+                    SettingsTab::Stream => {
+                        ui.label(egui::RichText::new("RTMP / RTMPS publishing").strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(
+                                "Use the Server URL and stream key from your platform's official LIVE/encoder settings. AdiStudio never asks for your platform password.",
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Server URL").size(11.5).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.rtmp_url);
+                        ui.label(egui::RichText::new("Stream key (session only, never saved or logged)").size(11.5).color(DIM));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.stream_key).password(true),
+                        );
+                        ui.add_space(6.0);
+                        if stats.streaming {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "LIVE {} - {} kbps",
+                                    fmt_duration(stats.stream_secs),
+                                    stats.stream_bitrate_kbps
+                                ))
+                                .color(GREEN),
+                            );
+                        }
+                        let label = if stats.streaming { "Stop Streaming" } else { "Go LIVE" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label).color(egui::Color32::WHITE),
+                                )
+                                .fill(RED),
+                            )
+                            .clicked()
+                        {
+                            self.toggle_stream();
+                        }
+                        if let Some(err) = &stats.last_error {
+                            ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
+                        }
+                    }
+                    SettingsTab::Output => {
+                        ui.label(egui::RichText::new("Recording").strong().color(TEXT));
+                        ui.label(egui::RichText::new("Folder").size(11.5).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.record_dir);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open Folder").clicked() {
+                                open_folder(&self.profile.record_dir);
+                            }
+                            let label = if stats.recording {
+                                "Stop Recording"
+                            } else {
+                                "Start Recording"
+                            };
+                            if ui.button(label).clicked() {
+                                self.toggle_record();
+                            }
+                        });
+                        if stats.recording {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Recording {} -> {}",
+                                    fmt_duration(stats.record_secs),
+                                    stats.record_path
+                                ))
+                                .size(11.5)
+                                .color(GREEN),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Bitrate").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            ui.label("Video kbps");
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.video_bitrate_kbps)
+                                    .range(500..=12000)
+                                    .speed(100),
+                            );
+                            ui.label("Audio kbps");
+                            ui.add(
+                                egui::DragValue::new(&mut self.profile.audio_bitrate_kbps)
+                                    .range(64..=320)
+                                    .speed(8),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new("Bitrate changes apply the next time recording/streaming starts.")
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Dual Output (landscape + portrait)").strong().color(TEXT));
+                        ui.checkbox(
+                            &mut self.profile.dual_output,
+                            "Encode both orientations simultaneously",
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Recording writes -landscape.mp4 and -portrait.mp4 at the same time. For dual streaming, enter the second orientation Server URL below (same stream key is used unless the URL already contains it).",
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.label(egui::RichText::new("Second orientation Server URL").size(11.5).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.dual_rtmp_url);
+                        if stats.dual_recording {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Dual recording: {} + {}",
+                                    stats.record_path, stats.dual_record_path
+                                ))
+                                .size(11.5)
+                                .color(GREEN),
+                            );
+                        }
+                    }
+                    SettingsTab::Audio => {
+                        ui.label(egui::RichText::new("Microphone").strong().color(TEXT));
+                        let inputs = audio::list_input_devices();
+                        if inputs.is_empty() {
+                            ui.label(egui::RichText::new("No microphone detected.").color(AMBER));
+                        } else {
+                            let mut device = self.profile.mic_device.clone();
+                            let current = if device.is_empty() {
+                                format!(
+                                    "Default ({})",
+                                    audio::default_input_name().unwrap_or_default()
+                                )
+                            } else {
+                                device.clone()
+                            };
+                            egui::ComboBox::from_id_salt("mic_device")
+                                .selected_text(current)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut device, String::new(), "Default");
+                                    for name in &inputs {
+                                        ui.selectable_value(&mut device, name.clone(), name);
+                                    }
+                                });
+                            if device != self.profile.mic_device {
+                                self.profile.mic_device = device;
+                                self.restart_audio();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Desktop audio").strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(if cfg!(windows) {
+                                "Captured with WASAPI loopback from the default output device."
+                            } else {
+                                "Captured from a monitor input device when present."
+                            })
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Per-app audio capture").strong().color(TEXT));
+                        ui.label(
+                            egui::RichText::new(
+                                "Capture only one application's audio (WASAPI process loopback, Windows 11) instead of the whole desktop.",
+                            )
+                            .size(11.5)
+                            .color(DIM),
+                        );
+                        {
+                            let processes = capture::list_processes();
+                            let mut pid = self.profile.desktop_app_pid;
+                            let current = if pid == 0 {
+                                "All desktop audio".to_owned()
+                            } else if self.profile.desktop_app_name.is_empty() {
+                                format!("pid {pid}")
+                            } else {
+                                self.profile.desktop_app_name.clone()
+                            };
+                            egui::ComboBox::from_id_salt("per_app_audio")
+                                .selected_text(current)
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut pid, 0, "All desktop audio");
+                                    for proc_ in &processes {
+                                        if let Ok(p) = proc_.id.parse::<u32>() {
+                                            ui.selectable_value(&mut pid, p, &proc_.name);
+                                        }
+                                    }
+                                });
+                            if pid != self.profile.desktop_app_pid {
+                                self.profile.desktop_app_pid = pid;
+                                self.profile.desktop_app_name = processes
+                                    .iter()
+                                    .find(|p| p.id == pid.to_string())
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_default();
+                                self.restart_audio();
+                            }
+                            if processes.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Process list is available on Windows; whole-desktop loopback is used here.",
+                                    )
+                                    .size(11.0)
+                                    .color(DIM),
+                                );
+                            }
+                        }
+                        let (mic_err, desk_err) = {
+                            let st = self.audio_state.lock().unwrap();
+                            (st.mic.error.clone(), st.desktop.error.clone())
+                        };
+                        if let Some(e) = mic_err {
+                            ui.label(egui::RichText::new(format!("Mic: {e}")).color(AMBER).size(11.5));
+                        }
+                        if let Some(e) = desk_err {
+                            ui.label(
+                                egui::RichText::new(format!("Desktop: {e}")).color(AMBER).size(11.5),
+                            );
+                        }
+                    }
+                    SettingsTab::Video => {
+                        ui.label(egui::RichText::new("Canvas").strong().color(TEXT));
+                        ui.horizontal(|ui| {
+                            for (orient, label) in [
+                                (Orientation::Landscape, "Landscape 1280x720"),
+                                (Orientation::Portrait, "Portrait 720x1280"),
+                            ] {
+                                if ui.radio(self.profile.orientation == orient, label).clicked() {
+                                    self.profile.orientation = orient;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("FPS");
+                            for fps in [24u32, 30, 60] {
+                                if ui.radio(self.profile.fps == fps, fps.to_string()).clicked() {
+                                    self.profile.fps = fps;
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new("720p30 is recommended for low-spec laptops. Changes apply the next time output starts.")
+                                .size(11.0)
+                                .color(DIM),
+                        );
+                    }
+                    SettingsTab::Hotkeys => {
+                        for (k, v) in [
+                            ("Ctrl+1-9", "Switch scene"),
+                            ("Ctrl+R", "Start/stop recording"),
+                            ("Ctrl+Shift+L", "Start/stop streaming"),
+                            ("Ctrl+P", "Pause LIVE (local)"),
+                            ("Ctrl+D", "Duplicate selected source"),
+                            ("Delete", "Delete selected source"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(k).strong().color(TEXT));
+                                ui.label(egui::RichText::new(v).color(DIM));
+                            });
+                        }
+                    }
+                    SettingsTab::About => {
+                        ui.heading("AdiStudio 1.0.0");
+                        ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
+                        ui.add_space(6.0);
+                        if ui.button("Run Hardware Probe").clicked() {
+                            self.probe = Some(probe::run());
+                        }
+                        if let Some(probe) = &self.probe {
+                            ui.add_space(6.0);
+                            for (k, v) in &probe.lines {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(k).size(12.0).color(DIM).strong(),
+                                    );
+                                    ui.label(egui::RichText::new(v).size(12.0).color(TEXT));
+                                });
+                            }
+                        }
+                    }
+                }
+                ui.add_space(10.0);
+                if ui.button("Close").clicked() {
+                    self.show_settings = false;
+                }
+            });
+        if !open {
+            self.show_settings = false;
+        }
+    }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    // DejaVu Sans as fallback so symbols/accents in user-entered names
+    // never render as tofu boxes with the default egui font.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "dejavu".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf")).into(),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("dejavu".to_owned());
+    }
+    ctx.set_fonts(fonts);
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals.dark_mode = true;
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = PANEL;
+    style.visuals.extreme_bg_color = egui::Color32::from_rgb(10, 13, 20);
+    style.visuals.widgets.noninteractive.bg_fill = PANEL;
+    style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.inactive.bg_fill = PANEL2;
+    style.visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
+    style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 47, 66);
+    style.visuals.widgets.active.bg_fill = BLUE;
+    style.visuals.selection.bg_fill = BLUE;
+    style.visuals.slider_trailing_fill = true;
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_theme(egui::Theme::Dark);
+}
+
+/// Headless integration modes used by the audit tests (same engine as UI).
+fn cli_modes(args: &[String]) -> Option<i32> {
+    if let Some(pos) = args.iter().position(|a| a == "--probe") {
+        let _ = pos;
+        let probe = probe::run();
+        for (k, v) in probe.lines {
+            println!("{k}: {v}");
+        }
+        return Some(0);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--capture-test") {
+        let out = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "capture.png".into());
+        let mut providers = Providers::new();
+        providers.sync(&[(1, SourceKind::DisplayCapture, "0".into())]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(frame) = providers.frames().get(&1) {
+                let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone());
+                match img {
+                    Some(img) => {
+                        let nonblank = frame.rgba.iter().step_by(997).any(|b| *b > 12);
+                        match img.save(&out) {
+                            Ok(_) => {
+                                println!(
+                                    "capture ok {}x{} nonblank={} -> {}",
+                                    frame.width, frame.height, nonblank, out
+                                );
+                                providers.stop_all();
+                                return Some(if nonblank { 0 } else { 2 });
+                            }
+                            Err(e) => {
+                                eprintln!("save failed: {e}");
+                                return Some(1);
+                            }
+                        }
+                    }
+                    None => return Some(1),
+                }
+            }
+            if Instant::now() > deadline {
+                let err = providers
+                    .state(1)
+                    .and_then(|s| s.lock().unwrap().error.clone());
+                eprintln!("capture timeout: {:?}", err);
+                providers.stop_all();
+                return Some(1);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--media-test") {
+        // --media-test <file.mp4> <out.png>: play media source, capture frame+audio
+        let file = args.get(pos + 1).cloned().unwrap_or_default();
+        let out = args.get(pos + 2).cloned().unwrap_or_else(|| "media.png".into());
+        if let Ok(f) = media::Mp4File::open(&file) {
+            eprintln!(
+                "media tracks video={:?} audio_samples={:?} asc={:?}",
+                f.video.as_ref().map(|t| t.samples.len()),
+                f.audio.as_ref().map(|t| t.samples.len()),
+                f.audio.as_ref().map(|t| t.asc.clone())
+            );
+        }
+        let audio_state = audio::new_shared();
+        let mut providers = Providers::new();
+        providers.set_audio(audio_state.clone());
+        providers.sync_cfg(&[(
+            7,
+            capture::ProviderConfig {
+                kind: SourceKind::Media,
+                media_path: file,
+                media_playing: true,
+                media_loop: true,
+                media_volume: 1.0,
+                ..Default::default()
+            },
+        )]);
+        std::thread::sleep(Duration::from_millis(2500));
+        let frame = providers.frames().get(&7).cloned();
+        let (pos_s, dur_s, err) = providers
+            .state(7)
+            .map(|st| {
+                let st = st.lock().unwrap();
+                (st.position, st.duration, st.error.clone())
+            })
+            .unwrap_or((0.0, 0.0, None));
+        let audio_peak = audio_state.lock().unwrap().media.peak;
+        let audio_ring = audio_state.lock().unwrap().media.ring.len();
+        // seek test
+        if let Some(ctl) = providers.media_control(7) {
+            ctl.lock().unwrap().seek_to = Some(0.5);
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let pos_after_seek = providers
+            .state(7)
+            .map(|st| st.lock().unwrap().position)
+            .unwrap_or(0.0);
+        providers.stop_all();
+        match frame {
+            Some(frame) => {
+                let nonblank = frame.rgba.iter().step_by(997).any(|b| *b > 12);
+                if let Some(img) =
+                    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+                {
+                    let _ = img.save(&out);
+                }
+                println!(
+                    "media ok {}x{} nonblank={} position={:.2} duration={:.2} audio_peak={:.3} audio_ring={} seek_position={:.2} error={:?} -> {}",
+                    frame.width, frame.height, nonblank, pos_s, dur_s, audio_peak, audio_ring,
+                    pos_after_seek, err, out
+                );
+                return Some(if nonblank && dur_s > 0.0 { 0 } else { 2 });
+            }
+            None => {
+                eprintln!("media timeout error={err:?}");
+                return Some(1);
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--ingest-test") {
+        // --ingest-test <port>: publish RTMP into Mobile Cast ingest, verify frame+audio
+        let port: u16 = args
+            .get(pos + 1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(11935);
+        let audio_state = audio::new_shared();
+        let mut providers = Providers::new();
+        providers.set_audio(audio_state.clone());
+        providers.sync_cfg(&[(
+            9,
+            capture::ProviderConfig {
+                kind: SourceKind::MobileCast,
+                device_id: port.to_string(),
+                media_volume: 1.0,
+                ..Default::default()
+            },
+        )]);
+        std::thread::sleep(Duration::from_millis(500));
+        let url = format!("rtmp://127.0.0.1:{port}/live");
+        let parsed = match rtmp::parse_url(&url, "cast") {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ingest url failed: {e}");
+                return Some(1);
+            }
+        };
+        let mut client = match rtmp::RtmpClient::connect(&parsed) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ingest publish connect failed: {e}");
+                providers.stop_all();
+                return Some(1);
+            }
+        };
+        let mut enc = match encode::Encoders::new(640, 360, 30, 1200, 128) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("encoder failed: {e}");
+                return Some(1);
+            }
+        };
+        let mut headers_sent = false;
+        for i in 0..90u64 {
+            let mut frame = compose::Frame::solid(640, 360, [30, 120, 220, 255]);
+            // moving white box so frames differ
+            let bx = ((i * 6) % 560) as usize;
+            for y in 150..210usize {
+                for x in bx..bx + 60 {
+                    let idx = (y * 640 + x) * 4;
+                    frame.rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            if let Ok(list) = enc.encode_video(&frame, i * 33, i % 60 == 0) {
+                for ev in list {
+                    if !headers_sent {
+                        let _ = client.send_avc_header(&ev.sps, &ev.pps);
+                        let _ = client.send_aac_header(enc.asc());
+                        headers_sent = true;
+                    }
+                    let _ = client.send_video(&ev.avcc, ev.pts_ms as u32, ev.keyframe);
+                }
+            }
+            let pcm: Vec<f32> = (0..1600)
+                .flat_map(|n| {
+                    let v = ((n as f32 + i as f32 * 1600.0) * 0.05).sin() * 0.4;
+                    [v, v]
+                })
+                .collect();
+            if let Ok(aus) = enc.encode_audio(&pcm) {
+                for au in aus {
+                    let _ = client.send_audio(&au, (i * 33) as u32);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let frame = providers.frames().get(&9).cloned();
+        let audio_peak = audio_state.lock().unwrap().media.peak;
+        let err = providers.state(9).and_then(|st| st.lock().unwrap().error.clone());
+        drop(client);
+        providers.stop_all();
+        match frame {
+            Some(frame) => {
+                let nonblank = frame.rgba.iter().step_by(997).any(|b| *b > 12);
+                println!(
+                    "ingest ok {}x{} nonblank={} audio_peak={:.3} error={:?}",
+                    frame.width, frame.height, nonblank, audio_peak, err
+                );
+                return Some(if nonblank { 0 } else { 2 });
+            }
+            None => {
+                eprintln!("ingest timeout error={err:?}");
+                return Some(1);
+            }
+        }
+    }
+    let record = args.iter().position(|a| a == "--record-test");
+    let stream = args.iter().position(|a| a == "--stream-test");
+    if record.is_none() && stream.is_none() {
+        return None;
+    }
+    let secs: u64 = args
+        .iter()
+        .position(|a| a == "--seconds")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let mut profile = demo_profile();
+    if args.iter().any(|a| a == "--dual") {
+        profile.dual_output = true;
+    }
+    // animated text so frames change
+    let providers = Providers::new();
+    let audio_state = audio::new_shared();
+    let audio_capture = audio::AudioCapture::start(
+        audio_state.clone(),
+        &profile.mic_device,
+        &profile.desktop_device,
+    );
+    let engine = Engine::start(profile.clone(), audio_state.clone(), providers.registry());
+    if let Some(pos) = record {
+        let path = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "test.mp4".into());
+        engine.send(EngineCmd::StartRecord(PathBuf::from(path)));
+    }
+    if let Some(pos) = stream {
+        let url = args.get(pos + 1).cloned().unwrap_or_default();
+        let key = args.get(pos + 2).cloned().unwrap_or_default();
+        engine.send(EngineCmd::StartStream { url, key });
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        // update clock text each 250ms
+        for scene in profile.scenes.iter_mut() {
+            for src in scene.sources.iter_mut() {
+                if src.kind == SourceKind::Text {
+                    src.text = format!("AdiStudio test {:.1}s", start.elapsed().as_secs_f32());
+                }
+            }
+        }
+        {
+            let mut cfg = engine.config.lock().unwrap();
+            cfg.profile = profile.clone();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let stats = engine.stats.lock().unwrap().clone();
+    println!(
+        "encoded={} dropped={} streaming={} recording={} bitrate={} error={:?}",
+        stats.encoded_frames,
+        stats.dropped_frames,
+        stats.streaming,
+        stats.recording,
+        stats.stream_bitrate_kbps,
+        stats.last_error
+    );
+    for ev in &stats.events {
+        println!("event: {ev}");
+    }
+    engine.shutdown();
+    audio_capture.stop();
+    Some(if stats.encoded_frames > 0 { 0 } else { 1 })
+}
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = cli_modes(&args) {
+        std::process::exit(code);
+    }
+    let demo = args.iter().any(|a| a == "--demo");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1100.0, 700.0])
+            .with_title("AdiStudio"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "AdiStudio",
+        options,
+        Box::new(move |cc| {
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(AdiStudio::new(demo)))
+        }),
+    )
+}

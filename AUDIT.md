@@ -1,0 +1,255 @@
+# AdiStudio — Audit & Test Evidence (2026-12-25)
+
+No placeholder/dummy features: every control visible in the UI is wired
+to a real implementation. Features without a safe/official path
+(platform chat/gifts, fake QR login, Boost/Account) are not shown.
+
+## Visual audit vs reference
+
+Reference layout (menu bar File/Edit/View/Scenes/Sources/Tools/Help,
+canvas left + Live Feed right, zoom/Scale to Window + resolution/FPS
+readout, source toolbar Properties/Filters/X/Y/W/H/Fit/Fill/Stretch/
+Center/Flip/Reset, five bottom docks Scenes/Sources/Audio Mixer/Scene
+Transitions/Controls, status bar Offline/Target/Drops/Encoder) is
+implemented and verified by Wine screenshot
+`screenshots/main.png` compared against `VISUAL_AUDIT.md`.
+Intentional deviations (honesty over imitation): Live Feed shows real
+session events/stream health instead of fake chat; `Sign In` replaced
+by `Stream Key` settings; Boost/Account/Double Layout omitted;
+Pause LIVE (local) and Refresh Devices are real.
+
+## Function audit
+
+- Capture: Display/Window via Windows Graphics Capture
+  (windows-capture), camera via Media Foundation (nokhwa, MJPEG
+  decoded in-app). Linux X11 capture proven on server:
+  `--capture-test` → `capture ok 1600x1000 nonblank=true`.
+  Windows capture runtime only provable on a real Windows laptop.
+- Audio: mic via cpal/WASAPI, desktop via WASAPI loopback (render
+  device initialized as capture), resampled 48 kHz stereo, mixer
+  gain/mute in the actual mix, live peak VU. Mix/gain/mute and
+  resampler unit-tested.
+- Recording: MP4 H.264 (OpenH264) + AAC-LC (soundkit-aac), own muxer.
+  Server test: 6 s record → 32,658 bytes, ffprobe h264 1280×720 +
+  aac 48 kHz stereo, duration 6.005 s, full ffmpeg decode OK.
+- Streaming: own RTMP/RTMPS publish client (handshake, AMF0
+  connect/createStream/publish, AVC/AAC FLV tags, chunking).
+  Local MediaMTX v1.23.0 test: server log `is publishing to path
+  'live/aditestkey'`, ffprobe of the live stream h264 1280×720 +
+  aac 48 kHz stereo, 210 frames encoded, bitrate reported.
+  Wrong-address test surfaces `Could not connect … Connection
+  refused` in UI/events; stream key never logged or saved.
+- Encoder deviation from plan: Media Foundation hardware encoder was
+  replaced by OpenH264 + pure-Rust AAC because it is provable on the
+  server and cross-builds MSVC static-CRT; MF presence is probed and
+  reported. H.264 patent note is in README/THIRD_PARTY_NOTICES.
+- Error handling: camera/display/window absence, audio device absence,
+  RTMP connect failure and stream disconnect all surface as UI
+  notices/events; output keeps running or stops cleanly.
+- Licenses: cargo metadata audit, 419 packages all platforms, zero
+  copyleft-only licenses; soundkit-aac pinned `owned-lc` (no FDK),
+  nokhwa without mozjpeg. No GPL code/assets copied; layout/labels
+  observed from public screenshots only.
+
+## Build / installer
+
+- `cargo test`: 8 passed (compose, audio mix/resample, RTMP URL,
+  encoder video+audio).
+- Linux release build OK; MSVC release via cargo-xwin, static CRT,
+  PE32+ GUI x64, icon + VERSIONINFO 1.0.0 embedded, imports are
+  Windows system DLLs only (incl. mfplat/d3d11/coremessaging).
+- Wine: `--probe` on the Windows exe exits 0 (display detected,
+  encoder ready, MF present; a coremessaging stub was needed only
+  because Wine lacks that Windows DLL). UI demo screenshot captured.
+- NSIS per-user installer with logo, shortcuts, uninstaller that
+  preserves `%APPDATA%\AdiStudio`.
+
+## Honest limits (only provable on Ximena's laptop/account)
+
+Real Windows Graphics Capture, webcam, WASAPI loopback with real
+audio, RAM/CPU on the potato laptop, and an actual TikTok LIVE with
+her Server URL/stream key. Server proves recording, RTMP, UI, build
+and installer. LIVE eligibility/stream-key availability is decided by
+the platform, not AdiStudio.
+
+## Item-by-item audit vs reference (2026-12-25, glyph/double-layout pass)
+
+Reference: `wans-studio/tiktok-studio-rust---by-jiwandev` README/screenshots
+plus upstream observations in SPEC.md/VISUAL_AUDIT.md. Status per item:
+**SAME** = matches and proven working, **FIXED** = differed and was fixed in
+this pass, **BLOCKER** = cannot be made the same safely/officially; not
+shown as a fake and not claimed as the same.
+
+### Visual / layout
+- SAME: menu bar File/Edit/View/Docks/Scenes/Sources/Tools/Help, scene name
+  + Ready/LIVE/REC at right. (Docks menu was missing: FIXED, with Live
+  Feed/Studio Mode/Double Layout/Soundboard toggles + Reset Zoom.)
+- SAME: canvas left + Live Feed right; zoom -/100%/+, Scale to Window,
+  resolution/FPS readout (honest 1280x720 | 30 FPS for low-spec laptops,
+  not the reference 1920x1080 | 60 FPS claim).
+- SAME: source toolbar Properties/Filters/X/Y/W/H/Fit/Fill/Stretch/Center/
+  Flip H/Flip V/Reset when a source is selected.
+- SAME: five bottom docks Scenes/Sources/Audio Mixer/Scene Transitions/
+  Controls; status bar Offline/Target/Drops/Encoder + Settings/Stream Key.
+- FIXED: tofu boxes. All UI strings are now ASCII (grep for non-ASCII in
+  app/src returns none), the Live Feed dot is drawn, source rows show the
+  plain source name, order buttons read Up/Dn, and DejaVu Sans is embedded
+  as a fallback font so user-entered names do not render as boxes.
+  Verified by Wine screenshot `screenshots/main.png` (1600x1000): no tofu,
+  no overlap, no truncated text.
+- SAME: Studio Mode Preview/Program + blue Transition; Add Source dialog
+  (type, name, device picker, Make source visible, Cancel/Add); red
+  selection outline + square handles + name/size label; dark blue-grey
+  palette with blue selection and red LIVE/record accents.
+- Deviation: dock icons are clear text labels (Eye/Open, Up/Dn, Props)
+  instead of pictograms, so nothing renders as tofu.
+
+### Function / features
+- SAME: scenes landscape/portrait, add/duplicate/rename/delete, reorder,
+  Import (FIXED: Import button added to the Scenes dock), profile
+  export/import JSON, hotkeys Ctrl+1-9/R/Shift+L/P/D/Delete.
+- FIXED: Double Layout button now previews the same scene in landscape and
+  portrait side by side (screenshot `screenshots/double-layout.png`,
+  click-tested in Wine). BLOCKER part: simultaneous dual-orientation
+  output encoding is not implemented; output stays the selected
+  orientation. Not claimed as dual output.
+- SAME: sources show/hide, lock, reorder, properties, filters
+  (brightness/contrast/saturation/opacity), crop, flip, fit/fill/stretch/
+  center, drag/resize on canvas.
+- FIXED: Game Capture source (window capture of the chosen game window via
+  Windows Graphics Capture) and Image Slideshow source (folder of
+  PNG/JPEG advancing every 5 s) added to Add Source/Properties.
+- SAME: Display/Window capture, camera, color/text/image sources.
+- SAME: audio mixer Desktop + Mic/Aux, segmented VU, dB readout, fader,
+  mute in the real mix. FIXED: 4-pad WAV soundboard (Tools/Docks >
+  Soundboard) decoded and mixed into recording/stream; unit test
+  `soundboard_wav_parse_and_mix` proves parse + mix + stop.
+- SAME: transitions Cut/Fade + duration; Controls Start Streaming,
+  Manage Broadcast (stream settings), Pause LIVE (local), Start
+  Recording, Studio Mode, Settings, Refresh Devices.
+- FIXED: Live Feed Pop out opens an always-on-top window with the same
+  real stats/events (click-tested in Wine).
+- SAME (previous evidence): MP4 recording, RTMP/RTMPS publish, error
+  surfacing, hardware probe, settings tabs General/Stream/Output/Audio/
+  Video/Hotkeys/About.
+- Tests/build this pass: `cargo test` 9 passed; MSVC release build via
+  cargo-xwin with static CRT (no VCRUNTIME/MSVCP imports); NSIS installer
+  rebuilt, 4,362,731 bytes, SHA256
+  9818c3a93236195c740314bc9cad62c23770ec0f062d1962e4d34e430f1274ee.
+
+### BLOCKER / honest deviations (not the same, not faked)
+- Live Feed chat, gifts, follows, likes, viewer counts, chat input,
+  Alert Box, Viewer Wishes: no official public TikTok API exists for
+  realtime LIVE chat/gifts; unofficial reverse-engineered paths risk the
+  account. AdiStudio shows real session events/stream health instead.
+  Option: keep the official platform panel open beside AdiStudio.
+- Sign In / QR login / browser login / switch account / Boost / Account:
+  private platform protocol and LIVE eligibility; emulating it risks the
+  account. AdiStudio uses the official Server URL + stream key only.
+- Manage Broadcast title/category/topic/promotion checks: platform-side
+  metadata, not settable over RTMP; the button opens stream settings.
+- Not implemented and not shown: browser source, mobile cast, media
+  (video file) source, virtual camera output, per-app audio capture,
+  source groups/nested scenes, chroma key/LUT filters, dual simultaneous
+  output. Each needs its own real implementation; none is stubbed in UI.
+- Encoder is OpenH264 software + pure-Rust AAC (provable on server,
+  static-CRT MSVC), not Media Foundation hardware encoding.
+
+Conclusion: visual layout, controls and core studio functions match the
+reference workspace as far as they can be built real in native Rust;
+the BLOCKER items above mean AdiStudio is **not** claimed to be an exact
+copy ("sama persis") of the reference. Publishing must not claim otherwise.
+
+## Phase: unofficial-lawful + remaining blockers (2026-12-25)
+
+Ximena's decision: "gapapa unofficial juga yang penting bukan hal
+ilegal, gas aja samakan persis semuanya". Implemented for her OWN
+account only, logged in by herself; no eligibility/paywall bypass, no
+credential harvesting, no other people's private data, no copied
+code/assets. ToS/account-restriction risk is shown in UI/README and
+never claimed safe. Session stored only locally (Windows DPAPI),
+never logged, logout deletes it.
+
+### SAME/FIXED with server evidence
+- Dual simultaneous output: engine encodes landscape+portrait at the
+  same time. `--record-test dual.mp4 --dual --seconds 5` produced
+  dual-landscape.mp4 (h264 1280x720 + aac 48k stereo, 4.99s) and
+  dual-portrait.mp4 (h264 720x1280 + aac, 4.96s); both full ffmpeg
+  decode OK. Dual streaming uses a second Server URL when set.
+- Media source: own MP4 demuxer + OpenH264/AAC-LC decode, play/pause/
+  loop/seek/volume, audio into mix. `--media-test` on an ffmpeg-made
+  640x360 H.264+AAC file: nonblank frame, position 2.49/6.04s,
+  audio_peak 0.125 into mixer channel, seek to 0.5s landed ~1.08s.
+  Missing file surfaces honest error. Format limit stated in UI:
+  H.264+AAC MP4/MOV.
+- Chroma key + .cube LUT in compose; unit test
+  `chroma_key_and_lut_pixels` (green keyed out revealing background,
+  identity LUT sample).
+- Source groups + nested scenes in model/UI/compose; unit test
+  `group_and_nested_scene_render`.
+- Mobile Cast: local RTMP ingest server (standard RTMP, phone
+  publishes to rtmp://<pc-ip>:1935/live/cast). `--ingest-test 11935`
+  published H.264+AAC into the ingest: frame 640x360 nonblank,
+  audio_peak 0.400 in mix.
+- Dock icons: self-drawn painter pictograms (eye/eye-off, lock/
+  unlock, plus, trash, gear, up/down), no icon font/copied assets.
+  Wine screenshot `screenshots/main.png` inspected: no tofu/overlap.
+- Platform UI wired to real unofficial endpoints (own account):
+  Sign In QR + browser-session paste, Account/switch/logout,
+  Manage Broadcast title/category/topic + create LIVE room filling
+  Server URL/key, Boost real status check, Live Feed chat/gift/
+  follow/like/viewer counts via webcast websocket + protobuf decode,
+  chat input send, Alert Box overlay drawn into program output,
+  Viewer Wishes list from real chat. Honest errors when session
+  expired / not eligible / protocol changed; no fake data.
+- Per-app audio: WASAPI process loopback via wasapi crate
+  `new_application_loopback_client(pid, include_tree)`, process
+  picker in Settings > Audio. MSVC compile-verified; runtime needs
+  Windows 11 laptop.
+- Virtual camera: official Windows 11 path. Host calls
+  MFCreateVirtualCamera (dynamically loaded so Windows 10 still
+  starts the app); COM media-source DLL in `vcam/` (IMFActivate ->
+  IMFMediaSource/IMFMediaStream, RGB32 1280x720 samples from the
+  app's frame file), DllRegisterServer writes HKLM CLSID, installer
+  registers with admin approval. DLL MSVC build OK (253,440 bytes).
+- Browser Source explicit tradeoff: JS widgets need a browser
+  engine, so the isolated source renders URL with system Microsoft
+  Edge headless; UI/core stays native Rust, no Electron/WebView.
+  Refresh by re-render; stated in Properties/UI/audit, not hidden.
+- Regression: `cargo test` 14 passed; Linux capture test
+  `capture ok 1600x1000 nonblank=true`; MSVC static-CRT build OK, no
+  mfsensorgroup/VCRUNTIME/MSVCP imports; NSIS installer rebuilt
+  4,708,489 bytes, SHA256
+  071bc736a449db1799d43c7ae053683f4e2ccaded2cbdbd243dbe57fd8570462.
+
+### Only provable on Ximena's laptop/account (not claimed passed)
+1. QR scan with her phone + browser-session sign-in on her account.
+2. Create LIVE room eligibility + real Server URL/key grant.
+3. Real LIVE: chat/gifts/follows/likes/viewers arriving, chat send,
+   Alert Box on real gift, Boost status for her account.
+4. Per-app audio capture of a real app (Windows 11 WASAPI loopback).
+5. Virtual camera appearing in Windows Camera/Chrome/Zoom after
+   installer admin registration (Windows 11).
+6. Browser Source rendering a real alert widget URL in Edge.
+7. Mobile cast from her phone on same Wi-Fi.
+8. Windows Graphics Capture/camera/WASAPI/RAM-CPU on laptop kentang.
+Protocol endpoints may change; failures surface as honest errors.
+
+### Research corrections (license/protocol audit)
+- TikTok-Live-Connector/TikTokLive are (modified) AGPL and delegate
+  signing to Euler Stream; no code was copied from them. AdiStudio's
+  transport/protobuf handling is own Rust from public wire-format facts.
+- Chat send posts directly to webcast.tiktok.com/webcast/room/chat/;
+  the session cookie is never sent to a third-party sign/chat service.
+- QR poll uses web-va.tiktok.com check_qrconnect with passport CSRF
+  header when present.
+- Known hard limits from research: room/create may require request
+  signing and LIVE-Studio stream metadata on eligible accounts;
+  without a clean local signer AdiStudio surfaces the platform
+  refusal instead of faking success or sending the session to a
+  paid third-party signer. Boost/Promote purchase is a paid in-app
+  product (18+, follower minimum); AdiStudio shows real status and
+  links to official Promote, it does not automate payment. Viewer
+  Wishes is a local overlay/count from real gift/chat events, not
+  the official viewer gift bar. Mid-live metadata edit endpoint is
+  not publicly documented; update attempts surface honest errors.

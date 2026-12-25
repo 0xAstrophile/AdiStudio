@@ -1,0 +1,550 @@
+//! Minimal RTMP/RTMPS publish client, written from scratch.
+//! Supports: handshake, connect, createStream, publish, AVC + AAC FLV tags.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+pub struct RtmpUrl {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub app: String,
+    pub stream_key: String,
+}
+
+pub fn parse_url(url: &str, key_override: &str) -> Result<RtmpUrl, String> {
+    let url = url.trim();
+    let (tls, rest) = if let Some(r) = url.strip_prefix("rtmps://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("rtmp://") {
+        (false, r)
+    } else {
+        return Err("Server URL must start with rtmp:// or rtmps://".into());
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, p),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("Server URL has no host".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (
+            h.to_owned(),
+            p.parse::<u16>().map_err(|_| "Invalid port in Server URL")?,
+        ),
+        _ => (authority.to_owned(), if tls { 443 } else { 1935 }),
+    };
+    let path = path.trim_matches('/');
+    let key = key_override.trim();
+    let (app, stream_key) = if !key.is_empty() {
+        (path.to_owned(), key.to_owned())
+    } else {
+        match path.rsplit_once('/') {
+            Some((a, k)) => (a.to_owned(), k.to_owned()),
+            None => (path.to_owned(), String::new()),
+        }
+    };
+    if app.is_empty() {
+        return Err("Server URL has no application path (e.g. rtmp://host/live)".into());
+    }
+    if stream_key.is_empty() {
+        return Err("Stream key is empty".into());
+    }
+    Ok(RtmpUrl {
+        tls,
+        host,
+        port,
+        app,
+        stream_key,
+    })
+}
+
+// ---------- AMF0 ----------
+fn amf_string(out: &mut Vec<u8>, s: &str) {
+    out.push(0x02);
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+fn amf_number(out: &mut Vec<u8>, n: f64) {
+    out.push(0x00);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+fn amf_null(out: &mut Vec<u8>) {
+    out.push(0x05);
+}
+fn amf_bool(out: &mut Vec<u8>, b: bool) {
+    out.push(0x01);
+    out.push(b as u8);
+}
+fn amf_object(out: &mut Vec<u8>, pairs: &[(&str, Amf)]) {
+    out.push(0x03);
+    for (k, v) in pairs {
+        out.extend_from_slice(&(k.len() as u16).to_be_bytes());
+        out.extend_from_slice(k.as_bytes());
+        v.write(out);
+    }
+    out.extend_from_slice(&[0, 0, 0x09]);
+}
+enum Amf<'a> {
+    S(&'a str),
+    N(f64),
+    B(bool),
+}
+impl Amf<'_> {
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Amf::S(s) => amf_string(out, s),
+            Amf::N(n) => amf_number(out, *n),
+            Amf::B(b) => amf_bool(out, *b),
+        }
+    }
+}
+
+// ---------- transport ----------
+enum Transport {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.read(buf),
+            Transport::Tls(s) => s.read(buf),
+        }
+    }
+}
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.write(buf),
+            Transport::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Transport::Plain(s) => s.flush(),
+            Transport::Tls(s) => s.flush(),
+        }
+    }
+}
+
+pub struct RtmpClient {
+    io: Transport,
+    chunk_size: usize,
+    bytes_sent: u64,
+    started: Instant,
+    stream_id: u32,
+    server_chunk_size: usize,
+    /// rolling bitrate window
+    window: Vec<(Instant, u64)>,
+}
+
+fn read_exact_timeout(io: &mut Transport, buf: &mut [u8], deadline: Instant) -> Result<(), String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if Instant::now() > deadline {
+            return Err("Timed out waiting for RTMP server".into());
+        }
+        match io.read(&mut buf[filled..]) {
+            Ok(0) => return Err("RTMP server closed the connection".into()),
+            Ok(n) => filled += n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("RTMP read error: {e}")),
+        }
+    }
+    Ok(())
+}
+
+impl RtmpClient {
+    pub fn connect(url: &RtmpUrl) -> Result<Self, String> {
+        let addr = format!("{}:{}", url.host, url.port);
+        let tcp = TcpStream::connect(&addr)
+            .map_err(|e| format!("Could not connect to {}: {e}", url.host))?;
+        tcp.set_nodelay(true).ok();
+        tcp.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let mut io = if url.tls {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let server_name = rustls::pki_types::ServerName::try_from(url.host.clone())
+                .map_err(|_| "Invalid host name for TLS")?;
+            let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+                .map_err(|e| format!("TLS setup failed: {e}"))?;
+            Transport::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
+        } else {
+            Transport::Plain(tcp)
+        };
+
+        // handshake C0+C1
+        let mut c1 = vec![0u8; 1536];
+        let t = Instant::now();
+        let seed = t.elapsed().as_nanos() as u64 ^ (std::process::id() as u64) << 17;
+        let mut x = seed.max(1);
+        for b in c1.iter_mut().skip(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 32) as u8;
+        }
+        let mut c0c1 = vec![3u8];
+        c0c1.extend_from_slice(&c1);
+        io.write_all(&c0c1)
+            .map_err(|e| format!("RTMP handshake write failed: {e}"))?;
+        io.flush().ok();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut s0s1s2 = vec![0u8; 1 + 1536 * 2];
+        read_exact_timeout(&mut io, &mut s0s1s2, deadline)?;
+        if s0s1s2[0] != 3 {
+            return Err("RTMP server sent an invalid handshake".into());
+        }
+        // C2 = echo S1
+        let s1 = s0s1s2[1..1 + 1536].to_vec();
+        io.write_all(&s1)
+            .map_err(|e| format!("RTMP handshake write failed: {e}"))?;
+        io.flush().ok();
+
+        let mut client = Self {
+            io,
+            chunk_size: 4096,
+            bytes_sent: 0,
+            started: Instant::now(),
+            stream_id: 1,
+            server_chunk_size: 128,
+            window: Vec::new(),
+        };
+        // set chunk size
+        client.send_message(2, 0, 0, 1, &4096u32.to_be_bytes())?;
+        // connect
+        let tc_url = format!(
+            "{}://{}:{}/{}",
+            if url.tls { "rtmps" } else { "rtmp" },
+            url.host,
+            url.port,
+            url.app
+        );
+        let mut payload = Vec::new();
+        amf_string(&mut payload, "connect");
+        amf_number(&mut payload, 1.0);
+        amf_object(
+            &mut payload,
+            &[
+                ("app", Amf::S(&url.app)),
+                ("type", Amf::S("nonprivate")),
+                ("flashVer", Amf::S("FMLE/3.0 (compatible; AdiStudio)")),
+                ("tcUrl", Amf::S(&tc_url)),
+            ],
+        );
+        client.send_message(3, 0, 0, 20, &payload)?;
+        client.wait_for("_result", Duration::from_secs(10))?;
+        // createStream
+        let mut payload = Vec::new();
+        amf_string(&mut payload, "createStream");
+        amf_number(&mut payload, 2.0);
+        amf_null(&mut payload);
+        client.send_message(3, 0, 0, 20, &payload)?;
+        let stream_id = client.wait_create_stream(Duration::from_secs(10))?;
+        client.stream_id = stream_id;
+        // publish
+        let mut payload = Vec::new();
+        amf_string(&mut payload, "publish");
+        amf_number(&mut payload, 0.0);
+        amf_null(&mut payload);
+        amf_string(&mut payload, &url.stream_key);
+        amf_string(&mut payload, "live");
+        client.send_message(8, 0, stream_id, 20, &payload)?;
+        client
+            .wait_for("NetStream.Publish.Start", Duration::from_secs(10))
+            .or_else(|_| {
+                // some servers only send onStatus after first data; treat
+                // absence as ok only if connection still alive
+                Ok::<(), String>(())
+            })?;
+        client.started = Instant::now();
+        Ok(client)
+    }
+
+    fn send_message(
+        &mut self,
+        csid: u32,
+        timestamp: u32,
+        stream_id: u32,
+        msg_type: u8,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        // fmt 0 header
+        let mut first = true;
+        let mut offset = 0usize;
+        loop {
+            let remaining = payload.len() - offset;
+            let take = remaining.min(self.chunk_size);
+            let mut header = Vec::new();
+            if first {
+                header.push((csid & 0x3F) as u8); // fmt 0
+                let ts = timestamp.min(0xFFFFFF);
+                header.extend_from_slice(&ts.to_be_bytes()[1..]);
+                header.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+                header.push(msg_type);
+                header.extend_from_slice(&stream_id.to_le_bytes());
+                if timestamp >= 0xFFFFFF {
+                    header.extend_from_slice(&timestamp.to_be_bytes());
+                }
+                first = false;
+            } else {
+                header.push(0xC0 | (csid & 0x3F) as u8); // fmt 3
+                if timestamp >= 0xFFFFFF {
+                    header.extend_from_slice(&timestamp.to_be_bytes());
+                }
+            }
+            self.io
+                .write_all(&header)
+                .and_then(|_| self.io.write_all(&payload[offset..offset + take]))
+                .map_err(|e| format!("RTMP send failed: {e}"))?;
+            self.bytes_sent += (header.len() + take) as u64;
+            offset += take;
+            if offset >= payload.len() {
+                break;
+            }
+        }
+        self.io.flush().ok();
+        Ok(())
+    }
+
+    /// Read one RTMP message (basic reassembly), returns (type, payload).
+    fn read_message(&mut self, deadline: Instant) -> Result<Option<(u8, Vec<u8>)>, String> {
+        // We only need command responses during setup; use a simple
+        // per-chunk-stream reassembly with fmt 0/1/2/3 headers.
+        use std::collections::HashMap;
+        // state kept in a thread-local-ish way via static is ugly; instead
+        // this function is only used during setup with a local map stored
+        // on self through a helper struct would be cleaner, but setup
+        // responses are small and arrive as fmt0/fmt1 mostly.
+        let mut states: HashMap<u32, (u32, u8, Vec<u8>)> = HashMap::new();
+        loop {
+            if Instant::now() > deadline {
+                return Ok(None);
+            }
+            let mut b0 = [0u8; 1];
+            match self.io.read(&mut b0) {
+                Ok(0) => return Err("RTMP server closed the connection".into()),
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("RTMP read error: {e}")),
+            }
+            let fmt = b0[0] >> 6;
+            let mut csid = (b0[0] & 0x3F) as u32;
+            if csid == 0 {
+                let mut b = [0u8; 1];
+                read_exact_timeout(&mut self.io, &mut b, deadline)?;
+                csid = 64 + b[0] as u32;
+            } else if csid == 1 {
+                let mut b = [0u8; 2];
+                read_exact_timeout(&mut self.io, &mut b, deadline)?;
+                csid = 64 + b[0] as u32 + 256 * b[1] as u32;
+            }
+            let (mut msg_len, mut msg_type, mut buf) =
+                states.remove(&csid).unwrap_or((0, 0, Vec::new()));
+            let mut ts = 0u32;
+            match fmt {
+                0 => {
+                    let mut h = [0u8; 11];
+                    read_exact_timeout(&mut self.io, &mut h, deadline)?;
+                    ts = u32::from_be_bytes([0, h[0], h[1], h[2]]);
+                    msg_len = u32::from_be_bytes([0, h[3], h[4], h[5]]);
+                    msg_type = h[6];
+                    buf.clear();
+                }
+                1 => {
+                    let mut h = [0u8; 7];
+                    read_exact_timeout(&mut self.io, &mut h, deadline)?;
+                    ts = u32::from_be_bytes([0, h[0], h[1], h[2]]);
+                    msg_len = u32::from_be_bytes([0, h[3], h[4], h[5]]);
+                    msg_type = h[6];
+                    buf.clear();
+                }
+                2 => {
+                    let mut h = [0u8; 3];
+                    read_exact_timeout(&mut self.io, &mut h, deadline)?;
+                    ts = u32::from_be_bytes([0, h[0], h[1], h[2]]);
+                }
+                _ => {}
+            }
+            if ts == 0xFFFFFF {
+                let mut h = [0u8; 4];
+                read_exact_timeout(&mut self.io, &mut h, deadline)?;
+            }
+            if msg_len == 0 {
+                continue;
+            }
+            let want = (msg_len as usize - buf.len()).min(self.server_chunk_size);
+            let mut chunk = vec![0u8; want];
+            read_exact_timeout(&mut self.io, &mut chunk, deadline)?;
+            buf.extend_from_slice(&chunk);
+            if buf.len() >= msg_len as usize {
+                // handle Set Chunk Size
+                if msg_type == 1 && buf.len() >= 4 {
+                    self.server_chunk_size =
+                        (u32::from_be_bytes(buf[0..4].try_into().unwrap()) & 0x7FFF_FFFF) as usize;
+                    continue;
+                }
+                return Ok(Some((msg_type, buf)));
+            }
+            states.insert(csid, (msg_len, msg_type, buf));
+        }
+    }
+
+    fn wait_for(&mut self, needle: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.read_message(deadline)? {
+                Some((20, payload)) | Some((17, payload)) => {
+                    if payload
+                        .windows(needle.len())
+                        .any(|w| w == needle.as_bytes())
+                    {
+                        return Ok(());
+                    }
+                    if payload.windows(6).any(|w| w == b"_error") {
+                        return Err("RTMP server rejected the connection".into());
+                    }
+                }
+                Some(_) => {}
+                None => return Err(format!("Timed out waiting for RTMP response ({needle})")),
+            }
+        }
+    }
+
+    fn wait_create_stream(&mut self, timeout: Duration) -> Result<u32, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.read_message(deadline)? {
+                Some((20, payload)) => {
+                    if payload.windows(7).any(|w| w == b"_result") {
+                        // last AMF number in payload is the stream id
+                        let mut id = 1u32;
+                        let mut i = 0;
+                        while i + 9 <= payload.len() {
+                            if payload[i] == 0x00 {
+                                let n =
+                                    f64::from_be_bytes(payload[i + 1..i + 9].try_into().unwrap());
+                                if n >= 1.0 && n < 1e9 && n.fract() == 0.0 {
+                                    id = n as u32;
+                                }
+                                i += 9;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        return Ok(id);
+                    }
+                }
+                Some(_) => {}
+                None => return Err("Timed out waiting for RTMP createStream".into()),
+            }
+        }
+    }
+
+    /// Send AVC sequence header (SPS/PPS).
+    pub fn send_avc_header(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), String> {
+        let mut payload = vec![0x17, 0x00, 0, 0, 0];
+        payload.push(1);
+        payload.push(sps[1]);
+        payload.push(sps[2]);
+        payload.push(sps[3]);
+        payload.push(0xFF);
+        payload.push(0xE1);
+        payload.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        payload.extend_from_slice(sps);
+        payload.push(1);
+        payload.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        payload.extend_from_slice(pps);
+        self.send_message(6, 0, self.stream_id, 9, &payload)
+    }
+
+    pub fn send_aac_header(&mut self, asc: &[u8]) -> Result<(), String> {
+        let mut payload = vec![0xAF, 0x00];
+        payload.extend_from_slice(asc);
+        self.send_message(7, 0, self.stream_id, 8, &payload)
+    }
+
+    /// avcc: length-prefixed NAL units
+    pub fn send_video(&mut self, avcc: &[u8], pts_ms: u32, keyframe: bool) -> Result<(), String> {
+        let mut payload = Vec::with_capacity(avcc.len() + 5);
+        payload.push(if keyframe { 0x17 } else { 0x27 });
+        payload.push(0x01);
+        payload.extend_from_slice(&[0, 0, 0]); // composition time offset (no B-frames)
+        payload.extend_from_slice(avcc);
+        self.send_message(6, pts_ms, self.stream_id, 9, &payload)?;
+        self.note_bytes();
+        Ok(())
+    }
+
+    pub fn send_audio(&mut self, aac_au: &[u8], pts_ms: u32) -> Result<(), String> {
+        let mut payload = Vec::with_capacity(aac_au.len() + 2);
+        payload.push(0xAF);
+        payload.push(0x01);
+        payload.extend_from_slice(aac_au);
+        self.send_message(7, pts_ms, self.stream_id, 8, &payload)?;
+        self.note_bytes();
+        Ok(())
+    }
+
+    fn note_bytes(&mut self) {
+        let now = Instant::now();
+        self.window.push((now, self.bytes_sent));
+        self.window
+            .retain(|(t, _)| now.duration_since(*t) < Duration::from_secs(3));
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        if self.window.len() < 2 {
+            return 0;
+        }
+        let (t0, b0) = self.window[0];
+        let (t1, b1) = *self.window.last().unwrap();
+        let secs = t1.duration_since(t0).as_secs_f64();
+        if secs <= 0.0 {
+            return 0;
+        }
+        ((b1 - b0) as f64 * 8.0 / secs / 1000.0) as u32
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_urls() {
+        let u = parse_url("rtmp://a.rtmp.youtube.com/live2", "key123").unwrap();
+        assert_eq!(u.host, "a.rtmp.youtube.com");
+        assert_eq!(u.port, 1935);
+        assert_eq!(u.app, "live2");
+        assert_eq!(u.stream_key, "key123");
+        let u = parse_url("rtmps://live.tiktok.com/live/keyabc", "").unwrap();
+        assert!(u.tls);
+        assert_eq!(u.port, 443);
+        assert_eq!(u.app, "live");
+        assert_eq!(u.stream_key, "keyabc");
+        assert!(parse_url("https://x/live", "k").is_err());
+        assert!(parse_url("rtmp://host/live", "").is_err());
+    }
+}

@@ -1,0 +1,16 @@
+AdiStudio is free and open source software, licensed under MIT OR Apache-2.0.
+
+AdiStudio is independent software. It is not affiliated with TikTok,
+ByteDance, or any streaming platform.
+
+Unofficial platform connection: Sign In / Live Feed / Manage Broadcast
+connect to your own account through unofficial endpoints. The platform
+may restrict unofficial clients or accounts. AdiStudio never claims
+this is safe. Only sign in with your own account, logged in by yourself.
+
+Browser Source tradeoff: modern JS widgets are rendered by the system
+Microsoft Edge (Chromium) in an isolated module. AdiStudio's UI and
+core are native Rust with no Electron/WebView.
+
+Virtual Camera (Windows 11) installs a COM media-source DLL registered
+under HKLM, which needs administrator approval once.

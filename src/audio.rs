@@ -1,0 +1,542 @@
+//! Real audio capture: microphone via cpal, desktop loopback via WASAPI
+//! on Windows (monitor device via cpal on Linux when present).
+//! Samples are resampled to 48 kHz stereo f32 into ring buffers with
+//! live peak metering.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub const SAMPLE_RATE: u32 = 48000;
+
+#[derive(Default)]
+pub struct Channel {
+    pub ring: VecDeque<f32>, // interleaved stereo
+    pub peak: f32,
+    pub device_name: String,
+    pub error: Option<String>,
+    pub running: bool,
+}
+
+#[derive(Default)]
+pub struct AudioState {
+    pub mic: Channel,
+    pub desktop: Channel,
+    pub soundboard: Channel,
+    /// media file + mobile cast audio
+    pub media: Channel,
+}
+
+pub type SharedAudio = Arc<Mutex<AudioState>>;
+
+pub fn new_shared() -> SharedAudio {
+    Arc::new(Mutex::new(AudioState::default()))
+}
+
+fn push_samples(ch: &mut Channel, stereo: &[f32]) {
+    let mut peak = 0f32;
+    for s in stereo {
+        peak = peak.max(s.abs());
+    }
+    ch.peak = peak;
+    ch.ring.extend(stereo.iter().copied());
+    // keep at most ~2 seconds
+    let max = (SAMPLE_RATE as usize) * 2 * 2;
+    while ch.ring.len() > max {
+        ch.ring.pop_front();
+    }
+}
+
+/// Drain up to `frames` stereo frames, padding with silence. Returns
+/// (samples, actual_frames_available).
+pub fn drain_mixed(
+    state: &SharedAudio,
+    frames: usize,
+    mic_gain: f32,
+    mic_muted: bool,
+    desktop_gain: f32,
+    desktop_muted: bool,
+) -> Vec<f32> {
+    let mut st = state.lock().unwrap();
+    let mut out = vec![0f32; frames * 2];
+    for (is_mic, gain, muted) in [
+        (true, mic_gain, mic_muted),
+        (false, desktop_gain, desktop_muted),
+    ] {
+        let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+        let avail = (ch.ring.len() / 2).min(frames);
+        for i in 0..avail * 2 {
+            let s = ch.ring.pop_front().unwrap_or(0.0);
+            if !muted {
+                out[i] += s * gain;
+            }
+        }
+        // drop stale backlog beyond 0.5s to stay in sync
+        let max = (SAMPLE_RATE as usize) / 2 * 2;
+        while ch.ring.len() > max {
+            ch.ring.pop_front();
+        }
+    }
+    for which in 0..2 {
+        let ch = if which == 0 { &mut st.soundboard } else { &mut st.media };
+        let avail = (ch.ring.len() / 2).min(frames);
+        for i in 0..avail * 2 {
+            let s = ch.ring.pop_front().unwrap_or(0.0);
+            out[i] += s;
+        }
+    }
+    for s in out.iter_mut() {
+        *s = s.clamp(-1.0, 1.0);
+    }
+    out
+}
+
+/// Queue decoded media/mobile-cast audio (48 kHz stereo) into the mix.
+pub fn push_media_audio(state: &SharedAudio, stereo: &[f32]) {
+    if stereo.is_empty() { return; }
+    let mut st = state.lock().unwrap();
+    push_samples(&mut st.media, stereo);
+    st.media.running = true;
+}
+
+/// One-shot linear resample of interleaved stereo to another rate.
+pub fn resample_stereo(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if src_rate == dst_rate || src_rate == 0 { return input.to_vec(); }
+    let frames = input.len() / 2;
+    let out_frames = (frames as u64 * dst_rate as u64 / src_rate as u64) as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for i in 0..out_frames {
+        let pos = i as f64 * src_rate as f64 / dst_rate as f64;
+        let idx = (pos as usize).min(frames.saturating_sub(1));
+        let next = (idx + 1).min(frames.saturating_sub(1));
+        let frac = (pos - idx as f64) as f32;
+        for c in 0..2 {
+            out.push(input[idx * 2 + c] * (1.0 - frac) + input[next * 2 + c] * frac);
+        }
+    }
+    out
+}
+
+/// Parse a WAV file (PCM 16/24-bit or float32, mono/stereo) into
+/// 48 kHz stereo f32 samples for the soundboard.
+pub fn parse_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Not a WAV file".into());
+    }
+    let mut pos = 12usize;
+    let (mut format, mut channels, mut rate, mut bits) = (0u16, 0u16, 0u32, 0u16);
+    let mut data: &[u8] = &[];
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = &bytes[pos + 8..(pos + 8 + size).min(bytes.len())];
+        match id {
+            b"fmt " if body.len() >= 16 => {
+                format = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+                rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+            }
+            b"data" => data = body,
+            _ => {}
+        }
+        pos += 8 + size + (size % 2);
+    }
+    if channels == 0 || rate == 0 || data.is_empty() {
+        return Err("WAV file has no audio data".into());
+    }
+    let ch = channels as usize;
+    let bytes_per = (bits as usize) / 8;
+    if bytes_per == 0 {
+        return Err("Unsupported WAV bit depth".into());
+    }
+    let frames = data.len() / (bytes_per * ch);
+    let mut mono_stereo: Vec<[f32; 2]> = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let mut pair = [0f32; 2];
+        for c in 0..ch.min(2) {
+            let off = (f * ch + c) * bytes_per;
+            let v = match (format, bits) {
+                (1, 16) => {
+                    i16::from_le_bytes(data[off..off + 2].try_into().unwrap()) as f32 / 32768.0
+                }
+                (1, 24) => {
+                    let raw = (data[off] as i32)
+                        | ((data[off + 1] as i32) << 8)
+                        | ((data[off + 2] as i32) << 16);
+                    let signed = if raw & 0x800000 != 0 {
+                        raw - 0x1000000
+                    } else {
+                        raw
+                    };
+                    signed as f32 / 8388608.0
+                }
+                (3, 32) => f32::from_le_bytes(data[off..off + 4].try_into().unwrap()),
+                _ => return Err(format!("Unsupported WAV format {format}/{bits}-bit")),
+            };
+            pair[c] = v;
+        }
+        if ch == 1 {
+            pair[1] = pair[0];
+        }
+        mono_stereo.push(pair);
+    }
+    // linear resample to 48 kHz
+    let out_frames = (frames as u64 * SAMPLE_RATE as u64 / rate as u64) as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for i in 0..out_frames {
+        let src = i as f64 * rate as f64 / SAMPLE_RATE as f64;
+        let idx = (src as usize).min(frames.saturating_sub(1));
+        let next = (idx + 1).min(frames.saturating_sub(1));
+        let frac = (src - idx as f64) as f32;
+        for c in 0..2 {
+            out.push(mono_stereo[idx][c] * (1.0 - frac) + mono_stereo[next][c] * frac);
+        }
+    }
+    Ok(out)
+}
+
+/// Load a WAV file and queue it on the soundboard channel (mixed into
+/// recording/stream output). Returns the clip duration in seconds.
+pub fn play_soundboard(state: &SharedAudio, path: &str, volume: f32) -> Result<f32, String> {
+    if path.trim().is_empty() {
+        return Err("Set a WAV file path for this pad first".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {path}: {e}"))?;
+    let samples = parse_wav(&bytes)?;
+    let secs = samples.len() as f32 / 2.0 / SAMPLE_RATE as f32;
+    let scaled: Vec<f32> = samples.iter().map(|s| s * volume.clamp(0.0, 2.0)).collect();
+    let mut st = state.lock().unwrap();
+    st.soundboard.ring.clear();
+    // cap at 60 seconds to bound memory
+    let cap = SAMPLE_RATE as usize * 60 * 2;
+    st.soundboard.ring.extend(scaled.into_iter().take(cap));
+    Ok(secs)
+}
+
+pub fn stop_soundboard(state: &SharedAudio) {
+    state.lock().unwrap().soundboard.ring.clear();
+}
+
+pub fn list_input_devices() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for d in devices {
+            if let Ok(desc) = d.description() {
+                let name = desc.name().to_string();
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+pub fn default_input_name() -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()))
+}
+
+struct Resampler {
+    src_rate: u32,
+    pos: f64,
+    last: [f32; 2],
+}
+impl Resampler {
+    fn new(src_rate: u32) -> Self {
+        Self {
+            src_rate,
+            pos: 0.0,
+            last: [0.0, 0.0],
+        }
+    }
+    /// input interleaved with `channels`, output stereo 48k
+    fn process(&mut self, input: &[f32], channels: usize) -> Vec<f32> {
+        if channels == 0 {
+            return Vec::new();
+        }
+        let frames = input.len() / channels;
+        let mut stereo: Vec<[f32; 2]> = Vec::with_capacity(frames + 1);
+        stereo.push(self.last);
+        for i in 0..frames {
+            let l = input[i * channels];
+            let r = if channels > 1 {
+                input[i * channels + 1]
+            } else {
+                l
+            };
+            stereo.push([l, r]);
+        }
+        if let Some(last) = stereo.last() {
+            self.last = *last;
+        }
+        let step = self.src_rate as f64 / SAMPLE_RATE as f64;
+        let mut out = Vec::new();
+        let mut p = self.pos;
+        while (p as usize) + 1 < stereo.len() {
+            let idx = p as usize;
+            let frac = (p - idx as f64) as f32;
+            for c in 0..2 {
+                out.push(stereo[idx][c] * (1.0 - frac) + stereo[idx + 1][c] * frac);
+            }
+            p += step;
+        }
+        self.pos = p - (stereo.len() - 1) as f64;
+        if self.pos < 0.0 {
+            self.pos = 0.0;
+        }
+        out
+    }
+}
+
+pub struct AudioCapture {
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl AudioCapture {
+    pub fn start(state: SharedAudio, mic_device: &str, desktop_device: &str) -> Self {
+        Self::start_with_app(state, mic_device, desktop_device, 0)
+    }
+    pub fn start_with_app(state: SharedAudio, mic_device: &str, desktop_device: &str, app_pid: u32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        // microphone via cpal
+        {
+            let state = state.clone();
+            let stop = stop.clone();
+            let want = mic_device.to_owned();
+            handles.push(std::thread::spawn(move || {
+                run_cpal_input(state, stop, &want, true);
+            }));
+        }
+        // desktop
+        #[cfg(windows)]
+        {
+            let state = state.clone();
+            let stop = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                run_wasapi_loopback(state, stop, app_pid);
+            }));
+            let _ = desktop_device;
+        }
+        #[cfg(not(windows))]
+        {
+            let state = state.clone();
+            let stop = stop.clone();
+            let want = desktop_device.to_owned();
+            handles.push(std::thread::spawn(move || {
+                run_cpal_input(state, stop, &want, false);
+            }));
+        }
+        Self { stop, handles }
+    }
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic: bool) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = if want.is_empty() {
+        if is_mic {
+            host.default_input_device()
+        } else {
+            // Linux: look for a monitor source
+            host.input_devices().ok().and_then(|mut ds| {
+                ds.find(|d| {
+                    d.description()
+                        .map(|desc| desc.name().to_lowercase().contains("monitor"))
+                        .unwrap_or(false)
+                })
+            })
+        }
+    } else {
+        host.input_devices().ok().and_then(|mut ds| {
+            ds.find(|d| {
+                d.description()
+                    .map(|desc| desc.name() == want)
+                    .unwrap_or(false)
+            })
+        })
+    };
+    let Some(device) = device else {
+        let mut st = state.lock().unwrap();
+        let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+        ch.error = Some(if is_mic {
+            "No microphone found".into()
+        } else {
+            "No desktop monitor device found".into()
+        });
+        ch.running = false;
+        return;
+    };
+    let name = device
+        .description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| "Unknown".into());
+    let config = match device.default_input_config() {
+        Ok(c) => c,
+        Err(e) => {
+            let mut st = state.lock().unwrap();
+            let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+            ch.error = Some(format!("Audio config error: {e}"));
+            return;
+        }
+    };
+    let channels = config.channels() as usize;
+    let rate = config.sample_rate();
+    let sample_format = config.sample_format();
+    let stream_config: cpal::StreamConfig = config.config();
+    {
+        let mut st = state.lock().unwrap();
+        let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+        ch.device_name = name;
+        ch.error = None;
+        ch.running = true;
+    }
+    let resampler = Arc::new(Mutex::new(Resampler::new(rate)));
+    let err_fn = |e| eprintln!("audio stream error: {e}");
+    macro_rules! build {
+        ($t:ty, $conv:expr) => {{
+            let state = state.clone();
+            let resampler = resampler.clone();
+            device.build_input_stream(
+                stream_config.clone(),
+                move |data: &[$t], _: &cpal::InputCallbackInfo| {
+                    let conv: &dyn Fn($t) -> f32 = &$conv;
+                    let floats: Vec<f32> = data.iter().map(|s| conv(*s)).collect();
+                    let out = resampler.lock().unwrap().process(&floats, channels);
+                    let mut st = state.lock().unwrap();
+                    let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+                    push_samples(ch, &out);
+                },
+                err_fn,
+                None,
+            )
+        }};
+    }
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => build!(f32, |s: f32| s),
+        cpal::SampleFormat::I16 => build!(i16, |s: i16| s as f32 / 32768.0),
+        cpal::SampleFormat::U16 => build!(u16, |s: u16| (s as f32 - 32768.0) / 32768.0),
+        other => {
+            let mut st = state.lock().unwrap();
+            let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+            ch.error = Some(format!("Unsupported audio format {other:?}"));
+            ch.running = false;
+            return;
+        }
+    };
+    match stream {
+        Ok(stream) => {
+            if let Err(e) = stream.play() {
+                let mut st = state.lock().unwrap();
+                let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+                ch.error = Some(format!("Could not start audio: {e}"));
+                ch.running = false;
+                return;
+            }
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            drop(stream);
+        }
+        Err(e) => {
+            let mut st = state.lock().unwrap();
+            let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+            ch.error = Some(format!("Could not open audio device: {e}"));
+            ch.running = false;
+        }
+    }
+    let mut st = state.lock().unwrap();
+    let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+    ch.running = false;
+    ch.peak = 0.0;
+}
+
+#[cfg(windows)]
+fn run_wasapi_loopback(state: SharedAudio, stop: Arc<AtomicBool>, app_pid: u32) {
+    #[cfg(not(windows))]
+    let _ = app_pid;
+    // Implemented in capture_windows.rs via the wasapi crate.
+    crate::capture_windows::wasapi_loopback(state, stop, app_pid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_44100_to_48000() {
+        let mut r = Resampler::new(44100);
+        let input = vec![0.5f32; 44100 * 2];
+        let out = r.process(&input, 2);
+        // ~48000 stereo frames
+        assert!(
+            (out.len() / 2).abs_diff(48000) < 100,
+            "got {}",
+            out.len() / 2
+        );
+    }
+
+    #[test]
+    fn mix_gain_and_mute() {
+        let state = new_shared();
+        {
+            let mut st = state.lock().unwrap();
+            push_samples(&mut st.mic, &[0.5, 0.5, 0.5, 0.5]);
+            push_samples(&mut st.desktop, &[0.25, 0.25, 0.25, 0.25]);
+        }
+        let out = drain_mixed(&state, 2, 1.0, false, 1.0, false);
+        assert_eq!(out, vec![0.75, 0.75, 0.75, 0.75]);
+        {
+            let mut st = state.lock().unwrap();
+            push_samples(&mut st.mic, &[0.5, 0.5]);
+        }
+        let out = drain_mixed(&state, 1, 1.0, true, 1.0, false);
+        assert_eq!(out, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn soundboard_wav_parse_and_mix() {
+        // build a tiny 48 kHz stereo PCM16 WAV, 480 frames of 0.5
+        let mut wav: Vec<u8> = Vec::new();
+        let data_len = 480 * 2 * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for _ in 0..480 * 2 {
+            wav.extend_from_slice(&16384i16.to_le_bytes());
+        }
+        let samples = parse_wav(&wav).expect("parse wav");
+        assert_eq!(samples.len(), 960);
+        assert!((samples[0] - 0.5).abs() < 0.001);
+        let state = new_shared();
+        {
+            let mut st = state.lock().unwrap();
+            st.soundboard.ring.extend(samples.iter().copied());
+        }
+        let out = drain_mixed(&state, 2, 1.0, true, 1.0, true);
+        assert!((out[0] - 0.5).abs() < 0.001, "soundboard in mix: {out:?}");
+        stop_soundboard(&state);
+        let out = drain_mixed(&state, 2, 1.0, true, 1.0, true);
+        assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0]);
+    }
+}
