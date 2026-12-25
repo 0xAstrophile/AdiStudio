@@ -1,38 +1,42 @@
-AdiStudio 1.0.4 — native Rust live studio for Windows (no Electron/WebView)
+AdiStudio 1.0.4 — native Rust live studio for Windows (no Electron/WebView core)
 
-New in 1.0.4:
-- ReaStream receiver is now native and DAW-compatible: UDP 58710,
-  MRSR packets, identifier matching (default "default", set the
-  same identifier in your DAW Send), planar float audio into the
-  mixer resampled to 48 kHz with a jitter buffer. Allow AdiStudio
-  through Windows Firewall for UDP 58710. MIDI packets are counted,
-  not synthesized. The official ReaStream VST host remains.
-- LIVE Goal (official goal bar): create/activate, pin, cancel and
-  refresh your LIVE Goal from Extras (gift id + target, up to 3
-  subgoals on the platform). Unofficial endpoints for your own
-  account; the platform may refuse and the refusal is shown.
-- Mid-live title update: Manage Broadcast now tries
-  room/update_room first and verifies via room/info. Unverified
-  until tested on your own LIVE; category/topic remain
-  best-effort.
-- Official LIVE Studio panels: open Promote, Viewer Wishes,
-  Co-host, Multi-Guest or LIVE Goal in your own running TikTok
-  LIVE Studio via its localhost Stream Deck channel (Extras).
-  Eligibility, payment and guest choice stay in the official app.
-- Signing posture documented: no X-Bogus/X-Gnarly signer, session
-  never sent to a third-party signer, read paths unsigned with
-  only your own session msToken.
+New in 1.0.4 (from a static clean-room audit of the reference package):
+- Full English / Bahasa Indonesia UI: menus, docks, 9 Settings tabs,
+  Welcome/Tutorial; language + UI scale in Settings > General and
+  Welcome, persisted; system interface-font picker with Default.
+- Memory Guard: RAM/process monitoring, Low Power preview cap
+  10 FPS, Eco preview pause, preview scale/cache budgets under RAM
+  pressure. Output (record/stream) is never degraded by the guard.
+- Bindable hotkeys for 24 actions (click-to-bind, Clear, Reset),
+  undo/redo, Web Remote expanded to 12 token-protected actions.
+- Auto-adapt: optional preset step-down 1080p60 -> 1080p30 ->
+  720p60 -> 720p30 when frames drop while streaming/recording.
+- Auto-Trim black borders, capture-card detection with HDMI audio
+  hint, broadcast-loudness auto makeup gain.
+- Verified updater: Settings > Updates checks GitHub Releases and
+  only launches a downloaded installer after its SHA256 matches
+  this release's SHA256SUMS.txt. Skip-version supported.
+- Soundboard: 12 built-in pads synthesized by AdiStudio itself
+  (CC0, no third-party samples); replace any pad with your own file.
+- Plugin manifest schema: id/name/version/author/description/
+  kind/entry (plugin.json or manifest.json), sandboxed entry.
+- Portable zip with the same payload as the Setup installer,
+  SHA256SUMS.txt, and PROVENANCE.md. `--bench-encode` CLI for
+  honest encode/RSS measurement.
 
-Honest limits (evidence in RESEARCH_104_PLATFORM.md / AUDIT.md):
+Honest limits (unchanged):
 - Unofficial client: account restriction risk is real; your own
-  account only, session stays local, never sent to third parties.
-- Boost purchase native, Viewer Wishes gift-bar publish native
-  and multi-guest invite native still do not exist lawfully on
-  desktop; official panel handoff + web handoff are provided.
-- Signing-protected platform writes may refuse; LIVE Goal and
-  mid-live title acceptance must be verified on your account.
-- Real LIVE/account/hardware behaviour must be verified on your
-  laptop (LAPTOP_TEST.md); 100% exact-match is not claimed yet.
+  account only, session stays local (DPAPI on Windows), never sent
+  to third parties. No request signer is forged.
+- Boost purchase, official Viewer Wishes gift bar, platform
+  multi-guest invite and mid-live metadata have no lawful desktop
+  endpoint; AdiStudio shows the official handoff / honest error,
+  never a dummy.
+- Real LIVE/account/hardware behaviour (capture, webcam/capture
+  card, WASAPI, hardware encoder, RAM/CPU, QR login, chat/gifts,
+  dual output, mobile cast) must be verified on your laptop —
+  see LAPTOP_TEST.md and Tools > Self-Test. 100% exact-match is
+  not claimed yet.
 
-Installer: AdiStudio-Setup.exe, 18095803 bytes,
-SHA256 088bba62ba0f64c29cd1a9bb43bc21841b3904989a4d4ac6815515ba615e98d0
+Assets: AdiStudio-Setup.exe, AdiStudio-Portable.zip, SHA256SUMS.txt,
+PROVENANCE.md. Verify downloads against SHA256SUMS.txt.
