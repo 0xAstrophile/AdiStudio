@@ -1,0 +1,549 @@
+//! Self-Test / Diagnostics (Tools menu + `--self-test` CLI).
+//!
+//! Runs the hardware checklist that can be checked locally and lists
+//! the account/LIVE checklist that only the user's laptop/account can
+//! prove. The exported report never contains the session cookie,
+//! stream key, or any token: those values are never read here, and
+//! `redact` strips anything that looks like one as a second line of
+//! defence.
+
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Pass,
+    Fail,
+    Warn,
+    Manual,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Pass => "PASS",
+            Status::Fail => "FAIL",
+            Status::Warn => "WARN",
+            Status::Manual => "MANUAL",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub group: &'static str,
+    pub name: String,
+    pub status: Status,
+    pub detail: String,
+}
+
+fn check(group: &'static str, name: &str, status: Status, detail: String) -> Check {
+    Check {
+        group,
+        name: name.to_string(),
+        status,
+        detail,
+    }
+}
+
+/// Facts from the running app that diagnostics may report (booleans and
+/// counts only; never credentials).
+#[derive(Default, Clone, Copy)]
+pub struct AppFacts {
+    pub signed_in: bool,
+    pub live_connected: bool,
+    pub live_events: usize,
+    pub streaming: bool,
+    pub recording: bool,
+}
+
+/// Account/LIVE items only the user's own laptop/account can prove.
+pub const ACCOUNT_ITEMS: &[&str] = &[
+    "QR sign-in with own phone succeeds",
+    "Manage Broadcast creates LIVE room (eligibility + stream key granted)",
+    "Title/category/topic accepted by platform",
+    "Real LIVE: chat messages arrive in Live Feed",
+    "Real LIVE: gift/follow/like/viewer counts update",
+    "Chat send from AdiStudio appears in LIVE",
+    "Alert Box fires on a real gift/follow",
+    "Viewer Wishes counts real gifts",
+    "Boost status matches the account (purchase on official surface)",
+    "Pause LIVE pause screen shows, connection stays",
+    "Dual LIVE landscape+portrait both reach platform",
+    "Long session (30+ min) stays stable",
+];
+
+pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
+    let mut out = Vec::new();
+    let g = "Hardware";
+    out.push(check(
+        g,
+        "Operating system",
+        Status::Pass,
+        format!(
+            "{} {} / {} CPU threads",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::thread::available_parallelism()
+                .map(|n| n.get().to_string())
+                .unwrap_or_else(|_| "?".into())
+        ),
+    ));
+    let monitors = crate::capture::list_monitors();
+    out.push(check(
+        g,
+        "Display capture (WGC on Windows)",
+        if monitors.is_empty() {
+            Status::Fail
+        } else {
+            Status::Pass
+        },
+        if monitors.is_empty() {
+            "no display detected".into()
+        } else {
+            monitors
+                .iter()
+                .map(|m| m.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    ));
+    let windows = crate::capture::list_windows();
+    out.push(check(
+        g,
+        "Window/Game capture targets",
+        if windows.is_empty() {
+            Status::Warn
+        } else {
+            Status::Pass
+        },
+        format!("{} capturable windows", windows.len()),
+    ));
+    let cameras = crate::capture::list_cameras();
+    out.push(check(
+        g,
+        "Camera / capture card",
+        if cameras.is_empty() {
+            Status::Warn
+        } else {
+            Status::Pass
+        },
+        if cameras.is_empty() {
+            "none detected (plug in webcam/capture card and Refresh Devices)".into()
+        } else {
+            cameras
+                .iter()
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    ));
+    let inputs = crate::audio::list_input_devices();
+    out.push(check(
+        g,
+        "Microphone (WASAPI)",
+        if inputs.is_empty() {
+            Status::Fail
+        } else {
+            Status::Pass
+        },
+        format!(
+            "default: {}; {} input(s)",
+            crate::audio::default_input_name().unwrap_or_else(|| "none".into()),
+            inputs.len()
+        ),
+    ));
+    out.push(check(
+        g,
+        "Desktop audio loopback",
+        if cfg!(windows) {
+            Status::Pass
+        } else {
+            Status::Warn
+        },
+        if cfg!(windows) {
+            "WASAPI loopback available; verify VU moves with desktop sound".into()
+        } else {
+            "monitor device if present (Windows build uses WASAPI loopback)".into()
+        },
+    ));
+    out.push(check(
+        g,
+        "Per-app audio capture",
+        if cfg!(windows) {
+            Status::Manual
+        } else {
+            Status::Warn
+        },
+        "Windows 11 WASAPI process loopback: pick an app in Settings > Audio and verify only that app is heard".into(),
+    ));
+    // Hardware encoder probe (Media Foundation MFTs on Windows).
+    let hw = crate::mfenc::probe_hardware_encoders();
+    if hw.is_empty() {
+        out.push(check(
+            g,
+            "Hardware encoder (NVENC/QSV/AMF via Media Foundation)",
+            Status::Warn,
+            "none reported; OpenH264 software encoder will be used".into(),
+        ));
+    } else {
+        for info in &hw {
+            out.push(check(
+                g,
+                "Hardware encoder (NVENC/QSV/AMF via Media Foundation)",
+                Status::Pass,
+                format!("{} ({})", info.name, info.vendor),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    out.push(check(
+        g,
+        "Media Foundation runtime",
+        if std::path::Path::new(r"C:\Windows\System32\mfplat.dll").exists() {
+            Status::Pass
+        } else {
+            Status::Fail
+        },
+        "mfplat.dll presence (media backend + hardware encoder)".into(),
+    ));
+    out.push(check(
+        g,
+        "Virtual camera (Windows 11)",
+        if cfg!(windows) {
+            Status::Manual
+        } else {
+            Status::Warn
+        },
+        "Tools > Start Virtual Camera, then check AdiStudio Camera appears in Windows Camera/Chrome/Zoom".into(),
+    ));
+    // 1080p60 software-encode benchmark: 30 frames, timed.
+    let bench = benchmark_1080p60();
+    out.push(check(
+        g,
+        "1080p60 encode benchmark (software path)",
+        if bench.1 >= 60.0 {
+            Status::Pass
+        } else if bench.1 >= 30.0 {
+            Status::Warn
+        } else {
+            Status::Fail
+        },
+        format!(
+            "{:.1} fps for 30 frames 1920x1080 ({} bytes). Hardware encoder, when present, is the realtime 1080p60 path; 720p30 stays the low-spec default.",
+            bench.1, bench.0
+        ),
+    ));
+    let (ram_mb, cpu_s) = self_usage();
+    out.push(check(
+        g,
+        "AdiStudio RAM / CPU time",
+        Status::Pass,
+        format!("RAM {ram_mb:.1} MB, CPU time {cpu_s:.1} s since start"),
+    ));
+    let writable = {
+        let dir = std::path::Path::new(record_dir);
+        let _ = std::fs::create_dir_all(dir);
+        let probe_file = dir.join(".adistudio-selftest");
+        match std::fs::write(&probe_file, b"ok") {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&probe_file);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    out.push(check(
+        g,
+        "Recording folder writable",
+        if writable { Status::Pass } else { Status::Fail },
+        record_dir.to_string(),
+    ));
+    out.push(check(
+        g,
+        "Browser Source engine (Edge/Chrome)",
+        if crate::browser::browser_engine_available() {
+            Status::Pass
+        } else {
+            Status::Warn
+        },
+        "system Edge/Chrome headless via CDP; core app stays native Rust".into(),
+    ));
+    out.push(check(
+        g,
+        "scrcpy (mobile cast)",
+        if crate::extras::scrcpy_available().is_some() {
+            Status::Pass
+        } else {
+            Status::Warn
+        },
+        "Apache-2.0; bundled next to AdiStudio or installed by user".into(),
+    ));
+    out.push(check(
+        g,
+        "TTS voice",
+        Status::Pass,
+        if cfg!(windows) {
+            "Windows SAPI built in; built-in fallback voice if SAPI fails".into()
+        } else if crate::extras::tts_available() {
+            "espeak-ng/espeak found; built-in fallback voice otherwise".into()
+        } else {
+            "built-in fallback voice (robotic) - no system engine found".into()
+        },
+    ));
+
+    // Account facts (booleans only).
+    let a = "Account / LIVE";
+    out.push(check(
+        a,
+        "Signed in (own account)",
+        if facts.signed_in {
+            Status::Pass
+        } else {
+            Status::Manual
+        },
+        if facts.signed_in {
+            "session present locally (value never exported)".into()
+        } else {
+            "use Sign In (QR / browser session) with your own account".into()
+        },
+    ));
+    out.push(check(
+        a,
+        "Live Feed connected",
+        if facts.live_connected {
+            Status::Pass
+        } else {
+            Status::Manual
+        },
+        format!("{} live events received this session", facts.live_events),
+    ));
+    out.push(check(
+        a,
+        "Streaming / recording now",
+        Status::Pass,
+        format!(
+            "streaming={} recording={}",
+            facts.streaming, facts.recording
+        ),
+    ));
+    for item in ACCOUNT_ITEMS {
+        out.push(check(a, item, Status::Manual, "tick in Self-Test after testing on this laptop/account".into()));
+    }
+    out
+}
+
+fn benchmark_1080p60() -> (usize, f64) {
+    let start = Instant::now();
+    let mut bytes = 0usize;
+    if let Ok(mut enc) = crate::encode::Encoders::new(1920, 1080, 60, 9000, 128) {
+        // Moving gradient so the encoder does real work.
+        let mut frame = crate::compose::Frame::solid(1920, 1080, [16, 20, 32, 255]);
+        for i in 0..30 {
+            for y in (0..1080).step_by(8) {
+                for x in (0..1920).step_by(8) {
+                    let idx = (y * 1920 + x) * 4;
+                    frame.rgba[idx] = ((x + i * 37) % 256) as u8;
+                    frame.rgba[idx + 1] = ((y + i * 17) % 256) as u8;
+                }
+            }
+            if let Ok(v) = enc.encode_video(&frame, (i as u64) * 1000 / 60, i == 0) {
+                bytes += v.iter().map(|e| e.avcc.len()).sum::<usize>();
+            }
+        }
+    }
+    let secs = start.elapsed().as_secs_f64().max(0.001);
+    (bytes, 30.0 / secs)
+}
+
+fn self_usage() -> (f64, f64) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ram = 0.0;
+        if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+            for line in s.lines() {
+                if let Some(v) = line.strip_prefix("VmRSS:") {
+                    ram = v
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        / 1024.0;
+                }
+            }
+        }
+        let cpu = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|s| {
+                let f: Vec<&str> = s.split_whitespace().collect();
+                let ut: f64 = f.get(13)?.parse().ok()?;
+                let st: f64 = f.get(14)?.parse().ok()?;
+                Some((ut + st) / 100.0)
+            })
+            .unwrap_or(0.0);
+        (ram, cpu)
+    }
+    #[cfg(windows)]
+    {
+        // Working set via PSAPI through the windows crate would need an
+        // extra feature; use the process handle counters exposed by
+        // GetProcessMemoryInfo through dynamic load to stay light.
+        (windows_ram_mb(), windows_cpu_secs())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(windows)]
+fn windows_ram_mb() -> f64 {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    unsafe {
+        let Ok(lib) = LoadLibraryA(windows::core::PCSTR(b"psapi.dll\0".as_ptr())) else {
+            return 0.0;
+        };
+        let Some(proc_) = GetProcAddress(lib, windows::core::PCSTR(b"GetProcessMemoryInfo\0".as_ptr()))
+        else {
+            return 0.0;
+        };
+        let f: unsafe extern "system" fn(
+            windows::Win32::Foundation::HANDLE,
+            *mut ProcessMemoryCounters,
+            u32,
+        ) -> i32 = std::mem::transmute(proc_);
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        if f(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
+            counters.working_set_size as f64 / 1_048_576.0
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_cpu_secs() -> f64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).is_ok() {
+            let to_secs = |t: FILETIME| {
+                (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) as f64 / 10_000_000.0
+            };
+            to_secs(k) + to_secs(u)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Strip anything that looks like a credential from a report line.
+pub fn redact(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "cookie:",
+            "cookie=",
+            "sessionid=",
+            "stream_key=",
+            "stream key:",
+            "token=",
+            "authorization:",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        {
+            out.push_str("[redacted line]\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn report_text(checks: &[Check], manual_done: &[bool]) -> String {
+    let mut s = String::new();
+    s.push_str("AdiStudio Self-Test / Diagnostics report\n");
+    s.push_str(&format!("Version: {}\n", env!("CARGO_PKG_VERSION")));
+    s.push_str("No session cookie, stream key or token is included in this report.\n\n");
+    let mut group = "";
+    let mut manual_idx = 0usize;
+    for c in checks {
+        if c.group != group {
+            group = c.group;
+            s.push_str(&format!("[{group}]\n"));
+        }
+        let mut status = c.status;
+        if status == Status::Manual {
+            if manual_done.get(manual_idx).copied().unwrap_or(false) {
+                status = Status::Pass;
+            }
+            manual_idx += 1;
+        }
+        s.push_str(&format!(
+            "{}  {} - {}\n",
+            status.label(),
+            c.name,
+            c.detail
+        ));
+    }
+    redact(&s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_has_no_credentials_and_manual_ticks() {
+        let checks = vec![
+            check("Hardware", "OS", Status::Pass, "windows".into()),
+            check(
+                "Account / LIVE",
+                ACCOUNT_ITEMS[0],
+                Status::Manual,
+                "tick".into(),
+            ),
+        ];
+        let text = report_text(&checks, &[true]);
+        assert!(text.contains("PASS  OS"));
+        assert!(text.contains("PASS  QR sign-in"));
+        let dirty = "cookie: sessionid=abc123\nstream_key=xyz\nok line\n";
+        let clean = redact(dirty);
+        assert!(!clean.contains("abc123"));
+        assert!(!clean.contains("xyz"));
+        assert!(clean.contains("ok line"));
+    }
+}

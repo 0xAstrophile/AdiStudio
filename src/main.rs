@@ -11,6 +11,7 @@ mod capture_linux;
 #[cfg(windows)]
 mod capture_windows;
 mod compose;
+mod diagnostics;
 mod encode;
 mod engine;
 mod extras;
@@ -212,12 +213,14 @@ struct AdiStudio {
     language_id: bool,
     source_search: String,
     group_child_kind: SourceKind,
-    // 1.0.2 extras
+    // 1.0.3 extras
     show_extras: bool,
     live_extras: extras::LiveExtras,
     tts: Option<extras::TtsQueue>,
     web_remote: Option<webremote::WebRemote>,
     reastream_rx: Option<extras::ReaStreamReceiver>,
+    vst_host: Option<extras::VstHostProcess>,
+    vst_status: String,
     counter_value: i64,
     timer_started: Option<Instant>,
     last_event_len: usize,
@@ -227,6 +230,10 @@ struct AdiStudio {
     auto_rule_scene: String,
     last_auto_check: Instant,
     extras_status: String,
+    show_selftest: bool,
+    selftest_checks: Vec<diagnostics::Check>,
+    selftest_manual: Vec<bool>,
+    selftest_status: String,
 }
 
 impl AdiStudio {
@@ -315,6 +322,8 @@ impl AdiStudio {
             tts: None,
             web_remote: None,
             reastream_rx: None,
+            vst_host: None,
+            vst_status: String::new(),
             counter_value: 0,
             timer_started: None,
             last_event_len: 0,
@@ -324,6 +333,10 @@ impl AdiStudio {
             auto_rule_scene: String::new(),
             last_auto_check: Instant::now(),
             extras_status: String::new(),
+            show_selftest: false,
+            selftest_checks: Vec::new(),
+            selftest_manual: Vec::new(),
+            selftest_status: String::new(),
         };
         app.sync_providers();
         app
@@ -1110,6 +1123,10 @@ impl eframe::App for AdiStudio {
                             }
                         });
                         ui.menu_button("Tools", |ui| {
+                            if ui.button("Self-Test / Diagnostics").clicked() {
+                                self.show_selftest = true;
+                                ui.close();
+                            }
                             if ui.button("Hardware Probe").clicked() {
                                 self.probe = Some(probe::run());
                                 self.settings_tab = SettingsTab::About;
@@ -2484,7 +2501,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.2");
+                    ui.heading("AdiStudio 1.0.3");
                     ui.label("Lightweight native Rust live studio for Windows.");
                     ui.label("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.");
                     ui.add_space(6.0);
@@ -2637,6 +2654,107 @@ impl AdiStudio {
         if self.show_extras {
             self.extras_window(ctx);
         }
+        if self.show_selftest {
+            self.selftest_window(ctx);
+        }
+    }
+
+    fn run_selftest(&mut self) {
+        let (connected, events) = {
+            let st = self.live.state.lock().unwrap();
+            (st.connected, st.events.len())
+        };
+        let stats = self.engine.stats.lock().unwrap().clone();
+        let facts = diagnostics::AppFacts {
+            signed_in: self.session.is_some(),
+            live_connected: connected,
+            live_events: events,
+            streaming: stats.streaming,
+            recording: stats.recording,
+        };
+        self.selftest_checks =
+            diagnostics::run_hardware(facts, &self.profile.record_dir.clone());
+        let manual = self
+            .selftest_checks
+            .iter()
+            .filter(|c| c.status == diagnostics::Status::Manual)
+            .count();
+        if self.selftest_manual.len() != manual {
+            self.selftest_manual = vec![false; manual];
+        }
+        self.selftest_status = "Self-test finished. Tick MANUAL items after testing them on this laptop/account, then Export Report and send the file.".into();
+    }
+
+    fn selftest_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_selftest;
+        egui::Window::new("Self-Test / Diagnostics")
+            .open(&mut open)
+            .default_size([720.0, 560.0])
+            .show(ctx, |ui| {
+                ui.label("Hardware checks run locally. Account/LIVE items only your laptop/account can prove: test them, tick MANUAL items, export the report and send it. The report never contains your session or stream key.");
+                ui.horizontal(|ui| {
+                    if ui.button("Run Self-Test").clicked() {
+                        self.run_selftest();
+                    }
+                    if ui.button("Export Report (.txt)").clicked() {
+                        if self.selftest_checks.is_empty() {
+                            self.run_selftest();
+                        }
+                        let text = diagnostics::report_text(
+                            &self.selftest_checks,
+                            &self.selftest_manual,
+                        );
+                        let dir = PathBuf::from(&self.profile.record_dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        let path = dir.join("AdiStudio-SelfTest.txt");
+                        match std::fs::write(&path, text) {
+                            Ok(()) => {
+                                self.selftest_status =
+                                    format!("Report saved: {}", path.display());
+                            }
+                            Err(e) => {
+                                self.selftest_status = format!("Export failed: {e}");
+                            }
+                        }
+                    }
+                });
+                if !self.selftest_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.selftest_status).color(DIM).size(11.5));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut manual_idx = 0usize;
+                    let mut group = "";
+                    for c in self.selftest_checks.clone() {
+                        if c.group != group {
+                            group = c.group;
+                            ui.label(egui::RichText::new(group).strong().color(TEXT));
+                        }
+                        ui.horizontal(|ui| {
+                            let color = match c.status {
+                                diagnostics::Status::Pass => GREEN,
+                                diagnostics::Status::Fail => RED,
+                                diagnostics::Status::Warn => AMBER,
+                                diagnostics::Status::Manual => DIM,
+                            };
+                            ui.label(
+                                egui::RichText::new(c.status.label())
+                                    .color(color)
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            if c.status == diagnostics::Status::Manual {
+                                if let Some(done) = self.selftest_manual.get_mut(manual_idx) {
+                                    ui.checkbox(done, "");
+                                }
+                                manual_idx += 1;
+                            }
+                            ui.label(format!("{} - {}", c.name, c.detail));
+                        });
+                    }
+                });
+            });
+        self.show_selftest = open;
     }
 
     fn save_replay(&mut self) {
@@ -4433,6 +4551,31 @@ impl AdiStudio {
                             }
                         });
                         ui.label(egui::RichText::new("Hardware = Windows Media Foundation NVENC/QSV/AMF when present, OpenH264 fallback. Applies next output start.").size(11.0).color(DIM));
+                        {
+                            let hw = mfenc::probe_hardware_encoders();
+                            let chosen = mfenc::choose_encoder(
+                                self.profile.encoder_pref != "software",
+                                &hw,
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "GPU encoder probe: {} hardware encoder(s) found; selected: {chosen}",
+                                    hw.len()
+                                ))
+                                .size(11.0)
+                                .color(DIM),
+                            );
+                            for info in &hw {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "  - {} ({})",
+                                        info.name, info.vendor
+                                    ))
+                                    .size(11.0)
+                                    .color(DIM),
+                                );
+                            }
+                        }
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("Dual Output (landscape + portrait)").strong().color(TEXT));
                         ui.checkbox(
@@ -4591,6 +4734,36 @@ impl AdiStudio {
                             ui.text_edit_singleline(&mut self.profile.reastream_identifier);
                         });
                         ui.label(egui::RichText::new("Packet format is not publicly documented by Cockos; AdiStudio accepts ReaStream-style UDP. If your DAW does not connect, route via desktop/per-app audio.").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new("Official ReaStream VST (your ReaPlugs install)").strong().color(TEXT));
+                        ui.label(egui::RichText::new("Path to reastream-standalone.dll from your own ReaPlugs installation. AdiStudio hosts it in an isolated helper; set Identifier + Receive + Enabled in the plug-in window. AdiStudio does not bundle Cockos binaries.").size(11.0).color(DIM));
+                        ui.text_edit_singleline(&mut self.profile.reastream_vst_path);
+                        ui.horizontal(|ui| {
+                            if self.vst_host.is_none() {
+                                if ui.button("Start VST Host").clicked() {
+                                    match extras::VstHostProcess::start(
+                                        &self.profile.reastream_vst_path.clone(),
+                                        self.audio_state.clone(),
+                                    ) {
+                                        Ok(host) => {
+                                            self.vst_status = "VST host running".into();
+                                            self.vst_host = Some(host);
+                                        }
+                                        Err(e) => self.vst_status = e,
+                                    }
+                                }
+                            } else if ui.button("Stop VST Host").clicked() {
+                                if let Some(host) = self.vst_host.take() {
+                                    host.stop();
+                                }
+                                self.vst_status = "VST host stopped".into();
+                            }
+                            if let Some(host) = &self.vst_host {
+                                let line = host.status.lock().unwrap().clone();
+                                ui.label(egui::RichText::new(line).size(11.0).color(DIM));
+                            } else if !self.vst_status.is_empty() {
+                                ui.label(egui::RichText::new(&self.vst_status).size(11.0).color(DIM));
+                            }
+                        });
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
                         ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud (Windows SAPI voice, into mix)");
@@ -4687,7 +4860,7 @@ impl AdiStudio {
                     }
                     SettingsTab::Updates => {
                         ui.label(egui::RichText::new("Updates").strong().color(TEXT));
-                        ui.label("AdiStudio 1.0.2. Updates are published as GitHub Releases on 0xAstrophile/AdiStudio.");
+                        ui.label("AdiStudio 1.0.3. Updates are published as GitHub Releases on 0xAstrophile/AdiStudio.");
                         if ui.button("Check for Updates (GitHub Releases)").clicked() {
                             open_url("https://github.com/0xAstrophile/AdiStudio/releases");
                         }
@@ -4715,7 +4888,7 @@ impl AdiStudio {
                         }
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.2");
+                        ui.heading("AdiStudio 1.0.3");
                         ui.label("Native Rust live studio. Not affiliated with TikTok or ByteDance.");
                         ui.add_space(6.0);
                         if ui.button("Run Hardware Probe").clicked() {
@@ -4788,6 +4961,20 @@ fn cli_modes(args: &[String]) -> Option<i32> {
             println!("{k}: {v}");
         }
         return Some(0);
+    }
+    if args.iter().any(|a| a == "--self-test") {
+        let profile = load_profile();
+        let facts = diagnostics::AppFacts {
+            signed_in: platform::load_session().is_some(),
+            ..Default::default()
+        };
+        let checks = diagnostics::run_hardware(facts, &profile.record_dir);
+        print!("{}", diagnostics::report_text(&checks, &[]));
+        let fails = checks
+            .iter()
+            .filter(|c| c.status == diagnostics::Status::Fail)
+            .count();
+        return Some(if fails == 0 { 0 } else { 1 });
     }
     if let Some(pos) = args.iter().position(|a| a == "--browser-audio-test") {
         let url = args.get(pos + 1).cloned().unwrap_or_default();

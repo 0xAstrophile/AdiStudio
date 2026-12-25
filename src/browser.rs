@@ -76,6 +76,8 @@ pub struct BrowserControl {
 #[allow(dead_code)] // hooked into capture.rs by parent
 pub type SharedBrowserControl = Arc<Mutex<BrowserControl>>;
 
+pub fn browser_engine_available() -> bool { browser_path().is_some() }
+
 fn browser_path() -> Option<String> {
     // Explicit override (also used by tests / portable installs).
     if let Ok(p) = std::env::var("ADISTUDIO_BROWSER") {
@@ -232,6 +234,46 @@ fn audio_hook_js(_port: u16) -> String {
         new MutationObserver(scan).observe(document.documentElement,{{childList:true,subtree:true}});
         }})()"#
     )
+}
+
+
+/// JS installed before page scripts run (addScriptToEvaluateOnNewDocument):
+/// tap WebAudio-only graphs (oscillators, AudioBufferSource, worklets)
+/// that media-element captureStream cannot see. Any node connected to
+/// the context destination also feeds a ScriptProcessor tap that
+/// streams float32 stereo PCM through the adiAudio binding. The
+/// original connection is preserved, so page behaviour is unchanged;
+/// cross-origin media elements remain blocked by the browser itself.
+fn webaudio_hook_js() -> &'static str {
+    r#"(()=>{if(window.__adiWebAudio)return;window.__adiWebAudio=1;
+    const OrigAC=window.AudioContext||window.webkitAudioContext;if(!OrigAC)return;
+    const taps=new WeakMap();
+    const origConnect=AudioNode.prototype.connect;
+    function tap(ctx){let t=taps.get(ctx);if(t)return t;
+      try{const proc=ctx.createScriptProcessor(4096,2,2);
+      proc.onaudioprocess=e=>{const l=e.inputBuffer.getChannelData(0);
+        const r=e.inputBuffer.numberOfChannels>1?e.inputBuffer.getChannelData(1):l;
+        let peak=0;for(let i=0;i<l.length;i++){const a=Math.abs(l[i]);if(a>peak)peak=a;}
+        if(peak<0.0001)return;
+        const out=new Float32Array(l.length*2);
+        for(let i=0;i<l.length;i++){out[i*2]=l[i];out[i*2+1]=r[i];}
+        const bytes=new Uint8Array(out.buffer);let bin='';
+        for(let i=0;i<bytes.length;i+=8192){bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));}
+        if(window.adiAudio)window.adiAudio(btoa(bin));};
+      const mute=ctx.createGain();mute.gain.value=0;
+      t={proc:proc};taps.set(ctx,t);
+      origConnect.call(proc,mute);origConnect.call(mute,ctx.destination);
+      setInterval(()=>{if(ctx.state==='suspended')ctx.resume().catch(()=>{});},500);
+      }catch(err){if(window.adiAudio)window.adiAudio('DIAGERR:webaudio '+err);t=null;}
+      return t;}
+    if(window.adiAudio)window.adiAudio('DIAG:webaudio hook installed');
+    AudioNode.prototype.connect=function(dest,...rest){
+      const result=origConnect.call(this,dest,...rest);
+        const t=tap(this.context);
+        if(t&&this!==t.proc){origConnect.call(this,t.proc);}
+      }}catch(err){}
+      return result;};
+    })()"#
 }
 
 /// Original API (capture.rs calls this): 1280x720, 30 fps cap.
@@ -494,6 +536,23 @@ fn session_inner(
         serde_json::json!({ "enabled": true }),
     );
     apply_viewport(&mut cdp, cfg, *size)?;
+    // Install the WebAudio tap before any page script runs so
+    // oscillator/buffer graphs are captured, not just media elements.
+    match cdp.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        serde_json::json!({ "source": webaudio_hook_js() }),
+    ) {
+        Ok(v) => {
+            if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
+                eprintln!("[browser-debug] addScript ok: {v}");
+            }
+        }
+        Err(e) => {
+            if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
+                eprintln!("[browser-debug] addScript failed: {e}");
+            }
+        }
+    }
     cdp.call("Page.navigate", serde_json::json!({ "url": current_url }))?;
     // Wait for the navigation to commit/load before starting the
     // screencast; starting it mid-navigation fails with

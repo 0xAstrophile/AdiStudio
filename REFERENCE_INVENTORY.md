@@ -189,3 +189,15 @@ RESEARCH_102.md):
 - HANYA LAPTOP-AKUN: semua verifikasi hardware/akun/LIVE nyata
   (lihat AUDIT.md). Bar 100% BELUM tercapai; jangan klaim/kabari
   sebagai 100%.
+
+## Status fase 1.0.3 (2026-12-25)
+Closed/proven on server: Face AR ML YuNet+tract landmarks,
+ReaStream official VST2 host helper (own test plug-in PCM proof),
+scrcpy v5.2 bundled with notice pack, Browser WebAudio-only audio,
+TTS fallback voice, MF transform unit tests + GPU probe UI,
+Self-Test/Diagnostics + LAPTOP_TEST.md.
+Still different (fresh evidence RESEARCH_103_*.md): Boost in-app
+purchase, official Viewer Wishes gift-bar publish, signing-
+protected write endpoints, multi-guest invite, mid-live metadata,
+ReaStream UDP packet format, cross-origin media-element audio.
+Laptop/account verification NOT yet passed. 100% NOT claimed.

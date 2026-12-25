@@ -597,6 +597,10 @@ pub struct Profile {
     pub reastream_enabled: bool,
     #[serde(default)]
     pub reastream_identifier: String,
+    /// Path to the user's own official ReaStream VST2 DLL (ReaPlugs);
+    /// hosted in the isolated AdiStudio-VstHost helper process.
+    #[serde(default)]
+    pub reastream_vst_path: String,
 }
 
 pub fn default_record_format() -> String {
@@ -655,6 +659,7 @@ impl Default for Profile {
             auto_scene_rules: Vec::new(),
             reastream_enabled: false,
             reastream_identifier: String::new(),
+            reastream_vst_path: String::new(),
         };
         let mut main = Scene {
             name: "Main".into(),

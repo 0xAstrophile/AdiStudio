@@ -28,6 +28,10 @@ pub struct FaceBox {
     pub h: f32,
     pub eye_y: f32,
     pub confidence: f32,
+    /// Landmarks normalized 0..1: left eye, right eye, nose, mouth.
+    /// Classical detector estimates them from the eye band; the ML
+    /// detector (when bundled) fills the same fields from YuNet.
+    pub landmarks: [(f32, f32); 4],
 }
 
 fn is_skin(r: u8, g: u8, b: u8) -> bool {
@@ -39,7 +43,191 @@ fn is_skin(r: u8, g: u8, b: u8) -> bool {
 
 /// Detect the largest frontal face-like skin region. Coordinates are
 /// normalized 0..1. Returns None when no plausible face is present.
+
+/// YuNet face detection (MIT, Shiqi Yu / OpenCV Zoo) via tract
+/// (MIT OR Apache-2.0). Model 229,738 bytes embedded. Letterbox to
+/// 320 long side, BGR 0-255, decode cls/obj/bbox/kps per stride
+/// 8/16/32, score=sqrt(cls*obj), NMS IoU 0.3, conf >= 0.85.
+/// Falls back to the classical detector when ML finds nothing or
+/// the model fails to load (never crashes the LIVE).
+const YUNET_MODEL: &[u8] = include_bytes!("../assets/face_detection_yunet_2026may.onnx");
+
 pub fn detect_face(frame: &Frame) -> Option<FaceBox> {
+    // Throttle ML to every 3rd call; FaceTracker holds/smooths.
+    thread_local! {
+        static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static LAST: std::cell::RefCell<Option<(u64, FaceBox)>> = const { std::cell::RefCell::new(None) };
+    }
+    // Cheap sampled hash so a cached box is only reused for a
+    // near-identical frame (never across scene cuts / blank frames).
+    let mut hash: u64 = (frame.width as u64) << 32 | frame.height as u64;
+    let step = (frame.rgba.len() / 256).max(4) & !3;
+    let mut i = 0;
+    while i + 3 < frame.rgba.len() {
+        hash = hash.wrapping_mul(1099511628211)
+            ^ ((frame.rgba[i] as u64) << 16 | (frame.rgba[i + 1] as u64) << 8 | frame.rgba[i + 2] as u64);
+        i += step;
+    }
+    let n = CALLS.with(|c| { let v = c.get() + 1; c.set(v); v });
+    if n % 3 != 1 {
+        if let Some((h, f)) = LAST.with(|l| *l.borrow()) {
+            if h == hash {
+                return Some(f);
+            }
+        }
+    }
+    let found = detect_face_ml(frame).or_else(|| detect_face_classical(frame));
+    LAST.with(|l| *l.borrow_mut() = found.map(|f| (hash, f)));
+    found
+}
+
+fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
+    use tract::prelude::*;
+    let (sw, sh) = (frame.width as f32, frame.height as f32);
+    if sw < 40.0 || sh < 40.0 {
+        return None;
+    }
+    // Letterbox dims: long side 320, multiples of 32.
+    let scale0 = 320.0 / sw.max(sh);
+    let tw = (((sw * scale0) / 32.0).round() as usize * 32).clamp(160, 320);
+    let th = (((sh * scale0) / 32.0).round() as usize * 32).clamp(160, 320);
+    let scale = (tw as f32 / sw).min(th as f32 / sh);
+    let nw = (sw * scale).round() as usize;
+    let nh = (sh * scale).round() as usize;
+    let pad_x = (tw - nw) / 2;
+    let pad_y = (th - nh) / 2;
+    // BGR f32 NCHW, pad 114, bilinear nearest-sample resize.
+    let mut data = vec![114f32; 3 * tw * th];
+    for y in 0..nh {
+        let sy = ((y as f32 + 0.5) / scale) as usize;
+        let sy = sy.min(frame.height as usize - 1);
+        for x in 0..nw {
+            let sx = ((x as f32 + 0.5) / scale) as usize;
+            let sx = sx.min(frame.width as usize - 1);
+            let i = (sy * frame.width as usize + sx) * 4;
+            let (r, g, b) = (
+                frame.rgba[i] as f32,
+                frame.rgba[i + 1] as f32,
+                frame.rgba[i + 2] as f32,
+            );
+            let o = (y + pad_y) * tw + (x + pad_x);
+            data[o] = b;
+            data[tw * th + o] = g;
+            data[2 * tw * th + o] = r;
+        }
+    }
+    thread_local! {
+        static RUNNABLE: std::cell::RefCell<Option<(usize, usize, tract::prelude::Runnable)>> =
+            const { std::cell::RefCell::new(None) };
+        static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if FAILED.with(|f| f.get()) {
+        return None;
+    }
+    let outputs = RUNNABLE.with(|cell| -> Option<Vec<(Vec<usize>, Vec<f32>)>> {
+        let mut slot = cell.borrow_mut();
+        let need = match &*slot {
+            Some((w, h, _)) => *w != tw || *h != th,
+            None => true,
+        };
+        if need {
+            let built = (|| -> Option<Runnable> {
+                let mut m = tract::onnx().ok()?.load_buffer(YUNET_MODEL).ok()?;
+                m.set_input_fact(0, format!("1,3,{th},{tw},f32").as_str()).ok()?;
+                m.into_model().ok()?.into_runnable().ok()
+            })();
+            match built {
+                Some(r) => *slot = Some((tw, th, r)),
+                None => {
+                    FAILED.with(|f| f.set(true));
+                    return None;
+                }
+            }
+        }
+        let (_, _, runnable) = slot.as_ref()?;
+        let tensor = Tensor::from_slice(&[1, 3, th, tw], &data).ok()?;
+        let outs = runnable.run(vec![tensor]).ok()?;
+        let mut result = Vec::new();
+        for o in outs.iter() {
+            let (shape, slice) = o.as_shape_and_slice::<f32>().ok()?;
+            result.push((shape.to_vec(), slice.to_vec()));
+        }
+        Some(result)
+    })?;
+    if outputs.len() != 12 {
+        return None;
+    }
+    #[derive(Clone)]
+    struct Det { score: f32, x: f32, y: f32, w: f32, h: f32, kps: [(f32, f32); 5] }
+    let mut dets: Vec<Det> = Vec::new();
+    for (si, stride) in [8usize, 16, 32].iter().enumerate() {
+        let s = *stride as f32;
+        let fw = tw / stride;
+        let cls = &outputs[si].1;
+        let obj = &outputs[3 + si].1;
+        let bbox = &outputs[6 + si].1;
+        let kps = &outputs[9 + si].1;
+        for idx in 0..cls.len() {
+            let score = (cls[idx].max(0.0) * obj[idx].max(0.0)).sqrt();
+            if score < 0.85 {
+                continue;
+            }
+            let gx = (idx % fw) as f32;
+            let gy = (idx / fw) as f32;
+            let cx = (bbox[idx * 4] + gx) * s;
+            let cy = (bbox[idx * 4 + 1] + gy) * s;
+            let w = bbox[idx * 4 + 2].exp() * s;
+            let h = bbox[idx * 4 + 3].exp() * s;
+            let mut pts = [(0f32, 0f32); 5];
+            for k in 0..5 {
+                pts[k] = (
+                    (kps[idx * 10 + k * 2] + gx) * s,
+                    (kps[idx * 10 + k * 2 + 1] + gy) * s,
+                );
+            }
+            dets.push(Det { score, x: cx - w / 2.0, y: cy - h / 2.0, w, h, kps: pts });
+        }
+    }
+    dets.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept: Vec<Det> = Vec::new();
+    for d in dets {
+        let suppressed = kept.iter().any(|k: &Det| {
+            let x1 = d.x.max(k.x);
+            let y1 = d.y.max(k.y);
+            let x2 = (d.x + d.w).min(k.x + k.w);
+            let y2 = (d.y + d.h).min(k.y + k.h);
+            let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+            let uni = d.w * d.h + k.w * k.h - inter;
+            uni > 0.0 && inter / uni >= 0.3
+        });
+        if !suppressed {
+            kept.push(d);
+        }
+    }
+    let d = kept.into_iter().next()?;
+    let map_x = |v: f32| ((v - pad_x as f32) / scale / sw).clamp(0.0, 1.0);
+    let map_y = |v: f32| ((v - pad_y as f32) / scale / sh).clamp(0.0, 1.0);
+    let x = map_x(d.x);
+    let y = map_y(d.y);
+    let w = (d.w / scale / sw).clamp(0.0, 1.0);
+    let h = (d.h / scale / sh).clamp(0.0, 1.0);
+    // YuNet kps: right eye, left eye, nose, right mouth, left mouth.
+    let landmarks = [
+        (map_x(d.kps[1].0), map_y(d.kps[1].1)),
+        (map_x(d.kps[0].0), map_y(d.kps[0].1)),
+        (map_x(d.kps[2].0), map_y(d.kps[2].1)),
+        ((map_x(d.kps[3].0) + map_x(d.kps[4].0)) / 2.0,
+         (map_y(d.kps[3].1) + map_y(d.kps[4].1)) / 2.0),
+    ];
+    let eye_y = if h > 0.0 {
+        (((landmarks[0].1 + landmarks[1].1) / 2.0 - y) / h).clamp(0.0, 1.0)
+    } else {
+        0.38
+    };
+    Some(FaceBox { x, y, w, h, eye_y, landmarks, confidence: d.score })
+}
+
+pub fn detect_face_classical(frame: &Frame) -> Option<FaceBox> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     if w < 40 || h < 40 {
         return None;
@@ -125,14 +313,77 @@ pub fn detect_face(frame: &Frame) -> Option<FaceBox> {
             eye_y = fy;
         }
     }
+    let (nx, ny, nw, nh) = (
+        x0 as f32 / mw as f32,
+        y0 as f32 / mh as f32,
+        bw / mw as f32,
+        bh / mh as f32,
+    );
     Some(FaceBox {
-        x: x0 as f32 / mw as f32,
-        y: y0 as f32 / mh as f32,
-        w: bw / mw as f32,
-        h: bh / mh as f32,
+        x: nx,
+        y: ny,
+        w: nw,
+        h: nh,
         eye_y,
         confidence: fill,
+        landmarks: [
+            (nx + nw * 0.32, ny + nh * eye_y),
+            (nx + nw * 0.68, ny + nh * eye_y),
+            (nx + nw * 0.50, ny + nh * (eye_y + 0.22)),
+            (nx + nw * 0.50, ny + nh * (eye_y + 0.42)),
+        ],
     })
+}
+
+/// Exponential smoothing tracker so AR overlays follow the face
+/// without jitter and survive brief detection dropouts.
+#[derive(Default)]
+pub struct FaceTracker {
+    last: Option<FaceBox>,
+    missed: u32,
+}
+impl FaceTracker {
+    pub fn update(&mut self, found: Option<FaceBox>) -> Option<FaceBox> {
+        match (self.last, found) {
+            (Some(prev), Some(new)) => {
+                let a = 0.45f32; // new-frame weight
+                let mix = |p: f32, n: f32| p + (n - p) * a;
+                let mut landmarks = prev.landmarks;
+                for i in 0..4 {
+                    landmarks[i] = (
+                        mix(prev.landmarks[i].0, new.landmarks[i].0),
+                        mix(prev.landmarks[i].1, new.landmarks[i].1),
+                    );
+                }
+                let smoothed = FaceBox {
+                    x: mix(prev.x, new.x),
+                    y: mix(prev.y, new.y),
+                    w: mix(prev.w, new.w),
+                    h: mix(prev.h, new.h),
+                    eye_y: mix(prev.eye_y, new.eye_y),
+                    confidence: new.confidence,
+                    landmarks,
+                };
+                self.last = Some(smoothed);
+                self.missed = 0;
+                Some(smoothed)
+            }
+            (Some(prev), None) => {
+                self.missed += 1;
+                if self.missed <= 6 {
+                    Some(prev) // hold through brief dropout
+                } else {
+                    self.last = None;
+                    None
+                }
+            }
+            (None, found) => {
+                self.last = found;
+                self.missed = 0;
+                found
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
@@ -170,7 +421,11 @@ pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
     if style == FaceArStyle::Off {
         return None;
     }
-    let face = detect_face(frame)?;
+    thread_local! {
+        static TRACKER: std::cell::RefCell<FaceTracker> =
+            std::cell::RefCell::new(FaceTracker::default());
+    }
+    let face = TRACKER.with(|t| t.borrow_mut().update(detect_face(frame)))?;
     let (w, h) = (frame.width as f32, frame.height as f32);
     let (fx, fy, fw, fh) = (face.x * w, face.y * h, face.w * w, face.h * h);
     match style {
@@ -198,7 +453,7 @@ pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
             }
         }
         FaceArStyle::Glasses => {
-            let eye_y = fy + face.eye_y * fh;
+            let eye_y = face.landmarks[0].1 * h;
             let lens_w = fw * 0.34;
             let lens_h = fh * 0.20;
             let thick = (fw * 0.03).max(2.0);
@@ -902,6 +1157,98 @@ pub fn install_example_plugin(dir: &std::path::Path) -> Result<std::path::PathBu
     Ok(pdir)
 }
 
+
+/// Isolated host for the user's own official ReaStream VST2 plug-in.
+/// Spawns AdiStudio-VstHost.exe (separate process; plug-in crash
+/// cannot take the LIVE down), reads interleaved float32 stereo PCM
+/// from its stdout into the ReaStream mixer channel.
+pub struct VstHostProcess {
+    child: std::process::Child,
+    pub status: Arc<Mutex<String>>,
+}
+impl VstHostProcess {
+    pub fn start(
+        plugin_path: &str,
+        audio: crate::audio::SharedAudio,
+    ) -> Result<Self, String> {
+        if plugin_path.trim().is_empty() {
+            return Err("Set the path to your installed reastream-standalone.dll first (ReaPlugs, free from reaper.fm/reaplugs)".into());
+        }
+        if !std::path::Path::new(plugin_path).exists() {
+            return Err(format!("Plug-in DLL not found: {plugin_path}"));
+        }
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let dir = exe.parent()?.to_path_buf();
+                let cand = dir.join(if cfg!(windows) {
+                    "AdiStudio-VstHost.exe"
+                } else {
+                    "AdiStudio-VstHost"
+                });
+                if cand.exists() {
+                    Some(cand)
+                } else {
+                    None
+                }
+            })
+            .ok_or("AdiStudio-VstHost helper not found next to AdiStudio (reinstall)")?;
+        let mut child = std::process::Command::new(&helper)
+            .arg(plugin_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("VST host launch failed: {e}"))?;
+        let status = Arc::new(Mutex::new("VST host starting...".to_string()));
+        if let Some(stderr) = child.stderr.take() {
+            let status = status.clone();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stderr).lines() {
+                    if let Ok(line) = line {
+                        *status.lock().unwrap() = line;
+                    }
+                }
+            });
+        }
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = [0u8; 8192];
+                let mut carry: Vec<u8> = Vec::new();
+                loop {
+                    match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            carry.extend_from_slice(&buf[..n]);
+                            let usable = carry.len() / 8 * 8;
+                            if usable > 0 {
+                                let samples: Vec<f32> = carry[..usable]
+                                    .chunks_exact(4)
+                                    .map(|c| {
+                                        f32::from_le_bytes(c.try_into().unwrap())
+                                    })
+                                    .filter(|s| s.is_finite())
+                                    .collect();
+                                crate::audio::push_reastream_audio(&audio, &samples);
+                                carry.drain(..usable);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Ok(Self { child, status })
+    }
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 // ================= TTS =================
 
 pub struct TtsQueue {
@@ -944,21 +1291,117 @@ impl TtsQueue {
     }
 }
 
-pub fn tts_available() -> bool {
-    #[cfg(windows)]
-    {
-        true // SAPI ships with Windows
-    }
-    #[cfg(not(windows))]
-    {
-        ["espeak-ng", "espeak"].iter().any(|b| {
-            std::process::Command::new("which")
-                .arg(b)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+
+/// Built-in fallback voice: own formant synthesizer (no engine, no
+/// download, no license issue). Robotic but intelligible enough for
+/// alert read-aloud when Windows SAPI / espeak-ng is unavailable.
+/// Each character becomes a short voiced segment: vowels use their
+/// first two formants over a 110 Hz sawtooth-ish source, fricatives
+/// are filtered noise, stops are a burst, spaces pause.
+pub fn synthesize_tts_fallback_wav(text: &str) -> Vec<u8> {
+    const RATE: u32 = 22050;
+    let mut samples: Vec<f32> = Vec::new();
+    let mut noise_state: u32 = 0x1234_5678;
+    let mut noise = move || {
+        noise_state ^= noise_state << 13;
+        noise_state ^= noise_state >> 17;
+        noise_state ^= noise_state << 5;
+        (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    let formants = |c: char| -> Option<(f32, f32)> {
+        Some(match c {
+            'a' => (730.0, 1090.0),
+            'e' => (530.0, 1840.0),
+            'i' => (270.0, 2290.0),
+            'o' => (570.0, 840.0),
+            'u' => (300.0, 870.0),
+            'y' => (235.0, 2100.0),
+            _ => return None,
         })
+    };
+    for raw in text.chars().take(220) {
+        let c = raw.to_ascii_lowercase();
+        let (dur_ms, kind) = if c == ' ' {
+            (70, 0)
+        } else if formants(c).is_some() {
+            (95, 1)
+        } else if "szfvh".contains(c) {
+            (80, 2)
+        } else if "ptkbdg".contains(c) {
+            (55, 3)
+        } else if c.is_ascii_alphanumeric() {
+            (70, 1)
+        } else {
+            (40, 0)
+        };
+        let n = (RATE as usize * dur_ms) / 1000;
+        let (f1, f2) = formants(c).unwrap_or((500.0, 1500.0));
+        // crude pitch fall across the utterance segment
+        let f0 = 115.0;
+        let mut lp1 = 0.0f32;
+        let mut lp2 = 0.0f32;
+        for i in 0..n {
+            let t = i as f32 / RATE as f32;
+            let env = (i as f32 / n as f32 * std::f32::consts::PI).sin().max(0.0);
+            let v = match kind {
+                0 => 0.0,
+                2 => {
+                    let w = noise();
+                    lp1 += 0.35 * (w - lp1);
+                    (w - lp1) * 0.5
+                }
+                3 => {
+                    if i < n / 3 {
+                        noise() * 0.35
+                    } else {
+                        let src = (2.0 * std::f32::consts::PI * f0 * t).sin();
+                        src * 0.25
+                    }
+                }
+                _ => {
+                    // harmonic source shaped by two formant resonances
+                    let mut src = 0.0;
+                    for h in 1..=12 {
+                        let fh = f0 * h as f32;
+                        let g = (-((fh - f1) / 180.0).powi(2)).exp()
+                            + 0.7 * (-((fh - f2) / 260.0).powi(2)).exp()
+                            + 0.08;
+                        src += g / h as f32
+                            * (2.0 * std::f32::consts::PI * fh * t).sin();
+                    }
+                    lp2 += 0.5 * (src - lp2);
+                    lp2 * 0.55
+                }
+            };
+            samples.push((v * env * 0.8).clamp(-0.95, 0.95));
+        }
     }
+    if samples.is_empty() {
+        samples = vec![0.0; RATE as usize / 10];
+    }
+    // 16-bit mono WAV
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
+    }
+    wav
+}
+
+pub fn tts_available() -> bool {
+    true // SAPI/espeak when present, built-in fallback voice otherwise
 }
 
 pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
@@ -983,10 +1426,7 @@ pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("SAPI launch failed: {e}"))?;
         let _ = std::fs::remove_file(&txt);
         if !out.status.success() {
-            return Err(format!(
-                "SAPI failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+            return Ok(synthesize_tts_fallback_wav(text));
         }
     }
     #[cfg(not(windows))]
@@ -1004,7 +1444,7 @@ pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
             }
         }
         if !done {
-            return Err("No TTS engine (install espeak-ng; Windows uses built-in SAPI)".into());
+            return Ok(synthesize_tts_fallback_wav(text));
         }
     }
     let wav = std::fs::read(&tmp).map_err(|e| format!("TTS output missing: {e}"))?;
@@ -1478,6 +1918,11 @@ fn find_binary(names: &[&str]) -> Option<String> {
                 if cand2.exists() {
                     return Some(cand2.display().to_string());
                 }
+                // bundled scrcpy folder (installer ships packaging/scrcpy)
+                let cand3 = dir.join("scrcpy").join(&exe);
+                if cand3.exists() {
+                    return Some(cand3.display().to_string());
+                }
             }
         }
         if std::process::Command::new(&exe)
@@ -1494,6 +1939,30 @@ fn find_binary(names: &[&str]) -> Option<String> {
 
 pub fn scrcpy_available() -> Option<String> {
     find_binary(&["scrcpy"])
+}
+
+/// Health check for the bundled scrcpy: run `--version` and map the
+/// known failure shapes to honest guidance (missing DLL exits with
+/// no output; adb failures mention the adb server).
+pub fn scrcpy_health_check() -> Result<String, String> {
+    let exe = scrcpy_available()
+        .ok_or("scrcpy not found (bundled copy missing and none on PATH)")?;
+    let out = std::process::Command::new(&exe)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("scrcpy launch failed: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() && text.contains("scrcpy") {
+        Ok(text.lines().next().unwrap_or("scrcpy").trim().to_string())
+    } else if text.trim().is_empty() {
+        Err("scrcpy exited with no output - bundled DLLs may be missing; reinstall AdiStudio".into())
+    } else {
+        Err(format!("scrcpy --version failed: {}", text.trim()))
+    }
 }
 pub fn airplay_receiver_available() -> Option<String> {
     // UxPlay is GPL-3.0: never bundled into AdiStudio; only launched
@@ -1622,6 +2091,22 @@ mod tests {
             }
         }
         f
+    }
+
+
+    #[test]
+    fn yunet_ml_detects_real_pd_portrait() {
+        // Public-domain portrait (Emma Albani 1899, Wikimedia).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/portrait_pd.jpg");
+        let img = image::open(path).expect("pd portrait fixture").to_rgba8();
+        let (w, h) = img.dimensions();
+        let frame = Frame { width: w, height: h, rgba: img.into_raw() };
+        let face = detect_face_ml(&frame).expect("YuNet must find the portrait face");
+        assert!(face.confidence >= 0.85, "{face:?}");
+        assert!(face.w > 0.05 && face.h > 0.05, "{face:?}");
+        // Landmarks inside/near box, eyes above nose above mouth.
+        assert!(face.landmarks[0].1 < face.landmarks[2].1, "{face:?}");
+        assert!(face.landmarks[2].1 < face.landmarks[3].1, "{face:?}");
     }
 
     #[test]
@@ -1771,17 +2256,17 @@ mod tests {
 
     #[test]
     fn tts_synth_or_honest_unavailable() {
-        match synthesize_tts_wav("AdiStudio test") {
-            Ok(wav) => {
-                let pcm = crate::audio::parse_wav(&wav).unwrap();
-                assert!(!pcm.is_empty());
-            }
-            Err(e) => {
-                // no SAPI/espeak on this machine: honest error, no fake audio
-                assert!(!e.is_empty());
-                assert!(!tts_available() || cfg!(windows));
-            }
-        }
+        // SAPI/espeak when present, built-in fallback voice otherwise:
+        // either way real audio with audible peak, never fake silence.
+        let wav = synthesize_tts_wav("AdiStudio test gift").unwrap();
+        let pcm = crate::audio::parse_wav(&wav).unwrap();
+        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.05, "tts peak {peak}");
+        assert!(tts_available());
+        let fb = synthesize_tts_fallback_wav("hello viewer wishes");
+        let pcm = crate::audio::parse_wav(&fb).unwrap();
+        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.05, "fallback peak {peak}");
     }
 
     #[test]

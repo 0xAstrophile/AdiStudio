@@ -4,11 +4,14 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiStudio"
-!define APP_VERSION "1.0.2"
+!define APP_VERSION "1.0.3"
 !define APP_EXE "AdiStudio.exe"
 !define APP_ICON "adistudio.ico"
 !ifndef APP_SOURCE_EXE
   !define APP_SOURCE_EXE "..\..\target\x86_64-pc-windows-msvc\release\AdiStudio.exe"
+!endif
+!ifndef APP_VSTHOST_EXE
+  !define APP_VSTHOST_EXE "..\..\target\x86_64-pc-windows-msvc\release\AdiStudio-VstHost.exe"
 !endif
 !ifndef APP_VCAM_DLL
   !define APP_VCAM_DLL "..\..\vcam\target\x86_64-pc-windows-msvc\release\adistudio_vcam.dll"
@@ -45,7 +48,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Indonesian"
 
-VIProductVersion "1.0.2.0"
+VIProductVersion "1.0.3.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "AdiStudio"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
@@ -71,7 +74,11 @@ Section "AdiStudio" SecMain
   nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /F'
   Sleep 300
   File "/oname=${APP_EXE}" "${APP_SOURCE_EXE}"
+  File "${APP_VSTHOST_EXE}"
   File "${APP_VCAM_DLL}"
+  SetOutPath "$INSTDIR\scrcpy"
+  File /r "..\scrcpy\*.*"
+  SetOutPath "$INSTDIR"
   File "${APP_ICON}"
   File "LICENSE.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -103,7 +110,9 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\AdiStudio"
   ExecShell "runas" "regsvr32.exe" '/s /u "$INSTDIR\adistudio_vcam.dll"'
   Sleep 500
+  RMDir /r "$INSTDIR\scrcpy"
   Delete "$INSTDIR\adistudio_vcam.dll"
+  Delete "$INSTDIR\AdiStudio-VstHost.exe"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_ICON}"
   Delete "$INSTDIR\LICENSE.txt"

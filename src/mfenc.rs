@@ -106,7 +106,6 @@ impl MfH264Encoder {
 }
 
 /// Vendor label guessed from an MFT friendly name.
-#[cfg(windows)]
 fn vendor_from_name(name: &str) -> &'static str {
     let n = name.to_ascii_lowercase();
     if n.contains("nvidia") || n.contains("nvenc") {
@@ -127,6 +126,82 @@ fn vendor_from_name(name: &str) -> &'static str {
         "Qualcomm"
     } else {
         "Hardware"
+    }
+}
+
+
+/// Pack two u32s into the u64 MF attributes expect (frame size/rate).
+pub(crate) fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// Extract SPS/PPS from an `MF_MT_MPEG_SEQUENCE_HEADER` blob, which
+/// encoders provide either as Annex-B or as an avcC record.
+pub(crate) fn parse_sequence_header(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let (_, sps, pps, _) = crate::mp4::annexb_to_avcc(blob);
+    if sps.is_some() || pps.is_some() {
+        return (sps, pps);
+    }
+    if blob.len() >= 8 && blob[0] == 1 && blob[4] & 0xFC == 0xFC {
+        let sps_len = u16::from_be_bytes([blob[6], blob[7]]) as usize;
+        let sps_end = 8 + sps_len;
+        if sps_len > 0 && blob.len() > sps_end + 3 {
+            let sps = blob[8..sps_end].to_vec();
+            let pps_len = u16::from_be_bytes([blob[sps_end + 1], blob[sps_end + 2]]) as usize;
+            let pps_start = sps_end + 3;
+            if pps_len > 0 && blob.len() >= pps_start + pps_len {
+                return (Some(sps), Some(blob[pps_start..pps_start + pps_len].to_vec()));
+            }
+            return (Some(sps), None);
+        }
+    }
+    (None, None)
+}
+
+/// Encoder choice logic shared by Settings/diagnostics: prefer the
+/// first hardware MFT when the user asked for hardware, else software.
+pub(crate) fn choose_encoder(prefer_hardware: bool, hw: &[HwEncoderInfo]) -> String {
+    if prefer_hardware {
+        if let Some(first) = hw.first() {
+            return format!("{} ({})", first.name, first.vendor);
+        }
+        return "OpenH264 software (no hardware encoder found)".into();
+    }
+    "OpenH264 software".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mf_transform_logic() {
+        assert_eq!(pack_u32_pair(1920, 1080), (1920u64 << 32) | 1080);
+        assert_eq!(pack_u32_pair(60, 1), (60u64 << 32) | 1);
+        assert_eq!(vendor_from_name("NVIDIA H.264 Encoder MFT"), "NVIDIA (NVENC)");
+        assert_eq!(vendor_from_name("Intel Quick Sync H.264"), "Intel (Quick Sync)");
+        assert_eq!(vendor_from_name("AMD AMF H264"), "AMD (AMF)");
+        assert_eq!(vendor_from_name("Some Encoder"), "Hardware");
+        // avcC blob
+        let sps = [0x67u8, 0x64, 0x00, 0x1f];
+        let pps = [0x68u8, 0xee, 0x3c];
+        let mut blob = vec![1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 4];
+        blob.extend_from_slice(&sps);
+        blob.push(1);
+        blob.extend_from_slice(&[0, 3]);
+        blob.extend_from_slice(&pps);
+        let (s, p) = parse_sequence_header(&blob);
+        assert_eq!(s.as_deref(), Some(&sps[..]));
+        assert_eq!(p.as_deref(), Some(&pps[..]));
+        assert_eq!(parse_sequence_header(&[]), (None, None));
+        assert_eq!(parse_sequence_header(&[1, 2, 3]), (None, None));
+        let hw = vec![HwEncoderInfo {
+            name: "NVIDIA H.264 Encoder MFT".into(),
+            vendor: "NVIDIA (NVENC)".into(),
+        }];
+        assert!(choose_encoder(true, &hw).contains("NVENC"));
+        assert!(choose_encoder(true, &[]).contains("no hardware"));
+        assert_eq!(choose_encoder(false, &hw), "OpenH264 software");
     }
 }
 
@@ -359,9 +434,6 @@ mod imp {
         }
     }
 
-    fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
-        ((hi as u64) << 32) | lo as u64
-    }
 
     fn make_media_type(
         subtype: GUID,
@@ -381,47 +453,19 @@ mod imp {
                 .SetGUID(&MF_MT_SUBTYPE, &subtype)
                 .map_err(|e| err("SetGUID MF_MT_SUBTYPE failed", e))?;
             attrs
-                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+                .SetUINT64(&MF_MT_FRAME_SIZE, super::pack_u32_pair(width, height))
                 .map_err(|e| err("SetUINT64 MF_MT_FRAME_SIZE failed", e))?;
             attrs
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))
+                .SetUINT64(&MF_MT_FRAME_RATE, super::pack_u32_pair(fps, 1))
                 .map_err(|e| err("SetUINT64 MF_MT_FRAME_RATE failed", e))?;
             attrs
-                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, super::pack_u32_pair(1, 1))
                 .map_err(|e| err("SetUINT64 MF_MT_PIXEL_ASPECT_RATIO failed", e))?;
             attrs
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| err("SetUINT32 MF_MT_INTERLACE_MODE failed", e))?;
         }
         Ok(ty)
-    }
-
-    /// Extract SPS/PPS from an `MF_MT_MPEG_SEQUENCE_HEADER` blob, which
-    /// encoders provide either as Annex-B or as an avcC record.
-    fn parse_sequence_header(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        let (_, sps, pps, _) = mp4::annexb_to_avcc(blob);
-        if sps.is_some() || pps.is_some() {
-            return (sps, pps);
-        }
-        // avcC: [1, profile, compat, level, 0xFF, 0xE1, sps_len:u16be,
-        // sps..., num_pps, pps_len:u16be, pps...]
-        if blob.len() >= 8 && blob[0] == 1 && blob[4] & 0xFC == 0xFC {
-            let sps_len = u16::from_be_bytes([blob[6], blob[7]]) as usize;
-            let sps_end = 8 + sps_len;
-            if sps_len > 0 && blob.len() > sps_end + 3 {
-                let sps = blob[8..sps_end].to_vec();
-                let pps_len = u16::from_be_bytes([blob[sps_end + 1], blob[sps_end + 2]]) as usize;
-                let pps_start = sps_end + 3;
-                if pps_len > 0 && blob.len() >= pps_start + pps_len {
-                    return (
-                        Some(sps),
-                        Some(blob[pps_start..pps_start + pps_len].to_vec()),
-                    );
-                }
-                return (Some(sps), None);
-            }
-        }
-        (None, None)
     }
 
     pub struct Encoder {
@@ -1061,7 +1105,7 @@ mod imp {
                 .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
                 .ok()?;
         }
-        Some(parse_sequence_header(&blob))
+        Some(super::parse_sequence_header(&blob))
     }
 
     fn read_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {

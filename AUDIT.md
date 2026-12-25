@@ -416,3 +416,99 @@ server-tested where lawful/possible; remaining differences above
 are documented with evidence, and laptop/account verification has
 NOT passed yet. Bar 100% is therefore NOT reached and must not be
 claimed or notified as 100%.
+
+## 100% phase 1.0.3 (2026-12-25)
+
+Method unchanged: REFERENCE_INVENTORY.md checklist, supporting
+GitHub material license-checked (RESEARCH_103_*.md), unofficial
+only for Ximena's own account, no eligibility/paywall bypass,
+session local/protected, never to third parties, GPL/AGPL code
+observed only, never copied/bundled into AdiStudio MIT/Apache.
+
+### PERSIS TERBUKTI (server)
+- Self-Test / Diagnostics (Tools + `--self-test` CLI): hardware
+  checklist (display/window/camera/mic/desktop/per-app, hardware
+  encoder probe, virtual camera, 1080p60 encode benchmark,
+  RAM/CPU, record folder, browser engine, scrcpy, TTS) plus
+  account/LIVE manual checklist with tick boxes and text report
+  export. Report never contains session/stream key (redaction
+  unit-tested). LAPTOP_TEST.md gives Ximena the exact one-pass
+  laptop/account test and report-back steps.
+- Browser Source WebAudio-only audio: pre-load CDP hook taps any
+  node connected to AudioContext.destination (oscillator/buffer/
+  worklet graphs), not just media elements. Server proof with
+  Chrome headless-shell + local WebAudio oscillator page:
+  packets=50, peak=0.250 into the mixer channel. Cross-origin
+  media elements remain blocked by the browser itself.
+- TTS fallback voice: own formant synthesizer (no engine/download)
+  when Windows SAPI / espeak-ng is unavailable; unit test peak
+  > 0.05 through the real WAV/mix path. Robotic, stated honestly;
+  SAPI remains the primary Windows voice.
+- scrcpy bundled lawful: official scrcpy v5.2 win64 zip pinned
+  (SHA256 f5f70ed1... verified against official SHA256SUMS),
+  unmodified subprocess in `scrcpy/` folder with full notice pack
+  (Apache-2.0 scrcpy/adb + platform-tools NOTICE, LGPL-2.1 text
+  for FFmpeg 9.1/libusb DLLs, zlib SDL, BSD-2 dav1d). FFmpeg build
+  verified LGPL (not GPL/nonfree) from the binary's own strings;
+  no GPL/AGPL bundled. Wine proof: `scrcpy.exe --version` exit 0,
+  SDL 3.4.22, libavcodec 63.24.100. Installer grows ~11 MiB
+  (reference bundles scrcpy too). AirPlay GPL receivers still
+  never bundled, launcher-only if user-installed.
+- ReaStream official VST host: isolated AdiStudio-VstHost helper
+  loads the user's own installed reastream-standalone.dll (VST2,
+  ReaPlugs; AdiStudio bundles no Cockos/Steinberg code/binaries),
+  opens the plug-in editor, streams processReplacing output as
+  float32 stereo PCM into the ReaStream mixer channel; plug-in
+  crash cannot take the LIVE down. Server proof with own VST2
+  sine test plug-in under Wine: PCM 614,400 bytes/2 s, peak 0.300.
+  Editor window + real ReaStream identifier/receive flow still
+  need Ximena's laptop (Wine here has no display).
+- Media Foundation diagnostics: hardware encoder probe shown in
+  Settings > Output with selected encoder; transform logic
+  (pack_u32_pair, sequence-header SPS/PPS parse, vendor naming,
+  encoder choice) hoisted and unit-tested on server.
+- Face AR ML: YuNet 2026may model bundled (MIT, 229,738 bytes,
+  SHA256 ebafce4e... verified) + tract 0.23.12 pure-Rust inference
+  (MIT OR Apache-2.0), letterbox 320, BGR, 5-point landmarks into
+  FaceBox, conf>=0.85, NMS, throttled every 3rd frame, classical
+  detector fallback. Server proof: unit test on public-domain
+  portrait (Emma Albani 1899) finds face conf>=0.85 with
+  eyes<nose<mouth landmarks; research spike measured 13.6 ms
+  @320x192 / 20.3 ms @320x320 inference and ~28 MB spike RSS on
+  this 1.5-core server (RESEARCH_103_FACE.md). Laptop timing/RAM
+  and exe-size delta measured at build/laptop test.
+
+### ADA TAPI BEDA (honest, evidence in RESEARCH_103_*.md)
+- Boost purchase: still no lawful native desktop endpoint;
+  official web handoff only, eligibility stays with platform.
+- Viewer Wishes: local standings from real gift events; official
+  viewer gift bar start/sync endpoint still does not exist
+  publicly (read-only sync confirmed, publish not).
+- Signing: read-path works without signer (PirateTok 0BSD
+  verified); clean-room signer parts exist but X-Bogus/X-Gnarly
+  ports are deobfuscation-derived and not copied; session never
+  sent to a third-party signer; protected write endpoints may
+  refuse and the refusal is surfaced.
+- Multi-guest platform invite: still no verified lawful endpoint;
+  guest RTMP feed + read-only co-host state only.
+- Mid-live metadata update: still no documented endpoint;
+  metadata is set before LIVE, update attempts error honestly.
+- ReaStream UDP "style" receiver: packet format still
+  undocumented; exact path is the official VST host above.
+- Face AR accuracy now ML (YuNet WIDER AP 0.88/0.87/0.75 upstream); user-camera accuracy still laptop-only.
+- Hardware encoder / MF media backend / 1080p60 realtime:
+  compile + probe proven, real GPU encode laptop-only.
+
+### HANYA LAPTOP-AKUN
+Everything in LAPTOP_TEST.md: install/RAM/CPU, WGC/camera/WASAPI/
+per-app, QR + account switch, room create/eligibility/metadata,
+real LIVE chat/gift/alert/wishes/boost/pause/dual, scrcpy phone
+cast + AirPlay, virtual camera in other apps, browser widget,
+VST editor + real ReaStream receive, hardware encoder 1080p60,
+long session. Self-Test report export is the evidence path.
+
+### Conclusion 1.0.3
+More gaps closed and server-proven; remaining differences are
+documented with fresh research evidence, and laptop/account
+verification has NOT passed yet. Bar 100% is therefore NOT
+reached and must not be claimed or notified as 100%.

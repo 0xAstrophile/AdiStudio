@@ -44,3 +44,27 @@ Unlicense / Unicode). No GPL code is included.
   formats (facts only; OBS GPL-2.0+ code not copied).
 - No GPL/AGPL code or assets from the reference/upstream projects
   are included; they were observed for features/screenshots only.
+
+## 1.0.3 additions
+
+- **scrcpy v5.2 bundled** (official unmodified win64 release,
+  SHA256 f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa)
+  as a separate subprocess in `scrcpy/`: scrcpy/adb Apache-2.0
+  (LICENSE.txt + NOTICE-platform-tools.txt included), FFmpeg 9.1
+  and libusb LGPL-2.1-or-later DLLs (LGPL-2.1.txt included,
+  corresponding source at ffmpeg.org/releases and
+  github.com/libusb/libusb, DLLs replaceable by the user), SDL3
+  zlib, dav1d BSD-2-Clause, zlib. See
+  `scrcpy/NOTICE-AdiStudio.txt`. No GPL/AGPL component bundled.
+- **ReaStream VST host**: AdiStudio-VstHost loads the user's own
+  installed ReaStream VST2 DLL (ReaPlugs). No Cockos or Steinberg
+  code/binaries are bundled or copied; ABI definitions are own
+  functional-interface code.
+- **TTS fallback voice**: own formant synthesizer, no model/engine
+  bundled. Windows SAPI / espeak-ng used when present.
+
+- **YuNet face detection model** (`face_detection_yunet_2026may.onnx`,
+  229,738 bytes, SHA256 ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0)
+  — MIT License, Copyright (c) 2020 Shiqi Yu, via OpenCV Zoo;
+  full text in `assets/YUNET_LICENSE.txt`. Inference via **tract**
+  0.23.12 (MIT OR Apache-2.0), pure Rust, no native ML runtime.

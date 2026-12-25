@@ -113,3 +113,15 @@ pictogram icons, no tofu/overlap/truncated text in the main window.
 Controls dock right edge is clipped by the Wine window frame in the
 capture (window wider than frame), not by app layout. New Extras
 window and Settings additions follow the same panel palette/labels.
+
+## 1.0.3 visual (2026-12-25)
+Main window layout unchanged from 1.0.2 screenshot evidence
+(screenshots/next-main.png = last inspected main window; menu bar,
+canvas + Live Feed, five docks, pictograms, no tofu/overlap).
+New surfaces follow the same palette/labels: Tools > Self-Test /
+Diagnostics window, Settings > Audio official ReaStream VST host
+controls, Settings > Output GPU encoder probe lines.
+Screenshot regeneration this phase produced a black Wine/Xvfb
+frame (GL not presenting on this server; Linux build lacks
+libxkbcommon-x11), so no new screenshot is claimed as evidence;
+regenerate on Windows/laptop during LAPTOP_TEST.md.

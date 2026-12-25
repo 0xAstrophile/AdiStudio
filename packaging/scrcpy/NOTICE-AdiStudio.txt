@@ -1,0 +1,81 @@
+Bundled third-party software: scrcpy (mobile cast)
+====================================================
+
+AdiStudio bundles the unmodified official scrcpy v5.2 Windows x64
+release as a separate subprocess for Android phone casting.
+AdiStudio is not affiliated with or endorsed by Genymobile, Google,
+or TikTok. scrcpy is a trademark of its respective owner.
+
+Pinned release: scrcpy-win64-v5.2.zip
+Source: https://github.com/Genymobile/scrcpy/releases/tag/v5.2
+SHA256 of the official zip:
+f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa
+(verified against the official SHA256SUMS.txt of release v5.2)
+
+Components and licenses
+-----------------------
+- scrcpy client + server 5.2 - Apache License 2.0
+  Copyright (C) 2018 Genymobile; Copyright (C) 2018-2026 Romain Vimont.
+  Full text: LICENSE.txt in this folder.
+  Source: https://github.com/Genymobile/scrcpy
+- adb + AdbWinApi.dll + AdbWinUsbApi.dll (Android platform-tools
+  37.0.4) - Apache License 2.0 (Android Open Source Project), with
+  MIT/BSD components. The platform-tools NOTICE is reproduced in
+  NOTICE-platform-tools.txt in this folder.
+  Source: https://android.googlesource.com/platform/packages/modules/adb/
+- FFmpeg libraries avcodec-63, avformat-63, avutil-61, swresample-7
+  (FFmpeg 9.1) - GNU Lesser General Public License v2.1 or later.
+  This software uses libraries from the FFmpeg project under the
+  LGPLv2.1. Full text: LGPL-2.1.txt in this folder.
+  The bundled build is decoder-only, shared libraries, without
+  --enable-gpl / --enable-nonfree (verified from the binary's own
+  embedded configure line and license strings).
+  Corresponding source: https://ffmpeg.org/releases/ (FFmpeg 9.1)
+  and the scrcpy dependency build scripts:
+  https://github.com/Genymobile/scrcpy/tree/master/app/deps
+  The DLLs are separate files and may be replaced by the user with
+  a compatible LGPL build (relinking).
+- libusb-1.0.dll 1.0.30 - GNU Lesser General Public License v2.1
+  or later. Full text: LGPL-2.1.txt.
+  Source: https://github.com/libusb/libusb
+- SDL3.dll 3.4.22 - zlib license.
+  Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>.
+  This software is provided 'as-is', without any express or implied
+  warranty. In no event will the authors be held liable for any
+  damages arising from the use of this software. Permission is
+  granted to anyone to use this software for any purpose, including
+  commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+  1. The origin of this software must not be misrepresented; you
+     must not claim that you wrote the original software. If you use
+     this software in a product, an acknowledgment in the product
+     documentation would be appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and
+     must not be misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source
+     distribution.
+  Source: https://github.com/libsdl-org/SDL
+- dav1d 1.5.5 (statically linked inside avcodec) - BSD 2-Clause.
+  Copyright (c) 2018-2025, VideoLAN and dav1d contributors.
+  Redistribution and use in source and binary forms, with or
+  without modification, are permitted provided that the following
+  conditions are met: (1) Redistributions of source code must
+  retain the above copyright notice, this list of conditions and
+  the following disclaimer. (2) Redistributions in binary form
+  must reproduce the above copyright notice, this list of
+  conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+  CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES ARISING IN ANY WAY
+  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+  POSSIBILITY OF SUCH DAMAGE.
+  Source: https://code.videolan.org/videolan/dav1d
+- zlib (inside FFmpeg) - zlib license, Copyright (C) 1995-2024
+  Jean-loup Gailly and Mark Adler. Source: https://zlib.net/
+
+No GPL or AGPL component is bundled. AirPlay receivers (GPL) are
+never bundled; AdiStudio only launches one if the user installed
+it themselves.
