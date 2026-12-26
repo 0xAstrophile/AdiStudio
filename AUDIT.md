@@ -944,3 +944,21 @@ Login rebuilt on proven reference pattern: isolated TikTok login
 window (own profile, real /login/qrcode page, session imported
 locally with consent). Research: RESEARCH_112_LOGIN.md. 98 tests
 passed. Login NOT proven until Ximena's laptop.
+
+## 1.0.13 server-side login proof (2026-12-26)
+- Synthetic isolated Chromium profile fixture
+  (tests/fixtures/isolated_profile): WAL-mode Cookies, sessionid
+  only in uncheckpointed -wal, v10 AES-256-GCM, DPAPI-shaped Local
+  State (identity unprotect off Windows). Main DB alone has no
+  TikTok session; import via WAL replay + decrypt finds it;
+  scan_profiles first-found + Indonesian report verified.
+  Test isolated_profile_wal_session_imports.
+- Polling bug: verification was on UI thread and failure ended
+  wait-mode polling; stale rejected session blocked fresh login.
+  Now verified in polling thread, rejected fingerprints ignored,
+  waiting continues; timeout/cancel unchanged (5 min / Batal).
+- Candidates Edge>Chrome>Brave browser-major across PF(x86)/PF/
+  LocalAppData; spaced --user-data-dir single-arg test.
+- cargo test 101 passed, 0 failed, 4 ignored.
+- Login still NOT proven on Ximena's laptop (real DPAPI, Edge
+  window, TikTok confirm, LIVE). She was not asked to test.

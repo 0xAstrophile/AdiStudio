@@ -205,3 +205,11 @@ explicitly accepted by Ximena as permanent.
   Adopted Firefox UA/Accept/Content-Type, immediate first poll,
   escalating backoff + stop after 8 limited polls, diag status
   (cookie names, csrf issued?). QR STILL unproven; cooldown likely.
+
+## 1.0.13 server-side login proof
+- Isolated-profile import proven server-side with synthetic
+  Chromium fixture (WAL-only sessionid, v10 decrypt, scan report).
+- Polling stale-session block fixed (verify in thread, rejected
+  ignored, keep waiting). Candidates Edge>Chrome>Brave.
+- Still unproven: real DPAPI, Edge login window, TikTok QR
+  confirm, LIVE — only Ximena's laptop. Not asked to test.

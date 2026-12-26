@@ -4693,14 +4693,46 @@ impl AdiStudio {
         self.auto_status = "Mencari sesi TikTok di browser kamu...".into();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(300);
+            // Sessions the platform already rejected this run
+            // (stale Brave session found before the isolated
+            // login completes). Previously verification ran on
+            // the UI thread and failure ended polling forever,
+            // so a stale session permanently blocked login.
+            let mut rejected: Vec<String> = Vec::new();
             loop {
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
                 match browser_login::scan_browsers() {
-                    (Some((browser, session)), _report) => {
-                        let _ = tx.send(AutoEvent::Found(browser, session));
-                        return;
+                    (Some((browser, mut session)), _report) => {
+                        let fingerprint = session
+                            .cookies
+                            .get("sessionid")
+                            .cloned()
+                            .unwrap_or_default();
+                        if rejected.contains(&fingerprint) {
+                            // Already rejected; keep waiting for
+                            // the fresh isolated-profile login.
+                        } else {
+                            match platform::fetch_account(&mut session) {
+                                Ok(_name) => {
+                                    let _ = tx.send(AutoEvent::Found(browser, session));
+                                    return;
+                                }
+                                Err(e) => {
+                                    rejected.push(fingerprint);
+                                    if !wait_for_browser_login {
+                                        let _ = tx.send(AutoEvent::Error(format!(
+                                            "Sesi dari {browser} ditolak platform (mungkin kedaluwarsa): {e} Login ulang di browser lalu coba lagi."
+                                        )));
+                                        return;
+                                    }
+                                    let _ = tx.send(AutoEvent::Status(format!(
+                                        "Sesi lama dari {browser} ditolak platform, diabaikan. Menunggu kamu selesai login di jendela TikTok... otomatis terdeteksi."
+                                    )));
+                                }
+                            }
+                        }
                     }
                     (None, report) => {
                         if !wait_for_browser_login {
@@ -4710,17 +4742,17 @@ impl AdiStudio {
                             )));
                             return;
                         }
-                        if Instant::now() > deadline {
-                            let _ = tx.send(AutoEvent::Error(
-                                "Menunggu login browser kehabisan waktu (5 menit). Coba lagi.".into(),
-                            ));
-                            return;
-                        }
                         let _ = tx.send(AutoEvent::Status(format!(
                             "Menunggu kamu selesai login di browser... otomatis terdeteksi. Hasil cek terakhir: {}",
                             report.join("; ")
                         )));
                     }
+                }
+                if wait_for_browser_login && Instant::now() > deadline {
+                    let _ = tx.send(AutoEvent::Error(
+                        "Menunggu login browser kehabisan waktu (5 menit). Coba lagi.".into(),
+                    ));
+                    return;
                 }
                 std::thread::sleep(Duration::from_secs(3));
             }
@@ -4797,21 +4829,15 @@ impl AdiStudio {
             for ev in auto_events {
                 match ev {
                     AutoEvent::Status(s) => self.auto_status = s,
-                    AutoEvent::Found(browser, mut session) => {
+                    AutoEvent::Found(browser, session) => {
+                        // Already verified against the platform in
+                        // the polling thread; offer confirmation.
                         self.auto_rx = None;
-                        match platform::fetch_account(&mut session) {
-                            Ok(name) => {
-                                self.auto_status = format!(
-                                    "Akun terdeteksi dari {browser}: {name}. Pastikan ini akun kamu, lalu ketuk Pakai Akun Ini."
-                                );
-                                self.pending_session = Some((browser, session));
-                            }
-                            Err(e) => {
-                                self.auto_status = format!(
-                                    "Sesi dari {browser} ditolak platform (mungkin kedaluwarsa): {e} Login ulang di browser lalu coba lagi."
-                                );
-                            }
-                        }
+                        self.auto_status = format!(
+                            "Akun terdeteksi dari {browser}: @{}. Pastikan ini akun kamu, lalu ketuk Pakai Akun Ini.",
+                            session.username
+                        );
+                        self.pending_session = Some((browser, session));
                     }
                     AutoEvent::Error(e) => {
                         self.auto_status = e;

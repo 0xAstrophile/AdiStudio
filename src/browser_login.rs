@@ -82,6 +82,9 @@ pub fn detect_profiles() -> Vec<BrowserProfile> {
     }
     #[cfg(not(windows))]
     {
+        if let Some(dir) = login_profile_dir() {
+            collect_chromium(&mut out, "AdiStudio Login", &dir);
+        }
         if let Some(home) = env_path("HOME") {
             collect_chromium(&mut out, "Google Chrome", &home.join(".config/google-chrome"));
             collect_chromium(&mut out, "Microsoft Edge", &home.join(".config/microsoft-edge"));
@@ -202,7 +205,13 @@ pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, 
 /// while a profile error (locked DB, v20, DPAPI) is the real cause
 /// (2026-12-26: Brave logged in, AdiStudio waited forever).
 pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
-    let profiles = detect_profiles();
+    scan_profiles(&detect_profiles())
+}
+
+/// Scan an explicit profile list (first session wins). Split out
+/// so the isolated-profile import is regression-testable with a
+/// synthetic Chromium fixture, no real browser needed.
+pub fn scan_profiles(profiles: &[BrowserProfile]) -> (Option<(String, Session)>, Vec<String>) {
     if profiles.is_empty() {
         return (
             None,
@@ -215,7 +224,7 @@ pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
     let mut no_session: Vec<String> = Vec::new();
     let mut v20: Vec<String> = Vec::new();
     let mut other_errors: Vec<String> = Vec::new();
-    for p in &profiles {
+    for p in profiles {
         let label = format!("{} ({})", p.browser, p.profile_name);
         match import_from_profile(p) {
             Ok(Some(session)) => {
@@ -270,7 +279,7 @@ pub fn import_from_any_browser() -> Result<Option<(String, Session)>, String> {
     match found {
         Some(f) => Ok(Some(f)),
         None => {
-            if report.iter().all(|l| l.contains("tidak ada sesi")) {
+            if report.iter().all(|l| l.contains("tanpa sesi TikTok")) {
                 Ok(None)
             } else {
                 Err(report.join("; "))
@@ -917,15 +926,33 @@ pub fn login_profile_dir() -> Option<PathBuf> {
 /// Browser executable candidates for the isolated login window,
 /// Edge first (always on Windows), then Chrome, then Brave.
 pub fn login_browser_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
     #[cfg(windows)]
     {
-        for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-            if let Some(base) = env_path(var) {
-                out.push(base.join("Microsoft/Edge/Application/msedge.exe"));
-                out.push(base.join("Google/Chrome/Application/chrome.exe"));
-                out.push(base.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
-            }
+        let bases: Vec<PathBuf> = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(|v| env_path(v))
+            .collect();
+        login_browser_candidates_from(&bases)
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Edge first (always on Windows), then Chrome, then Brave —
+/// browser-major order, so a per-user Edge still beats a
+/// Program Files Chrome. Bases cover Program Files (x86),
+/// Program Files, and per-user LocalAppData installs.
+pub fn login_browser_candidates_from(bases: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for rel in [
+        "Microsoft/Edge/Application/msedge.exe",
+        "Google/Chrome/Application/chrome.exe",
+        "BraveSoftware/Brave-Browser/Application/brave.exe",
+    ] {
+        for base in bases {
+            out.push(base.join(rel));
         }
     }
     out
@@ -975,5 +1002,98 @@ mod login_window_tests {
         assert!(args[0].contains("--user-data-dir=") && args[0].contains("login-profile"));
         assert!(args.iter().any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
         assert!(!args.iter().any(|a| a.contains("headless")));
+    }
+}
+
+#[cfg(test)]
+mod isolated_profile_tests {
+    use super::*;
+
+    fn fixture_profile() -> BrowserProfile {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/isolated_profile");
+        BrowserProfile {
+            browser: "AdiStudio Login",
+            profile_name: "Default".into(),
+            profile_dir: root.join("Default"),
+            root,
+            firefox: false,
+        }
+    }
+
+    /// Synthetic Chromium profile (python sqlite3 WAL + node
+    /// AES-256-GCM, 2026-12-26): Local State key is DPAPI-shaped
+    /// (identity unprotect off Windows, so this runs server-side;
+    /// real DPAPI only her Windows user can prove). The sessionid
+    /// row exists ONLY in the uncheckpointed Cookies-wal sidecar,
+    /// exactly like a fresh login in a still-open browser.
+    #[cfg(not(windows))]
+    #[test]
+    fn isolated_profile_wal_session_imports() {
+        let profile = fixture_profile();
+        // Main DB alone: no TikTok session (WAL not yet replayed).
+        let main_rows = parse_sqlite_table(
+            &std::fs::read(profile.profile_dir.join("Network/Cookies")).unwrap(),
+            "cookies",
+        )
+        .unwrap();
+        assert!(!main_rows.iter().any(|r| {
+            r.get("host_key").map(|h| h.as_str()) == Some(".tiktok.com")
+                && r.get("name").map(|n| n.as_str()) == Some("sessionid")
+        }));
+        // Full import: WAL replay + v10 decrypt finds the session.
+        let session = import_from_profile(&profile)
+            .unwrap()
+            .expect("session in WAL must import");
+        assert!(session.is_logged_in());
+        assert_eq!(
+            session.cookies.get("sessionid").map(|s| s.as_str()),
+            Some("fixture-isolated-sessionid")
+        );
+        assert_eq!(
+            session.cookies.get("tt_csrf_token").map(|s| s.as_str()),
+            Some("fixture-csrf-token")
+        );
+        assert_eq!(
+            session.cookies.get("ttwid").map(|s| s.as_str()),
+            Some("fixture-ttwid")
+        );
+        // Scan path: first-found wins, honest Indonesian report,
+        // account fields empty until platform verification fills
+        // them (confirmation state in UI shows @username after).
+        let (found, report) = scan_profiles(&[profile]);
+        let (label, session) = found.expect("scan must find fixture session");
+        assert_eq!(label, "AdiStudio Login (Default)");
+        assert!(report[0].contains("sesi TikTok ditemukan"));
+        assert!(session.username.is_empty());
+    }
+
+    #[test]
+    fn login_candidates_edge_first_all_bases() {
+        let bases = vec![
+            PathBuf::from("C:/Program Files (x86)"),
+            PathBuf::from("C:/Program Files"),
+            PathBuf::from("C:/Users/Ximena/AppData/Local"),
+        ];
+        let c = login_browser_candidates_from(&bases);
+        assert_eq!(c.len(), 9);
+        assert!(c[0].ends_with("Microsoft/Edge/Application/msedge.exe"));
+        assert!(c[2].starts_with("C:/Users/Ximena/AppData/Local"));
+        assert!(c[3].ends_with("Google/Chrome/Application/chrome.exe"));
+        assert!(c[6].ends_with("BraveSoftware/Brave-Browser/Application/brave.exe"));
+    }
+
+    #[test]
+    fn login_args_keep_spaced_profile_path_one_arg() {
+        // std::process::Command quotes a spaced arg as one unit on
+        // Windows; the arg itself must stay a single --user-data-dir.
+        let args = login_window_args(Path::new(
+            "C:/Users/Nama Pengguna/AppData/Roaming/AdiStudio/login-profile",
+        ));
+        assert_eq!(
+            args[0],
+            "--user-data-dir=C:/Users/Nama Pengguna/AppData/Roaming/AdiStudio/login-profile"
+        );
+        assert!(args.iter().any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
     }
 }
