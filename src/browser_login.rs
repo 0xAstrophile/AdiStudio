@@ -57,6 +57,16 @@ pub fn detect_profiles() -> Vec<BrowserProfile> {
                 "Brave",
                 &local.join("BraveSoftware/Brave-Browser/User Data"),
             );
+            collect_chromium(
+                &mut out,
+                "Brave Beta",
+                &local.join("BraveSoftware/Brave-Browser-Beta/User Data"),
+            );
+            collect_chromium(
+                &mut out,
+                "Brave Nightly",
+                &local.join("BraveSoftware/Brave-Browser-Nightly/User Data"),
+            );
         }
         if let Some(roaming) = env_path("APPDATA") {
             collect_firefox(&mut out, &roaming.join("Mozilla/Firefox/Profiles"));
@@ -178,31 +188,49 @@ pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, 
     }
 }
 
-/// Scan every detected profile; first TikTok session wins. Errors
-/// from individual profiles are collected, not fatal, unless no
-/// profile could be read at all.
-pub fn import_from_any_browser() -> Result<Option<(String, Session)>, String> {
+/// Scan every detected profile; first TikTok session wins.
+/// Returns the found session (if any) plus one honest status line
+/// per browser/profile, so the UI never sits in silent waiting
+/// while a profile error (locked DB, v20, DPAPI) is the real cause
+/// (2026-12-26: Brave logged in, AdiStudio waited forever).
+pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
     let profiles = detect_profiles();
     if profiles.is_empty() {
-        return Err(
-            "Browser tidak terdeteksi (Edge/Chrome/Brave/Firefox). Buka TikTok di browser, login, lalu coba lagi."
-                .into(),
+        return (
+            None,
+            vec![
+                "Browser tidak terdeteksi (Edge/Chrome/Brave/Firefox). Buka TikTok di browser, login, lalu coba lagi."
+                    .into(),
+            ],
         );
     }
-    let mut errors = Vec::new();
+    let mut report = Vec::new();
     for p in &profiles {
+        let label = format!("{} ({})", p.browser, p.profile_name);
         match import_from_profile(p) {
             Ok(Some(session)) => {
-                return Ok(Some((format!("{} ({})", p.browser, p.profile_name), session)));
+                report.push(format!("{label}: sesi TikTok ditemukan"));
+                return (Some((label, session)), report);
             }
-            Ok(None) => {}
-            Err(e) => errors.push(format!("{}: {e}", p.browser)),
+            Ok(None) => report.push(format!("{label}: tidak ada sesi TikTok")),
+            Err(e) => report.push(format!("{label}: {e}")),
         }
     }
-    if errors.len() == profiles.len() {
-        return Err(errors.join("; "));
+    (None, report)
+}
+
+pub fn import_from_any_browser() -> Result<Option<(String, Session)>, String> {
+    let (found, report) = scan_browsers();
+    match found {
+        Some(f) => Ok(Some(f)),
+        None => {
+            if report.iter().all(|l| l.contains("tidak ada sesi")) {
+                Ok(None)
+            } else {
+                Err(report.join("; "))
+            }
+        }
     }
-    Ok(None)
 }
 
 fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>, String> {
@@ -215,9 +243,10 @@ fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>,
     let rows = read_cookie_rows(&db_path, "cookies")?;
     let mut out = HashMap::new();
     let mut saw_v20 = false;
+    let mut saw_v20_session = false;
     for row in rows {
         let host = row.get("host_key").cloned().unwrap_or_default();
-        if !host.ends_with("tiktok.com") {
+        if !(host == "tiktok.com" || host.ends_with(".tiktok.com")) {
             continue;
         }
         let name = row.get("name").cloned().unwrap_or_default();
@@ -234,6 +263,9 @@ fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>,
             .ok_or("cookie terenkripsi tidak terbaca")?;
         if enc.starts_with(b"v20") {
             saw_v20 = true;
+            if name == "sessionid" || name == "sessionid_ss" {
+                saw_v20_session = true;
+            }
             continue;
         }
         match decrypt_chromium_value(&key, enc) {
@@ -243,6 +275,18 @@ fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>,
             Ok(_) => {}
             Err(e) => return Err(e),
         }
+    }
+    // v20 session cookie present but unreadable, even if other
+    // v10 cookies decoded: previously this silently looked like
+    // "not logged in" and the UI waited forever (2026-12-26).
+    if saw_v20_session
+        && !out.contains_key("sessionid")
+        && !out.contains_key("sessionid_ss")
+    {
+        return Err(
+            "Sesi TikTok ada di browser ini tapi memakai enkripsi app-bound (v20) yang tidak bisa dibaca AdiStudio. Coba profil/browser lain (Edge/Firefox), atau pakai QR login."
+                .into(),
+        );
     }
     if out.is_empty() && saw_v20 {
         return Err(
@@ -312,7 +356,7 @@ fn firefox_cookies(db_path: &Path) -> Result<HashMap<String, String>, String> {
     let mut out = HashMap::new();
     for row in rows {
         let host = row.get("host").cloned().unwrap_or_default();
-        if !host.ends_with("tiktok.com") {
+        if !(host == "tiktok.com" || host.ends_with(".tiktok.com")) {
             continue;
         }
         let name = row.get("name").cloned().unwrap_or_default();
@@ -330,8 +374,7 @@ fn firefox_cookies(db_path: &Path) -> Result<HashMap<String, String>, String> {
 // ---------- minimal read-only SQLite reader ----------
 // Just enough to read one table from a browser cookie DB copy:
 // header, sqlite_master lookup, table b-tree walk, record decode,
-// overflow pages. No writes, no WAL replay (the copy may miss the
-// very latest WAL frames; browsers checkpoint on close/navigation).
+// overflow pages, WAL replay (see apply_wal). No writes.
 
 #[derive(Clone, Debug)]
 enum Value {
@@ -360,7 +403,12 @@ impl Row {
 }
 
 fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
-    // Copy first: the live DB is locked by the browser.
+    // Copy first: the live DB is locked by the browser. Chromium
+    // cookie DBs run in WAL mode, so recent cookies (e.g. a fresh
+    // TikTok login while Brave stays open) live ONLY in the -wal
+    // sidecar until checkpoint. Copying just the main file made a
+    // logged-in Brave look logged-out (2026-12-26). Copy and
+    // replay the WAL too.
     let tmp = std::env::temp_dir().join(format!(
         "adistudio-cookies-{}-{}.db",
         std::process::id(),
@@ -370,8 +418,59 @@ fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
         .map_err(|e| format!("database cookie browser tidak bisa disalin: {e}"))?;
     let data = std::fs::read(&tmp).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&tmp);
-    let data = data?;
+    let mut data = data?;
+    let wal_path = db_path.with_extension("db-wal");
+    let wal_alt = {
+        let mut os = db_path.as_os_str().to_owned();
+        os.push("-wal");
+        PathBuf::from(os)
+    };
+    for candidate in [&wal_alt, &wal_path] {
+        if let Ok(wal) = std::fs::read(candidate) {
+            if !wal.is_empty() {
+                data = apply_wal(data, &wal);
+                break;
+            }
+        }
+    }
     parse_sqlite_table(&data, table)
+}
+
+/// Replay SQLite WAL frames onto a DB image: 32-byte header
+/// (page size at bytes 8..12), then frames of 24-byte header
+/// (page number, commit size) + page image. Frames apply in
+/// order; a commit frame sets the DB size in pages. Checksum
+/// verification is skipped: this is a best-effort read of the
+/// user's own cookie DB copy, and a torn final frame is ignored.
+pub fn apply_wal(mut db: Vec<u8>, wal: &[u8]) -> Vec<u8> {
+    if wal.len() < 32 {
+        return db;
+    }
+    let page_size = u32::from_be_bytes([wal[8], wal[9], wal[10], wal[11]]) as usize;
+    if page_size < 512 || !page_size.is_power_of_two() {
+        return db;
+    }
+    let frame_len = 24 + page_size;
+    let mut off = 32usize;
+    while off + frame_len <= wal.len() {
+        let page_no =
+            u32::from_be_bytes([wal[off], wal[off + 1], wal[off + 2], wal[off + 3]]) as usize;
+        let commit_pages =
+            u32::from_be_bytes([wal[off + 4], wal[off + 5], wal[off + 6], wal[off + 7]]) as usize;
+        if page_no == 0 {
+            break;
+        }
+        let start = (page_no - 1) * page_size;
+        if db.len() < start + page_size {
+            db.resize(start + page_size, 0);
+        }
+        db[start..start + page_size].copy_from_slice(&wal[off + 24..off + frame_len]);
+        if commit_pages > 0 {
+            db.truncate(commit_pages * page_size);
+        }
+        off += frame_len;
+    }
+    db
 }
 
 pub fn parse_sqlite_table(data: &[u8], table: &str) -> Result<Vec<Row>, String> {
@@ -699,6 +798,25 @@ mod tests {
         let rows = parse_sqlite_table(firefox, "moz_cookies").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get("value").unwrap(), "fixture-firefox-session");
+    }
+
+    #[test]
+    fn wal_replay_applies_latest_pages() {
+        // Synthetic WAL: page_size 512, frame replaces page 1,
+        // commit size 1 page. Torn trailing frame ignored.
+        let mut wal = vec![0u8; 32];
+        wal[8..12].copy_from_slice(&512u32.to_be_bytes());
+        let mut frame = vec![0u8; 24 + 512];
+        frame[0..4].copy_from_slice(&1u32.to_be_bytes());
+        frame[4..8].copy_from_slice(&1u32.to_be_bytes());
+        frame[24] = 0xAB;
+        wal.extend_from_slice(&frame);
+        wal.extend_from_slice(&[1, 2, 3]); // torn
+        let db = apply_wal(vec![0u8; 1024], &wal);
+        assert_eq!(db.len(), 512);
+        assert_eq!(db[0], 0xAB);
+        // Garbage WAL leaves DB untouched.
+        assert_eq!(apply_wal(vec![9u8; 10], b"junk"), vec![9u8; 10]);
     }
 
     #[test]

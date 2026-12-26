@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn qr_error_code_7_is_rate_limited_not_fatal() {
-        // Proven 2026-12-26 first-poll response from a datacenter IP.
+        // Proven 2026-12-26 first-poll response (server AND laptop).
         let json = serde_json::json!({
             "message": "error",
             "data": {"error_code": 7,
@@ -571,6 +571,46 @@ mod tests {
         let err = parse_qrcode_response(&json).unwrap_err();
         assert!(!err.contains("super-secret-value"));
         assert!(!format!("{:?}", session.username).contains("super-secret"));
+    }
+
+    #[test]
+    fn qr_request_shape_matches_reference_interface() {
+        // Regression 2026-12-26: error_code 7 even from residential
+        // IP. Bare paths: only next+aid (+token on check), no SDK
+        // params.
+        assert_eq!(
+            qr_get_qrcode_path(),
+            "/passport/web/get_qrcode/?next=https%3A%2F%2Fwww.tiktok.com&aid=1459"
+        );
+        assert_eq!(
+            qr_check_path("tok fixture"),
+            "/passport/web/check_qrconnect/?next=https%3A%2F%2Fwww.tiktok.com&token=tok+fixture&aid=1459"
+        );
+        for path in [qr_get_qrcode_path(), &qr_check_path("t")] {
+            assert!(!path.contains("account_sdk_source"));
+            assert!(!path.contains("sdk_version"));
+            assert!(!path.contains("language="));
+        }
+        // Check headers: ONLY ttwid+passport_csrf_token cookies in
+        // order + CSRF header; no Referer/Origin/other cookies.
+        let mut session = Session::default();
+        for (k, v) in [
+            ("msToken", "m"), ("tt_csrf_token", "t"),
+            ("passport_csrf_token", "csrf-fixture"),
+            ("ttwid", "ttwid-fixture"), ("sessionid", "s"),
+        ] {
+            session.cookies.insert(k.into(), v.into());
+        }
+        let headers = qr_check_headers(&session);
+        assert_eq!(
+            headers,
+            vec![
+                ("Cookie".to_string(),
+                 "ttwid=ttwid-fixture; passport_csrf_token=csrf-fixture".to_string()),
+                ("x-tt-passport-csrf-token".to_string(), "csrf-fixture".to_string()),
+            ]
+        );
+        assert_eq!(QR_POLL_MS, 700);
     }
 
     #[test]
@@ -1172,7 +1212,7 @@ pub struct QrLogin {
     pub session: Session,
     pub created: std::time::Instant,
     /// True when the platform never issued passport_csrf_token
-    /// (proven on datacenter IPs 2026-12-26): phone confirm is then
+    /// (proven 2026-12-26): phone confirm is then
     /// refused ("Couldn't log in"), UI must warn honestly.
     pub csrf_missing: bool,
     pub consecutive_errors: u32,
@@ -1241,42 +1281,81 @@ pub fn parse_qrcode_response(json: &serde_json::Value) -> Result<(String, String
     Ok((token, qr_url))
 }
 
-fn qr_headers(session: &Session) -> Vec<(String, String)> {
-    let mut headers = vec![
-        ("Cookie".into(), session.cookie_header()),
-        (
-            "Referer".into(),
-            "https://www.tiktok.com/login/qrcode".into(),
-        ),
-        ("Origin".into(), "https://www.tiktok.com".into()),
-    ];
+/// Reference QR interface (interface facts only, own code; proven
+/// necessary 2026-12-26 when error_code 7 also occurred from a
+/// residential laptop IP): bare POST get_qrcode with ONLY
+/// next+aid=1459, passport_csrf_token from its Set-Cookie, ttwid
+/// from /login/qrcode afterwards, then check_qrconnect on web-va
+/// carrying ONLY ttwid+passport_csrf_token cookies plus the
+/// x-tt-passport-csrf-token header. Extra SDK params, all-cookie
+/// headers, Referer/Origin, seed-first order, and a www fallback
+/// poll were our deviations and triggered error_code 7
+/// ("Maximum number of attempts reached") from the first poll.
+pub fn qr_get_qrcode_path() -> &'static str {
+    "/passport/web/get_qrcode/?next=https%3A%2F%2Fwww.tiktok.com&aid=1459"
+}
+
+pub fn qr_check_path(token: &str) -> String {
+    format!(
+        "/passport/web/check_qrconnect/?next=https%3A%2F%2Fwww.tiktok.com&token={}&aid=1459",
+        url_encode(token)
+    )
+}
+
+/// Check-poll headers: cookie-only (ttwid + passport_csrf_token,
+/// in that order) + CSRF header. No Referer/Origin, no other
+/// cookies (msToken/tt_csrf_token/etc. must not be sent).
+pub fn qr_check_headers(session: &Session) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for name in ["ttwid", "passport_csrf_token"] {
+        if let Some(v) = session.cookies.get(name) {
+            pairs.push(format!("{name}={v}"));
+        }
+    }
+    let mut headers = Vec::new();
+    if !pairs.is_empty() {
+        headers.push(("Cookie".into(), pairs.join("; ")));
+    }
     if let Some(csrf) = session.cookies.get("passport_csrf_token") {
         headers.push(("x-tt-passport-csrf-token".into(), csrf.clone()));
     }
     headers
 }
 
-/// Start QR login the way the web login page does (open-source
-/// references, e.g. Hexer-7/Tiktok-export-sessionid-from-url):
-/// seed `ttwid` from /login/qrcode, then POST get_qrcode with
-/// next+aid=1459; passport_csrf_token arrives as a Set-Cookie.
+/// Reference poll cadence.
+pub const QR_POLL_MS: u64 = 700;
+
+/// Start QR login in reference order: bare POST get_qrcode first
+/// (passport_csrf_token arrives as Set-Cookie), then GET
+/// /login/qrcode to obtain ttwid. Only ttwid is taken from the
+/// second response so it cannot clobber the passport CSRF token.
 pub fn qr_login_start() -> Result<QrLogin, String> {
     let mut session = Session::default();
-    if let Ok(resp) = https_request("GET", "www.tiktok.com", "/login/qrcode", &[], None) {
-        absorb_set_cookies(&mut session, &resp);
-    }
-    let path = "/passport/web/get_qrcode/?next=https%3A%2F%2Fwww.tiktok.com&aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en";
-    let mut headers = qr_headers(&session);
-    headers.push((
-        "Content-Type".into(),
-        "application/x-www-form-urlencoded".into(),
-    ));
-    let resp = https_request("POST", "www.tiktok.com", path, &headers, Some(b""))?;
+    let headers = vec![(
+        "Content-Type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )];
+    let resp = https_request("POST", "www.tiktok.com", qr_get_qrcode_path(), &headers, Some(b""))?;
     absorb_set_cookies(&mut session, &resp);
     let json = resp.json().map_err(|e| {
         format!("QR login tidak tersedia ({e}). Pakai Login Otomatis dari Browser di bawah.")
     })?;
     let (token, qr_url) = parse_qrcode_response(&json)?;
+    if !session.cookies.contains_key("ttwid") {
+        if let Ok(resp) = https_request("GET", "www.tiktok.com", "/login/qrcode", &[], None) {
+            for sc in &resp.set_cookies {
+                if let Some(pair) = sc.split(';').next() {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k.trim() == "ttwid" && !v.trim().is_empty() {
+                            session
+                                .cookies
+                                .insert("ttwid".into(), v.trim().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let csrf_missing = !session.cookies.contains_key("passport_csrf_token");
     Ok(QrLogin {
         token,
@@ -1301,14 +1380,11 @@ pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
     if qr.created.elapsed().as_secs() >= QR_TTL_SECS {
         return Ok(QrPoll::Expired);
     }
-    let path = format!(
-        "/passport/web/check_qrconnect/?next=https%3A%2F%2Fwww.tiktok.com&token={}&aid=1459&account_sdk_source=web&sdk_version=2.1.8&language=en",
-        url_encode(&qr.token)
-    );
-    let headers = qr_headers(&qr.session);
-    let resp = match https_request("GET", "web-va.tiktok.com", &path, &headers, None)
-        .or_else(|_| https_request("GET", "www.tiktok.com", &path, &headers, None))
-    {
+    let path = qr_check_path(&qr.token);
+    let headers = qr_check_headers(&qr.session);
+    // web-va only: a www fallback doubles poll attempts and was
+    // part of the error_code 7 trigger. Never fall back.
+    let resp = match https_request("GET", "web-va.tiktok.com", &path, &headers, None) {
         Ok(r) => r,
         Err(e) => {
             // Transient network/platform error: keep polling (QR

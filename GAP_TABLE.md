@@ -165,3 +165,24 @@ explicitly accepted by Ximena as permanent.
   verified room/finish endpoint (only finish_abnormal documented,
   params unverified) — stop notice now says LIVE ends shortly after
   push stops, not instantly.
+
+## 1.0.10 login fixes (2026-12-26, laptop evidence)
+- QR error_code 7 reproduced on residential laptop IP (Bandung):
+  earlier datacenter-only diagnosis incomplete. Root cause was our
+  request shape: seed-first order, extra SDK params, all-cookie
+  header + Referer/Origin, www fallback poll doubling attempts,
+  1.5s cadence. Fixed to reference interface: bare get_qrcode
+  (next+aid only), passport_csrf_token from Set-Cookie, ttwid from
+  /login/qrcode after, check on web-va cookie-only
+  (ttwid+passport_csrf_token) + x-tt-passport-csrf-token, 0.7s
+  poll, no fallback. Regression test
+  qr_request_shape_matches_reference_interface. QR confirm STILL
+  unproven until her laptop scan succeeds.
+- Login Otomatis not detecting logged-in Brave: cookie DB copy
+  ignored the -wal sidecar (fresh login lives there while Brave
+  open), v20 session cookies and per-profile errors were swallowed
+  into silent waiting. Fixed: WAL replay, Brave Beta/Nightly
+  roots, exact host match, v20-session honest error, per-profile
+  status lines in Sign In. Regression test
+  wal_replay_applies_latest_pages. Import STILL unproven on her
+  laptop until she retries.

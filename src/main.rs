@@ -3130,7 +3130,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.9");
+                    ui.heading("AdiStudio 1.0.10");
                     ui.label(self.tr2("Lightweight native Rust live studio for Windows.", "Studio LIVE Rust native ringan untuk Windows."));
                     ui.label(self.tr2("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.", "Scene, capture layar/jendela/kamera, mixer audio, rekaman MP4 dan streaming RTMP/RTMPS dengan Server URL dan stream key milikmu."));
                     ui.add_space(6.0);
@@ -4622,7 +4622,7 @@ impl AdiStudio {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(1500));
+                    std::thread::sleep(Duration::from_millis(platform::QR_POLL_MS));
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
@@ -4647,7 +4647,7 @@ impl AdiStudio {
                             let _ = tx.send(QrEvent::Status(format!(
                                 "Platform membatasi percobaan QR ({desc}). Menunggu dan mencoba lagi otomatis; atau pakai Login Otomatis dari Browser."
                             )));
-                            // Backoff beyond the normal 1.5s cadence.
+                            // Backoff beyond the normal 0.7s cadence.
                             std::thread::sleep(Duration::from_millis(3500));
                         }
                         Ok(platform::QrPoll::Waiting(_)) => {}
@@ -4674,17 +4674,17 @@ impl AdiStudio {
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                match browser_login::import_from_any_browser() {
-                    Ok(Some((browser, session))) => {
+                match browser_login::scan_browsers() {
+                    (Some((browser, session)), _report) => {
                         let _ = tx.send(AutoEvent::Found(browser, session));
                         return;
                     }
-                    Ok(None) => {
+                    (None, report) => {
                         if !wait_for_browser_login {
-                            let _ = tx.send(AutoEvent::Error(
-                                "Belum ada akun TikTok yang login di browser. Ketuk tombol di bawah: AdiStudio membuka tiktok.com/login, kamu login di sana, sisanya otomatis."
-                                    .into(),
-                            ));
+                            let _ = tx.send(AutoEvent::Error(format!(
+                                "Belum ada akun TikTok yang login di browser. Hasil cek: {}. Ketuk tombol di bawah: AdiStudio membuka tiktok.com/login, kamu login di sana, sisanya otomatis.",
+                                report.join("; ")
+                            )));
                             return;
                         }
                         if Instant::now() > deadline {
@@ -4693,20 +4693,10 @@ impl AdiStudio {
                             ));
                             return;
                         }
-                        let _ = tx.send(AutoEvent::Status(
-                            "Menunggu kamu selesai login di browser... otomatis terdeteksi, tidak perlu copy-paste apa pun."
-                                .into(),
-                        ));
-                    }
-                    Err(e) => {
-                        if !wait_for_browser_login {
-                            let _ = tx.send(AutoEvent::Error(e));
-                            return;
-                        }
-                        if Instant::now() > deadline {
-                            let _ = tx.send(AutoEvent::Error(e));
-                            return;
-                        }
+                        let _ = tx.send(AutoEvent::Status(format!(
+                            "Menunggu kamu selesai login di browser... otomatis terdeteksi. Hasil cek terakhir: {}",
+                            report.join("; ")
+                        )));
                     }
                 }
                 std::thread::sleep(Duration::from_secs(3));
@@ -6730,7 +6720,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.", "Ctrl+1-9 ganti scene, Ctrl+0 reset skala UI.")).size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.9");
+                        ui.heading("AdiStudio 1.0.10");
                         ui.label(self.tr2("Native Rust live studio. Not affiliated with TikTok or ByteDance.", "Studio LIVE Rust native. Tidak berafiliasi dengan TikTok atau ByteDance."));
                         ui.add_space(6.0);
                         if ui.button(self.tr2("Run Hardware Probe", "Jalankan Cek Hardware")).clicked() {

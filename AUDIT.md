@@ -906,3 +906,24 @@ report from her laptop. Bar 100% NOT reached; do not claim/notify
 - Bar 100% NOT reached, not claimed. Hardware/account proof pending:
   iPhone USB on her device, QR/automatic login, real LIVE/chat,
   Self-Test report.
+
+## 1.0.10 login fixes (2026-12-26)
+- Laptop evidence 07:54 WIB: QR scan recognized (Review login
+  request, Bandung) but check_qrconnect error_code 7 from first
+  poll on residential IP; 07:57 WIB Login Otomatis waited forever
+  while Brave was logged in. Both root-caused in our code, not
+  her network/account.
+- QR: request shape matched to reference interface facts (bare
+  get_qrcode next+aid=1459, passport_csrf_token Set-Cookie, ttwid
+  after, web-va cookie-only check + CSRF header, 0.7s, no www
+  fallback). Own code, no copying.
+- Browser import: WAL sidecar replay, Brave Beta/Nightly, exact
+  .tiktok.com host match, v20 session honest error, per-profile
+  scan report surfaced in UI instead of silent waiting.
+- Tests: cargo test 93 passed, 0 failed, 4 ignored.
+- MSVC static-CRT AdiStudio.exe 33,512,448 B PE32+ GUI x64, no
+  VCRUNTIME/MSVCP/api-ms-win-crt strings. Installer
+  app/AdiStudio-Setup.exe 18,635,692 B, SHA256
+  9265cc67f606426119cb54a07e89084b3af75dc83b7a2c3758ff0b03ceb4030d.
+  Not pushed/published by this agent; parent handles GitHub.
+  QR + automatic login remain unproven until her laptop retry.
