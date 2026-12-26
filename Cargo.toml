@@ -1,6 +1,6 @@
 [package]
 name = "adistudio"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "AdiStudio - lightweight native Rust live studio for Windows"
@@ -30,6 +30,12 @@ aes-gcm = "0.11"
 base64 = "0.22"
 tract = { version = "=0.23.12", default-features = false, features = ["onnx"] }
 soundkit-aac = { version = "0.14", default-features = false, features = ["owned-lc"] }
+# iPhone USB CoreDevice display stream (MIT, pinned: breaking changes
+# every point release until 0.2.0). ring backend matches rustls above.
+idevice = { version = "=0.1.68", default-features = false, features = ["usbmuxd", "core_device_proxy", "tunnel_tcp_stack", "display_stream", "pair", "ring"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+futures = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2"

@@ -1,36 +1,29 @@
-AdiStudio 1.0.7 — native Rust live studio for Windows (no Electron/WebView)
+AdiStudio 1.0.9 — native Rust live studio for Windows (no Electron/WebView)
 
-Exactness phase vs the reference workspace (clean-room):
-- Top quick bar: Camera & Devices, Audio, LIVE Widgets, Remote,
-  Extension Hub, Tutorial, Docs.
-- Extension Hub dialog with real component status (bundled scrcpy,
-  cameras/capture cards, Face AR model, browser engine, plugins,
-  AirPlay receiver + Bonjour, virtual camera). Nothing downloads
-  silently, no restart needed.
-- Camera & Devices dialog + five separate phone popups: Android
-  USB, Android Wi-Fi, Direct USB Webcam (Android 14+, lens /
-  rotation / phone mic), iPhone USB (honest proprietary limit +
-  Mobile Cast RTMP alternative), iPhone AirPlay (Bonjour check +
-  Disconnect).
-- Live Feed: All/Chat/Gifts/Activity filter, header viewer/like/
-  gift counts, "Say something..." chat input, Live Feed Settings
-  with per-event alert sounds, custom CSS, TTS blocked users,
-  pop-out pin/opacity/click-through/pinned join bar.
-- LIVE Diagnostics: 20 recent samples + 360 minute snapshots in
-  Self-Test, included in the exported report; CPU/GPU shown as "-"
-  when unread, never fake 0%.
+Exactness phase 3:
+- iPhone USB capture wired end-to-end (CoreDevice displayservice via
+  idevice, MIT pure Rust): usbmux discovery, Trust pairing guidance,
+  iOS 17.4+ + Developer Mode checks with exact fix steps, RTP/HEVC
+  depacketize, Media Foundation HEVC decode into the source pipeline,
+  Connect/Disconnect + live status in the iPhone USB popup. Honest
+  errors at every step; iPhone audio packets are counted, not decoded
+  yet (codec unconfirmed on device). Needs proof on a real
+  iPhone+laptop — not claimed hardware-proven.
+- Compact, neat UI: tighter spacing/padding everywhere, aligned docks,
+  consistent control heights, Scenes template buttons no longer
+  truncated.
+- Subtle modern animation: hover/press transitions, host notices
+  slide+fade, smooth meters. Restrained, no heavy repaint, low-spec
+  friendly.
+- Settings labels fully bilingual ID/EN (hotkey names included).
+- Real-account test fixes: live room resolve (data.user.roomId),
+  QR rate-limit (error_code 7) no longer kills QR login — it waits
+  with the platform message and backoff; honest warning when the
+  network gets no QR token (use Login Otomatis dari Browser, the
+  main path); Live Feed error now shows HTTP status + body size;
+  stopping stream honestly notes LIVE ends shortly after, not
+  instantly (no verified finish endpoint).
 
-Honest limits:
-- Unofficial client: account restriction risk is real; your own
-  account only, session stays local (DPAPI), never sent to third
-  parties. Boost purchase / Viewer Wishes gift bar / multi-guest
-  invite stay on official surfaces (no lawful native endpoint);
-  iPhone USB mirroring is proprietary; AirPlay receivers are GPL
-  and only launched if you installed one yourself.
-- Real QR scan, automatic browser login, LIVE chat/gifts, phone
-  cast, capture/camera/audio and RAM/CPU must be verified on your
-  laptop/account (Tools > Self-Test). 100% exact-match is not
-  claimed yet.
-
-Installer: AdiStudio-Setup.exe, 18,175,572 bytes,
-SHA256 5b9e04e97a6a509cd854554ea8fffd7be29da2dfb51df6e1e9b0b330d80dba2c
+Honest limits: unofficial client, own account only,
+account-restriction risk; QR confirm and iPhone USB still need proof
+on your laptop/iPhone; 100% exact-match not claimed yet.

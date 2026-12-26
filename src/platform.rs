@@ -514,6 +514,52 @@ mod tests {
     }
 
     #[test]
+    fn room_response_user_room_id_and_string_status() {
+        // Proven live shape 2026-12-26: roomId only at data.user.roomId.
+        let json = serde_json::json!({"data": {
+            "liveRoom": {"status": 2},
+            "user": {"roomId": "7300000000000000001"}
+        }, "message": "success"});
+        assert_eq!(
+            parse_room_response(&json, "someone").unwrap(),
+            "7300000000000000001"
+        );
+        // Status as string, ended room.
+        let json = serde_json::json!({"data": {
+            "liveRoom": {"status": "4", "roomId": "123"},
+            "user": {"roomId": "123"}
+        }});
+        assert!(parse_room_response(&json, "someone")
+            .unwrap_err()
+            .contains("not LIVE"));
+        // String status live still resolves.
+        let json = serde_json::json!({"data": {
+            "liveRoom": {"status": "2"},
+            "user": {"roomId": "456"}
+        }});
+        assert_eq!(parse_room_response(&json, "someone").unwrap(), "456");
+    }
+
+    #[test]
+    fn qr_error_code_7_is_rate_limited_not_fatal() {
+        // Proven 2026-12-26 first-poll response from a datacenter IP.
+        let json = serde_json::json!({
+            "message": "error",
+            "data": {"error_code": 7,
+                     "description": "Maximum number of attempts reached. Try again later."}
+        });
+        assert_eq!(
+            parse_qr_status(&json),
+            QrStatus::RateLimited(
+                "Maximum number of attempts reached. Try again later.".into()
+            )
+        );
+        // error_code as string also handled.
+        let json = serde_json::json!({"data": {"error_code": "7"}});
+        assert!(matches!(parse_qr_status(&json), QrStatus::RateLimited(_)));
+    }
+
+    #[test]
     fn session_values_never_in_qr_errors() {
         // Redaction: error strings built from platform JSON must not
         // echo cookie/session material we hold.
@@ -732,14 +778,29 @@ pub fn resolve_room_id(session: &Session, username: &str) -> Result<String, Stri
     );
     let resp = https_request("GET", "www.tiktok.com", &path, &auth_headers(session), None)?;
     let json = resp.json()?;
+    parse_room_response(&json, user)
+}
+
+/// Parse api-live/user/room response. Proven live shape 2026-12-26:
+/// liveRoom.status=2 and roomId ONLY at data.user.roomId; status may
+/// arrive as a string ("2"/"4").
+pub fn parse_room_response(json: &serde_json::Value, user: &str) -> Result<String, String> {
     let data = &json["data"];
     let room_id = data["liveRoom"]["roomId"]
         .as_str()
         .or_else(|| data["roomId"].as_str())
         .or_else(|| data["liveRoom"]["id"].as_str())
+        .or_else(|| data["user"]["roomId"].as_str())
         .unwrap_or("")
         .to_owned();
-    let status = data["liveRoom"]["status"].as_i64().unwrap_or(0);
+    let status = data["liveRoom"]["status"]
+        .as_i64()
+        .or_else(|| {
+            data["liveRoom"]["status"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+        })
+        .unwrap_or(0);
     if room_id.is_empty() || room_id == "0" {
         return Err(format!(
             "No live room for @{user} yet. Start LIVE first (Manage Broadcast), then connect Live Feed. Platform said: {}",
@@ -789,10 +850,14 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), St
         }
     }
     if ws_url.is_empty() {
-        return Err(
-            "Platform did not return a live event websocket (protocol may have changed or account is not eligible). No fake chat is shown."
-                .into(),
-        );
+        // Proven 2026-12-26: unsigned im/fetch can return HTTP 200
+        // with a 0-byte body. Include status+size for Self-Test
+        // diagnosis; never fake chat.
+        return Err(format!(
+            "Platform did not return a live event websocket (HTTP {}, {} bytes; signing/session may be required). No fake chat is shown.",
+            resp.status,
+            resp.body.len()
+        ));
     }
     Ok((ws_url, internal_ext))
 }
@@ -1106,23 +1171,43 @@ pub struct QrLogin {
     pub qr_url: String,
     pub session: Session,
     pub created: std::time::Instant,
+    /// True when the platform never issued passport_csrf_token
+    /// (proven on datacenter IPs 2026-12-26): phone confirm is then
+    /// refused ("Couldn't log in"), UI must warn honestly.
+    pub csrf_missing: bool,
+    pub consecutive_errors: u32,
 }
 
 /// QR codes live ~60s on the web login page; refresh before that.
 pub const QR_TTL_SECS: u64 = 55;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QrStatus {
     New,
     Scanned,
     Confirmed,
     Expired,
     Unknown,
+    /// Platform rate-limit/risk refusal (error_code 7, proven
+    /// 2026-12-26): transient, polling must continue with the
+    /// platform description shown, never kill the login thread.
+    RateLimited(String),
 }
 
 /// Parse check_qrconnect status. Platform values seen in open-source
 /// references: new / scanned / confirmed / expired (success alias).
 pub fn parse_qr_status(json: &serde_json::Value) -> QrStatus {
+    let error_code = json["data"]["error_code"]
+        .as_i64()
+        .or_else(|| json["data"]["error_code"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
+    if error_code == 7 {
+        let desc = json["data"]["description"]
+            .as_str()
+            .unwrap_or("Maximum number of attempts reached. Try again later.")
+            .to_owned();
+        return QrStatus::RateLimited(desc);
+    }
     match json["data"]["status"].as_str().unwrap_or("") {
         "new" | "waiting" | "pending" => QrStatus::New,
         "scanned" => QrStatus::Scanned,
@@ -1192,11 +1277,14 @@ pub fn qr_login_start() -> Result<QrLogin, String> {
         format!("QR login tidak tersedia ({e}). Pakai Login Otomatis dari Browser di bawah.")
     })?;
     let (token, qr_url) = parse_qrcode_response(&json)?;
+    let csrf_missing = !session.cookies.contains_key("passport_csrf_token");
     Ok(QrLogin {
         token,
         qr_url,
         session,
         created: std::time::Instant::now(),
+        csrf_missing,
+        consecutive_errors: 0,
     })
 }
 
@@ -1218,10 +1306,43 @@ pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
         url_encode(&qr.token)
     );
     let headers = qr_headers(&qr.session);
-    let resp = https_request("GET", "web-va.tiktok.com", &path, &headers, None)
-        .or_else(|_| https_request("GET", "www.tiktok.com", &path, &headers, None))?;
+    let resp = match https_request("GET", "web-va.tiktok.com", &path, &headers, None)
+        .or_else(|_| https_request("GET", "www.tiktok.com", &path, &headers, None))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // Transient network/platform error: keep polling (QR
+            // auto-refresh continues); only fail after 20 in a row.
+            qr.consecutive_errors += 1;
+            if qr.consecutive_errors >= 20 {
+                return Err(format!(
+                    "QR poll gagal terus ({e}). Pakai Login Otomatis dari Browser."
+                ));
+            }
+            return Ok(QrPoll::Waiting(QrStatus::RateLimited(format!(
+                "Menunggu platform... ({e})"
+            ))));
+        }
+    };
     absorb_set_cookies(&mut qr.session, &resp);
-    let json = resp.json()?;
+    if qr.session.cookies.contains_key("passport_csrf_token") {
+        qr.csrf_missing = false;
+    }
+    let json = match resp.json() {
+        Ok(j) => j,
+        Err(e) => {
+            qr.consecutive_errors += 1;
+            if qr.consecutive_errors >= 20 {
+                return Err(format!(
+                    "QR poll gagal terus ({e}). Pakai Login Otomatis dari Browser."
+                ));
+            }
+            return Ok(QrPoll::Waiting(QrStatus::RateLimited(
+                "Menunggu platform...".into(),
+            )));
+        }
+    };
+    qr.consecutive_errors = 0;
     match parse_qr_status(&json) {
         QrStatus::Confirmed => {
             let mut session = qr.session.clone();
@@ -1235,16 +1356,10 @@ pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
             Ok(QrPoll::Confirmed(session))
         }
         QrStatus::Expired => Ok(QrPoll::Expired),
-        QrStatus::Unknown => {
-            let msg = json["message"].as_str().unwrap_or("");
-            if msg.is_empty() {
-                Ok(QrPoll::Waiting(QrStatus::New))
-            } else {
-                Err(format!(
-                    "Platform: {msg}. Kalau terus gagal, pakai Login Otomatis dari Browser."
-                ))
-            }
-        }
+        // error_code 7 rate-limit and any other transient unknown:
+        // keep waiting, QR auto-refresh continues. This was the
+        // "QR gagal mulu" failure mode (thread died on first poll).
+        QrStatus::Unknown => Ok(QrPoll::Waiting(QrStatus::New)),
         status => Ok(QrPoll::Waiting(status)),
     }
 }

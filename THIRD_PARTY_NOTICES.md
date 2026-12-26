@@ -114,3 +114,22 @@ Unlicense / Unicode). No GPL code is included.
   cookie values locally for Login Otomatis dari Browser.
 - QR login flow facts (endpoint/field names) observed from public
   open-source references; no code copied.
+
+## 1.0.9 additions
+
+- **idevice** =0.1.68 (Jackson Coxson, MIT): pure-Rust iOS services
+  client used for iPhone USB CoreDevice display stream (usbmux,
+  pairing, tunnel, RSD, displayservice, RTP/HEVC depacketizer).
+  Copyright (c) Jackson Coxson. Permission is hereby granted, free
+  of charge, to any person obtaining a copy of this software and
+  associated documentation files, to deal in the Software without
+  restriction, including without limitation the rights to use,
+  copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, subject to including this notice.
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+- **tokio** (MIT), **uuid** (MIT OR Apache-2.0), **futures**
+  (MIT OR Apache-2.0), **jktcp** (MIT), **plist** (MIT) and their
+  transitive dependencies (all MIT/Apache-2.0/BSD/ISC/Zlib/CC0/
+  Unicode; audited 2026-12-26, no copyleft-required packages).
+- Apple Mobile Device Service / Apple Devices is user-installed
+  Apple software; AdiStudio does not bundle Apple binaries.

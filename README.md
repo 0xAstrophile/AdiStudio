@@ -41,14 +41,21 @@ with the system Microsoft Edge in an isolated module (see below).
   AirPlay receiver/Bonjour, virtual camera); Camera & Devices lists
   cameras/capture cards and opens five separate phone popups:
   Android USB, Android Wi-Fi, Direct USB Webcam (Android 14+,
-  lens/rotation/phone mic), iPhone USB (usbmux service preflight check +
-  CoreDevice guidance, Mobile Cast RTMP alternative), iPhone AirPlay (Bonjour check +
+  lens/rotation/phone mic), iPhone USB (CoreDevice capture, iOS 17.4+,
+  Developer Mode, Trust pairing, HEVC decode; Mobile Cast RTMP
+  alternative), iPhone AirPlay (Bonjour check +
   Disconnect). LIVE Diagnostics keeps 20 recent samples + 360
   minute snapshots (CPU/GPU shown as "-" when unread, never fake
   0%) and includes them in the Self-Test report export.
 - **Exactness (1.0.8)** — menu bar File/Edit/View/Docks/Tools/Help,
   detached Studio Preview window (Program/Preview, F11 fullscreen),
   floating top-right host notices, bilingual ID/EN dialog bodies.
+- **Compact + motion (1.0.9)** — tighter, aligned, neat UI at
+  reference density; subtle hover/press transitions and slide/fade
+  host notices, restrained and low-spec friendly. Settings labels
+  fully bilingual. QR login survives platform rate-limiting
+  (error_code 7) with honest status; Login Otomatis dari Browser
+  remains the main sign-in path.
 - **Sign In / Account / Manage Broadcast / Boost** — Login Otomatis
   dari Browser (imports your own TikTok session from your own
   Edge/Chrome/Brave/Firefox profile on this PC after explicit

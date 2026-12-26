@@ -869,3 +869,40 @@ report from her laptop. Bar 100% NOT reached; do not claim/notify
 - Bar 100% NOT reached. Still different: Boost purchase, Wishes gift
   bar, multi-guest invite, signing, iPhone USB capture wiring,
   AirPlay receiver not bundled. Unproven: all laptop/account items.
+
+## 1.0.9 exactness phase 3 (2026-12-26)
+- iPhone USB capture wired: idevice =0.1.68 (MIT, ring backend,
+  features usbmuxd/core_device_proxy/tunnel_tcp_stack/display_stream/
+  pair) in dedicated tokio thread; usbmux discovery, Trust pairing
+  (pair_once states), iOS >=17.4 gate, Developer Mode error mapping,
+  RSD displayservice check, audio+video offers (same session id),
+  RTP/HEVC depacketize to Annex-B, MF HEVC decode (NV12 -> RGBA) into
+  source pipeline, frame-ACK/RCTL/liveness/PLI-FIR, Connect/Disconnect
+  + live status in popup. Audio packets counted, not decoded (codec
+  unconfirmed). Spike build-proven Linux + MSVC; conventions
+  clientSupportedFeatures=140/display_id=1/RTCP dest port/CallInfo
+  values unproven on device. Needs her iPhone+laptop.
+- Compact/neat UI: spacing/padding tightened globally, docks aligned,
+  22px control rows, Scenes template truncation fixed.
+- Animation: egui transitions 0.12s, host notice slide+fade, VU
+  smoothing; no heavy repaint. Dialog fade not implemented (egui
+  Window limit), stated honestly.
+- Settings bilingual completion: 72 strings incl. hotkey names.
+  Remaining EN: About probe rows, resolution warning.
+- Account-test fixes: data.user.roomId + string status; QR
+  error_code 7 RateLimited waiting + backoff, thread survives;
+  missing passport_csrf_token warning, Login Otomatis main path;
+  im/fetch HTTP status+body size in error; end-LIVE documented (no
+  verified room/finish; stop notice honest).
+- Tests: cargo test 91 passed, 0 failed, 4 ignored (incl. iphone,
+  room-response, QR rate-limit regressions). MSVC static-CRT release
+  AdiStudio.exe 33,502,720 B PE32+ GUI x64, no VCRUNTIME/MSVCP/
+  api-ms-win-crt strings. Installer app/AdiStudio-Setup.exe
+  18,632,087 B, SHA256
+  6b721ea091b9209d782f14ac66a474190d4dff412e14ecc85bfd3d82e6d2e069.
+- Screenshots screenshots/main-109.png, main-109-compact.png,
+  iphone-usb-109.png inspected: compact, aligned, no truncation/
+  overlap/tofu. Animation feel not provable in screenshots.
+- Bar 100% NOT reached, not claimed. Hardware/account proof pending:
+  iPhone USB on her device, QR/automatic login, real LIVE/chat,
+  Self-Test report.

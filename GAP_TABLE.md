@@ -53,7 +53,7 @@ Ximena's laptop/account can prove it. A row can be e.g.
 | 14 | Phone popup Android USB | Button in Extras (scrcpy) | close (1.0.7) separate popup |
 | 15 | Phone popup Android Wi-Fi | Button + IP field in Extras | close (1.0.7) separate popup |
 | 16 | Phone popup Direct USB Webcam Android 14+ | Not present (scrcpy mirror only) | close (1.0.7 implemented, laptop-unproven where hardware/account) (scrcpy --video-source=camera) |
-| 17 | Phone popup Cast iPhone USB | Popup + usbmux preflight check (127.0.0.1:27015) + CoreDevice guidance; HEVC capture wiring pending device proof (idevice MIT path, RESEARCH_108) | different (closable; preflight 1.0.8) |
+| 17 | Phone popup Cast iPhone USB | 1.0.9: full CoreDevice capture wired (idevice MIT): usbmux discovery, Trust pairing, iOS 17.4+ gate, Developer Mode check, displayservice RTP/HEVC depacketize, MF HEVC decode to source pipeline, Connect/Disconnect/status in popup; audio packets counted not decoded (codec unconfirmed). Build/test-proven only — needs real iPhone+laptop proof | close (implemented 1.0.9, hardware-unproven) |
 | 18 | Phone popup Cast iPhone AirPlay + Bonjour check + Disconnect | Launch user-installed receiver only; no Bonjour check, no disconnect | close (1.0.7) |
 | 19 | Soundboard 12 pads + custom | 12 synthesized pads + custom files | exact |
 | 20 | ReaStream DAW | Native UDP 58710 receiver + official VST host, in Settings>Audio | close + unproven (real DAW) |
@@ -110,7 +110,7 @@ Ximena's laptop/account can prove it. A row can be e.g.
 | Encoder HW H.264/HEVC NVENC/AMF/QSV, 12-16 Mbps @1080p60 suggestion | MF HW path compile+probe, OpenH264 fallback; realtime 1080p60 unproven | close + unproven |
 | Record MP4/MKV/FLV, replay buffer, virtual camera | Same; virtual camera MF Win11 own | exact + unproven |
 | Android USB/Wi-Fi + phone camera lens/rotation/mic, scrcpy bundled | scrcpy v5.2 bundled, mirror launch; lens/rotation/mic options missing | close (1.0.7) webcam popup options |
-| iPhone AirPlay + Bonjour, iPhone USB | AirPlay launcher+Bonjour; USB preflight + CoreDevice (iOS 17.4+) path identified, capture unproven | different |
+| iPhone AirPlay + Bonjour, iPhone USB | AirPlay launcher+Bonjour; USB CoreDevice capture wired 1.0.9 (see row 17), hardware-unproven | close |
 | Add Source shortcuts Android/iPhone direct | Generic Mobile Cast row only | close (1.0.7 implemented, laptop-unproven where hardware/account) Camera & Devices entry points |
 
 ## Logic / defaults / data
@@ -140,3 +140,28 @@ Evidence path: Tools > Self-Test report + exact error messages.
 Bar 100% is NOT reached and must not be claimed until the unproven
 rows pass on her laptop/account and the different rows close or are
 explicitly accepted by Ximena as permanent.
+
+
+## 1.0.9 phase-3 additions (2026-12-26)
+
+- Compact/neat UI pass: tighter global spacing/padding, aligned dock
+  heights, consistent 22px control rows, Scenes template buttons
+  full-width stacked (truncation fixed, screenshot-verified).
+- Subtle modern animation: egui hover/press/selection transitions
+  (0.12s), host notice slide+fade in/out, VU release smoothing kept.
+  No heavy continuous repaint; dialog fade not implemented (egui
+  Window limitation) — stated honestly. Animation feel needs laptop
+  eyes; screenshots cannot prove it.
+- Settings inner labels bilingual completion (72 strings, hotkey
+  action names included); remaining EN: About probe rows and a
+  resolution warning (probe.rs/model.rs).
+- Real-account test fixes (tests/account-test/FIXES.md):
+  resolve_room_id reads data.user.roomId + string status; QR poll
+  error_code 7 = RateLimited waiting with platform description +
+  backoff, never kills login thread (20 consecutive hard errors to
+  fail); missing passport_csrf_token warning (phone confirm refused
+  on such networks, Login Otomatis dari Browser is main path);
+  im/fetch error includes HTTP status + body size; end-LIVE: no
+  verified room/finish endpoint (only finish_abnormal documented,
+  params unverified) — stop notice now says LIVE ends shortly after
+  push stops, not instantly.

@@ -568,6 +568,7 @@ fn render_sources(
             | SourceKind::Camera
             | SourceKind::Media
             | SourceKind::MobileCast
+            | SourceKind::IphoneUsb
             | SourceKind::Browser
             | SourceKind::Guest
             | SourceKind::PluginOverlay => {

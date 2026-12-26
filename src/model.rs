@@ -244,6 +244,7 @@ pub enum SourceKind {
     Counter,
     Guest,
     PluginOverlay,
+    IphoneUsb,
 }
 impl SourceKind {
     pub fn label(&self) -> &'static str {
@@ -265,9 +266,10 @@ impl SourceKind {
             SourceKind::Counter => "Counter & Timer",
             SourceKind::Guest => "Guest Feed (Multi-Guest)",
             SourceKind::PluginOverlay => "Plugin Overlay",
+            SourceKind::IphoneUsb => "iPhone USB",
         }
     }
-    pub fn all() -> [SourceKind; 17] {
+    pub fn all() -> [SourceKind; 18] {
         [
             SourceKind::DisplayCapture,
             SourceKind::WindowCapture,
@@ -277,6 +279,7 @@ impl SourceKind {
             SourceKind::ImageSlideshow,
             SourceKind::Media,
             SourceKind::MobileCast,
+            SourceKind::IphoneUsb,
             SourceKind::Group,
             SourceKind::NestedScene,
             SourceKind::Browser,

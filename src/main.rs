@@ -18,6 +18,7 @@ mod engine;
 mod extras;
 mod i18n;
 mod ingest;
+mod iphone;
 mod media;
 mod memguard;
 mod mfenc;
@@ -555,6 +556,12 @@ impl AdiStudio {
         if streaming {
             self.engine.send(EngineCmd::StopStream);
             self.pause_live = false;
+            // No verified room/finish endpoint (only finish_abnormal
+            // is documented, params unverified): LIVE ends shortly
+            // after the push stops, not instantly. Say so honestly.
+            self.notice = Some(
+                "Streaming stopped. LIVE ends shortly after the push stops (platform timeout), not instantly.".into(),
+            );
         } else {
             if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
                 self.settings_tab = SettingsTab::Stream;
@@ -608,13 +615,13 @@ fn panel_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(egui::Stroke::new(1.0, BORDER))
-        .inner_margin(egui::Margin::same(8))
+        .inner_margin(egui::Margin::same(6))
         .corner_radius(6)
 }
 
 fn dock_header(ui: &mut egui::Ui, title: &str) {
     ui.label(egui::RichText::new(title).size(11.0).color(DIM).strong());
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -632,7 +639,7 @@ enum Icon {
 
 /// Self-drawn pictogram button (no icon font, no copied assets).
 fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
     let painter = ui.painter();
     let bg = if resp.hovered() { PANEL } else { PANEL2 };
     painter.rect_filled(rect, 4.0, bg);
@@ -1200,7 +1207,7 @@ impl eframe::App for AdiStudio {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
+                    .inner_margin(egui::Margin::symmetric(6, 3)),
             )
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1210,7 +1217,7 @@ impl eframe::App for AdiStudio {
                             .strong()
                             .size(14.0),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.menu_button(self.tr("file"), |ui| {
                             if ui.button(self.tr("save_profile")).clicked() {
@@ -1453,7 +1460,7 @@ impl eframe::App for AdiStudio {
             .frame(
                 egui::Frame::new()
                     .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(8, 3)),
+                    .inner_margin(egui::Margin::symmetric(6, 2)),
             )
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1487,7 +1494,7 @@ impl eframe::App for AdiStudio {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
+                    .inner_margin(egui::Margin::symmetric(6, 3)),
             )
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1564,17 +1571,17 @@ impl eframe::App for AdiStudio {
             .frame(
                 egui::Frame::new()
                     .fill(BG)
-                    .inner_margin(egui::Margin::same(6)),
+                    .inner_margin(egui::Margin::same(4)),
             )
-            .default_size(224.0)
-            .size_range(224.0..=224.0)
+            .default_size(220.0)
+            .size_range(220.0..=220.0)
             .resizable(false)
             .show(root_ui, |ui| {
                 // Exact rects per dock: allocate_ui_with_layout expanded
                 // to content min-width and pushed Controls off-screen.
                 let area = ui.available_rect_before_wrap();
                 let widths = [0.16f32, 0.24, 0.26, 0.13, 0.21];
-                let usable = (area.width() - 24.0).max(0.0);
+                let usable = (area.width() - 16.0).max(0.0);
                 let mut x = area.min.x;
                 for (i, frac) in widths.iter().enumerate() {
                     let w = usable * frac;
@@ -1582,7 +1589,7 @@ impl eframe::App for AdiStudio {
                         egui::pos2(x, area.min.y),
                         egui::vec2(w, area.height()),
                     );
-                    x += w + 6.0;
+                    x += w + 4.0;
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(rect)
@@ -1590,8 +1597,8 @@ impl eframe::App for AdiStudio {
                     );
                     child.set_clip_rect(rect);
                     panel_frame().show(&mut child, |ui| {
-                        ui.set_min_height(196.0);
-                        ui.set_max_width((w - 16.0).max(0.0));
+                        ui.set_min_height(200.0);
+                        ui.set_max_width((w - 12.0).max(0.0));
                         match i {
                             0 => self.dock_scenes(ui),
                             1 => self.dock_sources(ui),
@@ -1608,19 +1615,19 @@ impl eframe::App for AdiStudio {
             .frame(
                 egui::Frame::new()
                     .fill(BG)
-                    .inner_margin(egui::Margin::same(6)),
+                    .inner_margin(egui::Margin::same(4)),
             )
             .show(root_ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                let toolbar_h = 64.0;
+                let toolbar_h = 56.0;
                 let main_rect = egui::Rect::from_min_size(
                     avail.min,
                     egui::vec2(avail.width(), avail.height() - toolbar_h),
                 );
-                let feed_w = if self.show_live_feed { 300.0 } else { 0.0 };
+                let feed_w = if self.show_live_feed { 288.0 } else { 0.0 };
                 let canvas_area = egui::Rect::from_min_size(
                     main_rect.min,
-                    egui::vec2(main_rect.width() - feed_w - 6.0, main_rect.height()),
+                    egui::vec2(main_rect.width() - feed_w - 4.0, main_rect.height()),
                 );
                 if self.studio_mode {
                     let half = (canvas_area.width() - 70.0) / 2.0;
@@ -1860,11 +1867,11 @@ impl AdiStudio {
                 }
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let names: Vec<String> = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
         egui::ScrollArea::vertical()
             .id_salt("scenes")
-            .max_height(86.0)
+            .max_height(64.0)
             .show(ui, |ui| {
                 for (i, name) in names.iter().enumerate() {
                     let is_preview = i == self.profile.active_scene;
@@ -1876,7 +1883,7 @@ impl AdiStudio {
                     };
                     let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
                         .fill(if is_preview { BLUE } else { PANEL2 });
-                    if ui.add_sized([ui.available_width(), 24.0], btn).clicked() {
+                    if ui.add_sized([ui.available_width(), 22.0], btn).clicked() {
                         self.switch_scene(i);
                     }
                 }
@@ -1925,22 +1932,27 @@ impl AdiStudio {
         if ui.add_sized([ui.available_width(), 22.0], dbl).clicked() {
             self.double_layout = !self.double_layout;
         }
-        ui.horizontal(|ui| {
+        for (label, hover, portrait) in [
+            (
+                "Template: Portrait Cam+Game",
+                "Camera on top, gameplay below",
+                true,
+            ),
+            (
+                "Template: Landscape Cam Corner",
+                "Gameplay full, camera in corner",
+                false,
+            ),
+        ] {
+            let btn = egui::Button::new(egui::RichText::new(label).size(11.5));
             if ui
-                .button("Template: Portrait Cam+Game")
-                .on_hover_text("Camera on top, gameplay below")
+                .add_sized([ui.available_width(), 22.0], btn)
+                .on_hover_text(hover)
                 .clicked()
             {
-                self.apply_template(true);
+                self.apply_template(portrait);
             }
-            if ui
-                .button("Template: Landscape Cam Corner")
-                .on_hover_text("Gameplay full, camera in corner")
-                .clicked()
-            {
-                self.apply_template(false);
-            }
-        });
+        }
     }
 
     fn apply_template(&mut self, portrait: bool) {
@@ -2089,7 +2101,7 @@ impl AdiStudio {
     fn dock_mixer(&mut self, ui: &mut egui::Ui) {
         dock_header(ui, self.tr("audio_mixer"));
         self.mixer_channel(ui, "Desktop Audio", false);
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         self.mixer_channel(ui, "Mic/Aux", true);
     }
 
@@ -2102,7 +2114,7 @@ impl AdiStudio {
                     ui.selectable_value(&mut self.profile.transition, t, t.label());
                 }
             });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(egui::RichText::new("Duration").size(11.5).color(DIM));
         ui.horizontal(|ui| {
             ui.add(
@@ -2112,7 +2124,7 @@ impl AdiStudio {
             );
             ui.label(egui::RichText::new("ms").size(11.5).color(DIM));
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.label(
             egui::RichText::new(format!(
                 "{} - {} FPS",
@@ -2133,7 +2145,7 @@ impl AdiStudio {
         };
         if ui
             .add_sized(
-                [ui.available_width(), 30.0],
+                [ui.available_width(), 28.0],
                 egui::Button::new(
                     egui::RichText::new(stream_label)
                         .color(egui::Color32::WHITE)
@@ -2148,7 +2160,7 @@ impl AdiStudio {
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
-                    [ui.available_width() * 0.58, 24.0],
+                    [ui.available_width() * 0.58, 22.0],
                     egui::Button::new("Manage Broadcast"),
                 )
                 .clicked()
@@ -2162,7 +2174,7 @@ impl AdiStudio {
             };
             let btn =
                 egui::Button::new(pause_label).fill(if self.pause_live { AMBER } else { PANEL2 });
-            if ui.add_sized([ui.available_width(), 24.0], btn).clicked() {
+            if ui.add_sized([ui.available_width(), 22.0], btn).clicked() {
                 self.pause_live = !self.pause_live;
             }
         });
@@ -2172,7 +2184,7 @@ impl AdiStudio {
             "Start Recording".into()
         };
         if ui
-            .add_sized([ui.available_width(), 26.0], egui::Button::new(rec_label))
+            .add_sized([ui.available_width(), 22.0], egui::Button::new(rec_label))
             .clicked()
         {
             self.toggle_record();
@@ -2181,7 +2193,7 @@ impl AdiStudio {
             let studio_btn =
                 egui::Button::new("Studio Mode").fill(if self.studio_mode { BLUE } else { PANEL2 });
             if ui
-                .add_sized([ui.available_width() * 0.52, 24.0], studio_btn)
+                .add_sized([ui.available_width() * 0.52, 22.0], studio_btn)
                 .clicked()
             {
                 self.studio_mode = !self.studio_mode;
@@ -2190,7 +2202,7 @@ impl AdiStudio {
                 }
             }
             if ui
-                .add_sized([ui.available_width(), 24.0], egui::Button::new("Settings"))
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Settings"))
                 .clicked()
             {
                 self.show_settings = true;
@@ -2209,7 +2221,7 @@ impl AdiStudio {
             };
             if ui
                 .add_sized(
-                    [ui.available_width() * 0.52, 24.0],
+                    [ui.available_width() * 0.52, 22.0],
                     egui::Button::new(account_label),
                 )
                 .clicked()
@@ -2226,7 +2238,7 @@ impl AdiStudio {
                 }
             }
             if ui
-                .add_sized([ui.available_width(), 24.0], egui::Button::new("Boost"))
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Boost"))
                 .clicked()
             {
                 self.show_boost = true;
@@ -2240,7 +2252,7 @@ impl AdiStudio {
             };
             if ui
                 .add_sized(
-                    [ui.available_width() * 0.62, 24.0],
+                    [ui.available_width() * 0.62, 22.0],
                     egui::Button::new(vcam_label),
                 )
                 .clicked()
@@ -2260,7 +2272,7 @@ impl AdiStudio {
                 }
             }
             if ui
-                .add_sized([ui.available_width(), 24.0], egui::Button::new("Refresh"))
+                .add_sized([ui.available_width(), 22.0], egui::Button::new("Refresh"))
                 .on_hover_text("Refresh Devices")
                 .clicked()
             {
@@ -2271,7 +2283,7 @@ impl AdiStudio {
 
     fn live_feed(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
         panel_frame().show(ui, |ui| {
-            ui.set_min_height(ui.available_height() - 16.0);
+            ui.set_min_height(ui.available_height() - 12.0);
             ui.horizontal(|ui| {
                 let dot = if stats.streaming { GREEN } else { DIM };
                 let (dot_rect, _) =
@@ -2889,7 +2901,7 @@ impl AdiStudio {
                         .frame(
                             egui::Frame::new()
                                 .fill(egui::Color32::from_rgb(5, 6, 10))
-                                .inner_margin(egui::Margin::same(6)),
+                                .inner_margin(egui::Margin::same(4)),
                         )
                         .show_inside(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -3073,11 +3085,22 @@ impl AdiStudio {
                 self.notice = None;
                 self.notice_seen = None;
             } else {
+                // Slide-in from the right + fade (250ms), fade out in
+                // the last 400ms. Repaint only while animating.
+                let age_s = age.as_secs_f32();
+                let fade_in = ease_out(age_s / 0.25);
+                let fade_out = ease_out((8.0 - age_s) / 0.4);
+                let alpha = fade_in.min(fade_out);
+                if age_s < 0.3 || age_s > 7.5 {
+                    ctx.request_repaint();
+                }
+                let slide = (1.0 - fade_in) * 24.0;
                 let mut dismiss = false;
                 egui::Area::new(egui::Id::new("host-notice"))
-                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 64.0))
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0 + slide, 64.0))
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
+                        ui.set_opacity(alpha);
                         egui::Frame::new()
                             .fill(PANEL)
                             .stroke(egui::Stroke::new(1.0, BLUE))
@@ -3107,7 +3130,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.8");
+                    ui.heading("AdiStudio 1.0.9");
                     ui.label(self.tr2("Lightweight native Rust live studio for Windows.", "Studio LIVE Rust native ringan untuk Windows."));
                     ui.label(self.tr2("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.", "Scene, capture layar/jendela/kamera, mixer audio, rekaman MP4 dan streaming RTMP/RTMPS dengan Server URL dan stream key milikmu."));
                     ui.add_space(6.0);
@@ -4050,6 +4073,8 @@ impl AdiStudio {
         let mut disconnect = false;
         let mut add_mobile_cast = false;
         let mut recheck_bonjour = false;
+        let mut iphone_connect = false;
+        let mut iphone_disconnect = false;
         egui::Window::new(kind.label())
             .open(&mut open)
             .collapsible(false)
@@ -4097,14 +4122,50 @@ impl AdiStudio {
                     }
                     extras::CastKind::IphoneUsb => {
                         ui.label(self.tr2(
-                            "iPhone USB uses Apple CoreDevice display stream (iOS 17.4+, Developer Mode, Trust This Computer, Apple Devices/iTunes installed by you). Capture wiring is in progress; check the service first, or use AirPlay / Mobile Cast RTMP today.",
-                            "iPhone USB memakai CoreDevice display stream Apple (iOS 17.4+, Developer Mode, Trust This Computer, Apple Devices/iTunes kamu pasang sendiri). Wiring capture sedang dikerjakan; cek service dulu, atau pakai AirPlay / Mobile Cast RTMP sekarang.",
+                            "1. iOS 17.4+, Developer Mode on (Settings > Privacy & Security), Apple Devices/iTunes installed by you.",
+                            "1. iOS 17.4+, Developer Mode nyala (Pengaturan > Privasi & Keamanan), Apple Devices/iTunes kamu pasang sendiri.",
                         ));
-                        if ui.button(self.tr2("Check iPhone USB Service", "Cek Service iPhone USB")).clicked() {
-                            let (_ok, msg) = extras::iphone_usb_preflight();
-                            self.iphone_usb_status = msg;
-                        }
-                        if !self.iphone_usb_status.is_empty() {
+                        ui.label(self.tr2(
+                            "2. Connect USB, unlock iPhone, tap Trust This Computer.",
+                            "2. Sambungkan USB, buka kunci iPhone, ketuk Trust This Computer.",
+                        ));
+                        ui.label(self.tr2(
+                            "3. Connect adds the iPhone USB source; status shows below and in source Properties.",
+                            "3. Connect menambahkan sumber iPhone USB; status tampil di bawah dan di Properties sumber.",
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.tr2("Connect", "Sambungkan")).clicked() {
+                                iphone_connect = true;
+                            }
+                            if ui.button(self.tr2("Disconnect", "Putuskan")).clicked() {
+                                iphone_disconnect = true;
+                            }
+                            if ui.button(self.tr2("Check Service", "Cek Service")).clicked() {
+                                let (_ok, msg) = extras::iphone_usb_preflight();
+                                self.iphone_usb_status = msg;
+                            }
+                        });
+                        // Live status from the iPhone USB provider, if present.
+                        let iphone_src = self
+                            .profile
+                            .scenes
+                            .iter()
+                            .flat_map(|sc| sc.sources.iter())
+                            .find(|src| src.kind == SourceKind::IphoneUsb)
+                            .map(|src| src.id);
+                        if let Some(id) = iphone_src {
+                            if let Some(state) = self.providers.state(id) {
+                                let st = state.lock().unwrap();
+                                if st.running {
+                                    ui.label(egui::RichText::new(format!(
+                                        "Live - {}x{} - {:.0} FPS",
+                                        st.width, st.height, st.fps
+                                    )).size(11.5).color(GREEN));
+                                } else if let Some(err) = &st.error {
+                                    ui.label(egui::RichText::new(err).size(11.5).color(AMBER));
+                                }
+                            }
+                        } else if !self.iphone_usb_status.is_empty() {
                             ui.label(
                                 egui::RichText::new(&self.iphone_usb_status)
                                     .size(11.5)
@@ -4146,6 +4207,27 @@ impl AdiStudio {
             });
         if recheck_bonjour {
             self.bonjour_cache = None;
+        }
+        if iphone_connect {
+            let exists = self
+                .active_scene_mut()
+                .sources
+                .iter()
+                .any(|src| src.kind == SourceKind::IphoneUsb);
+            if !exists {
+                let src = self.profile.new_source(SourceKind::IphoneUsb);
+                self.active_scene_mut().sources.push(src);
+            }
+            self.sync_providers();
+            self.iphone_usb_status =
+                "iPhone USB source added. Follow the status in this popup / Properties.".into();
+        }
+        if iphone_disconnect {
+            for scene in &mut self.profile.scenes {
+                scene.sources.retain(|src| src.kind != SourceKind::IphoneUsb);
+            }
+            self.sync_providers();
+            self.iphone_usb_status = "iPhone USB disconnected.".into();
         }
         if add_mobile_cast {
             let src = self.profile.new_source(SourceKind::MobileCast);
@@ -4524,9 +4606,18 @@ impl AdiStudio {
                 if tx.send(QrEvent::Qr(qr.qr_url.clone())).is_err() {
                     return;
                 }
-                let _ = tx.send(QrEvent::Status(
-                    "Menunggu scan... QR otomatis diperbarui kalau kedaluwarsa.".into(),
-                ));
+                if qr.csrf_missing {
+                    // Proven 2026-12-26: without passport_csrf_token
+                    // the phone confirm is refused ("Couldn't log
+                    // in"). Warn honestly; automatic login is main.
+                    let _ = tx.send(QrEvent::Status(
+                        "Peringatan: platform tidak memberi token QR untuk jaringan ini, konfirmasi di HP bisa ditolak. Cara utama yang disarankan: Login Otomatis dari Browser di bawah.".into(),
+                    ));
+                } else {
+                    let _ = tx.send(QrEvent::Status(
+                        "Menunggu scan... QR otomatis diperbarui kalau kedaluwarsa.".into(),
+                    ));
+                }
                 loop {
                     if cancel.load(Ordering::SeqCst) {
                         return;
@@ -4551,6 +4642,13 @@ impl AdiStudio {
                                 "Sudah discan! Sekarang ketuk Konfirmasi / Confirm di aplikasi TikTok HP kamu."
                                     .into(),
                             ));
+                        }
+                        Ok(platform::QrPoll::Waiting(platform::QrStatus::RateLimited(desc))) => {
+                            let _ = tx.send(QrEvent::Status(format!(
+                                "Platform membatasi percobaan QR ({desc}). Menunggu dan mencoba lagi otomatis; atau pakai Login Otomatis dari Browser."
+                            )));
+                            // Backoff beyond the normal 1.5s cadence.
+                            std::thread::sleep(Duration::from_millis(3500));
                         }
                         Ok(platform::QrPoll::Waiting(_)) => {}
                         Err(e) => {
@@ -5362,6 +5460,7 @@ impl AdiStudio {
                     }
                     let can_add = match self.add_kind {
                         SourceKind::MobileCast
+                        | SourceKind::IphoneUsb
                         | SourceKind::Guest
                         | SourceKind::Chatbox
                         | SourceKind::Counter => true,
@@ -5624,6 +5723,20 @@ impl AdiStudio {
                                 ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
                             } else if st.running {
                                 ui.label(egui::RichText::new(format!("Phone connected - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
+                            }
+                        }
+                    }
+                    SourceKind::IphoneUsb => {
+                        ui.label(egui::RichText::new(self.tr2(
+                            "CoreDevice display stream (iOS 17.4+, Developer Mode, Trust, Apple Devices/iTunes installed by you).",
+                            "CoreDevice display stream (iOS 17.4+, Developer Mode, Trust, Apple Devices/iTunes kamu pasang sendiri).",
+                        )).size(11.5).color(DIM));
+                        if let Some(state) = self.providers.state(src.id) {
+                            let st = state.lock().unwrap();
+                            if st.running {
+                                ui.label(egui::RichText::new(format!("Live - {}x{} - {:.0} FPS", st.width, st.height, st.fps)).color(GREEN).size(11.5));
+                            } else if let Some(err) = &st.error {
+                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
                             }
                         }
                     }
@@ -5976,7 +6089,8 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Profile", "Profil")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(format!(
-                                "Profile file: {}",
+                                "{}: {}",
+                                self.tr2("Profile file", "File profil"),
                                 profile_path().display()
                             ))
                             .size(11.5)
@@ -5985,18 +6099,18 @@ impl AdiStudio {
                         ui.horizontal(|ui| {
                             if ui.button(self.tr2("Save Profile Now", "Simpan Profil Sekarang")).clicked() {
                                 save_profile(&self.profile);
-                                self.notice = Some("Profile saved.".into());
+                                self.notice = Some(self.tr2("Profile saved.", "Profil tersimpan.").into());
                             }
                             if ui.button(self.tr("refresh_devices")).clicked() {
                                 self.refresh_devices();
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.tr2("Canvas orientation", "Orientasi canvas")).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             for (orient, label) in [
                                 (Orientation::Landscape, "Landscape 16:9"),
-                                (Orientation::Portrait, "Portrait 9:16"),
+                                (Orientation::Portrait, self.tr2("Portrait 9:16", "Potret 9:16")),
                             ] {
                                 if ui
                                     .radio(self.profile.orientation == orient, label)
@@ -6006,8 +6120,7 @@ impl AdiStudio {
                                 }
                             }
                         });
-                        ui.add_space(8.0);
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.tr("language")).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             if ui.radio(!self.language_id, "English").clicked() {
@@ -6027,37 +6140,38 @@ impl AdiStudio {
                                 }
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.tr("memory_guard")).strong().color(TEXT));
-                        ui.checkbox(&mut self.profile.memory_guard_enabled, "Lower preview detail under RAM pressure (output unaffected)");
+                        let lbl = self.tr2("Lower preview detail under RAM pressure (output unaffected)", "Turunkan detail pratinjau saat RAM tertekan (output tidak terpengaruh)");
+                        ui.checkbox(&mut self.profile.memory_guard_enabled, lbl);
                         ui.label(egui::RichText::new(memguard::describe(&self.mem_snapshot)).size(11.5).color(DIM));
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Interface font / Font antarmuka").strong().color(TEXT));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Interface font", "Font antarmuka")).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             ui.text_edit_singleline(&mut self.profile.ui_font_family);
-                            if ui.button("Default / Bawaan").clicked() {
+                            if ui.button(self.tr2("Default", "Bawaan")).clicked() {
                                 self.profile.ui_font_family.clear();
                                 apply_theme(ctx);
                             }
-                            if ui.button("Apply font").clicked() {
+                            if ui.button(self.tr2("Apply font", "Terapkan font")).clicked() {
                                 apply_named_font(ctx, &self.profile.ui_font_family);
                             }
                         });
-                        ui.label(egui::RichText::new("Type a system font family installed on this PC (e.g. Segoe UI). Empty = AdiStudio default.").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Type a system font family installed on this PC (e.g. Segoe UI). Empty = AdiStudio default.", "Ketik nama font sistem yang terpasang di PC ini (mis. Segoe UI). Kosong = bawaan AdiStudio.")).size(11.5).color(DIM));
                     }
                     SettingsTab::Stream => {
-                        ui.label(egui::RichText::new("RTMP / RTMPS publishing").strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("RTMP / RTMPS publishing", "Publikasi RTMP / RTMPS")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
-                                "Use the Server URL and stream key from your platform's official LIVE/encoder settings. AdiStudio never asks for your platform password.",
+                                self.tr2("Use the Server URL and stream key from your platform's official LIVE/encoder settings. AdiStudio never asks for your platform password.", "Gunakan Server URL dan stream key dari pengaturan LIVE/encoder resmi platform kamu. AdiStudio tidak pernah meminta kata sandi platform kamu."),
                             )
                             .size(11.5)
                             .color(DIM),
                         );
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Server URL").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Server URL", "URL Server")).size(11.5).color(DIM));
                         ui.text_edit_singleline(&mut self.profile.rtmp_url);
-                        ui.label(egui::RichText::new("Stream key (session only, never saved or logged)").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Stream key (session only, never saved or logged)", "Stream key (hanya sesi ini, tidak pernah disimpan atau dicatat)")).size(11.5).color(DIM));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.stream_key).password(true),
                         );
@@ -6072,7 +6186,7 @@ impl AdiStudio {
                                 .color(GREEN),
                             );
                         }
-                        let label = if stats.streaming { "Stop Streaming" } else { "Go LIVE" };
+                        let label = if stats.streaming { self.tr2("Stop Streaming", "Hentikan Streaming") } else { self.tr2("Go LIVE", "Mulai LIVE") };
                         if ui
                             .add(
                                 egui::Button::new(
@@ -6087,12 +6201,13 @@ impl AdiStudio {
                         if let Some(err) = &stats.last_error {
                             ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
                         }
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new("YouTube Double Stream").strong().color(TEXT));
-                        ui.checkbox(&mut self.profile.youtube_enabled, "Also stream to YouTube (second RTMP output)");
-                        ui.label(egui::RichText::new("YouTube stream key (session only)").size(11.5).color(DIM));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("YouTube Double Stream", "Streaming Ganda YouTube")).strong().color(TEXT));
+                        let lbl = self.tr2("Also stream to YouTube (second RTMP output)", "Streaming juga ke YouTube (output RTMP kedua)");
+                        ui.checkbox(&mut self.profile.youtube_enabled, lbl);
+                        ui.label(egui::RichText::new(self.tr2("YouTube stream key (session only)", "Stream key YouTube (hanya sesi ini)")).size(11.5).color(DIM));
                         ui.add(egui::TextEdit::singleline(&mut self.youtube_key).password(true));
-                        ui.label(egui::RichText::new("Uses rtmp://a.rtmp.youtube.com/live2 with your own key from YouTube Studio.").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Uses rtmp://a.rtmp.youtube.com/live2 with your own key from YouTube Studio.", "Menggunakan rtmp://a.rtmp.youtube.com/live2 dengan key kamu sendiri dari YouTube Studio.")).size(11.0).color(DIM));
                     }
                     SettingsTab::Output => {
                         ui.label(egui::RichText::new(self.tr2("Recording", "Rekaman")).strong().color(TEXT));
@@ -6103,9 +6218,9 @@ impl AdiStudio {
                                 open_folder(&self.profile.record_dir);
                             }
                             let label = if stats.recording {
-                                "Stop Recording"
+                                self.tr2("Stop Recording", "Hentikan Rekaman")
                             } else {
-                                "Start Recording"
+                                self.tr2("Start Recording", "Mulai Rekaman")
                             };
                             if ui.button(label).clicked() {
                                 self.toggle_record();
@@ -6114,7 +6229,8 @@ impl AdiStudio {
                         if stats.recording {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Recording {} -> {}",
+                                    "{} {} -> {}",
+                                    self.tr2("Recording", "Merekam"),
                                     fmt_duration(stats.record_secs),
                                     stats.record_path
                                 ))
@@ -6122,7 +6238,7 @@ impl AdiStudio {
                                 .color(GREEN),
                             );
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new("Bitrate").strong().color(TEXT));
                         ui.horizontal(|ui| {
                             ui.label("Video kbps");
@@ -6139,12 +6255,12 @@ impl AdiStudio {
                             );
                         });
                         ui.label(
-                            egui::RichText::new("Bitrate changes apply the next time recording/streaming starts.")
+                            egui::RichText::new(self.tr2("Bitrate changes apply the next time recording/streaming starts.", "Perubahan bitrate berlaku saat rekaman/streaming berikutnya dimulai."))
                                 .size(11.0)
                                 .color(DIM),
                         );
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new("Format / Tracks / Replay / Encoder").strong().color(TEXT));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Format / Tracks / Replay / Encoder", "Format / Track / Replay / Encoder")).strong().color(TEXT));
                         ui.horizontal(|ui| {
                             ui.label(self.tr2("Record format", "Format rekaman"));
                             for fmt in ["mp4", "mkv", "flv"] {
@@ -6153,7 +6269,8 @@ impl AdiStudio {
                                 }
                             }
                         });
-                        ui.checkbox(&mut self.profile.multitrack, "Multi-track recording (mix + mic + desktop + extras; MKV/MP4)");
+                        let lbl = self.tr2("Multi-track recording (mix + mic + desktop + extras; MKV/MP4)", "Rekaman multi-track (mix + mikrofon + desktop + tambahan; MKV/MP4)");
+                        ui.checkbox(&mut self.profile.multitrack, lbl);
                         ui.horizontal(|ui| {
                             ui.label(self.tr2("Replay buffer seconds (0=off)", "Replay buffer detik (0=mati)"));
                             ui.add(egui::DragValue::new(&mut self.profile.replay_secs).range(0..=300).speed(5));
@@ -6163,13 +6280,13 @@ impl AdiStudio {
                         });
                         ui.horizontal(|ui| {
                             ui.label("Encoder");
-                            for (v, label) in [("auto", "Auto (hardware first)"), ("hardware", "Hardware MF"), ("software", "Software OpenH264")] {
+                            for (v, label) in [("auto", self.tr2("Auto (hardware first)", "Auto (hardware dulu)")), ("hardware", "Hardware MF"), ("software", "Software OpenH264")] {
                                 if ui.radio(self.profile.encoder_pref == v, label).clicked() {
                                     self.profile.encoder_pref = v.into();
                                 }
                             }
                         });
-                        ui.label(egui::RichText::new("Hardware = Windows Media Foundation NVENC/QSV/AMF when present, OpenH264 fallback. Applies next output start.").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Hardware = Windows Media Foundation NVENC/QSV/AMF when present, OpenH264 fallback. Applies next output start.", "Hardware = Windows Media Foundation NVENC/QSV/AMF bila tersedia, cadangan OpenH264. Berlaku saat output berikutnya dimulai.")).size(11.0).color(DIM));
                         {
                             let hw = mfenc::probe_hardware_encoders();
                             let chosen = mfenc::choose_encoder(
@@ -6178,8 +6295,11 @@ impl AdiStudio {
                             );
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "GPU encoder probe: {} hardware encoder(s) found; selected: {chosen}",
-                                    hw.len()
+                                    "{}: {} {}; {}: {chosen}",
+                                    self.tr2("GPU encoder probe", "Cek encoder GPU"),
+                                    hw.len(),
+                                    self.tr2("hardware encoder(s) found", "encoder hardware ditemukan"),
+                                    self.tr2("selected", "terpilih")
                                 ))
                                 .size(11.0)
                                 .color(DIM),
@@ -6195,25 +6315,24 @@ impl AdiStudio {
                                 );
                             }
                         }
-                        ui.add_space(10.0);
-                        ui.label(egui::RichText::new("Dual Output (landscape + portrait)").strong().color(TEXT));
-                        ui.checkbox(
-                            &mut self.profile.dual_output,
-                            "Encode both orientations simultaneously",
-                        );
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(self.tr2("Dual Output (landscape + portrait)", "Output Ganda (landscape + potret)")).strong().color(TEXT));
+                        let lbl = self.tr2("Encode both orientations simultaneously", "Encode kedua orientasi sekaligus");
+                        ui.checkbox(&mut self.profile.dual_output, lbl);
                         ui.label(
                             egui::RichText::new(
-                                "Recording writes -landscape.mp4 and -portrait.mp4 at the same time. For dual streaming, enter the second orientation Server URL below (same stream key is used unless the URL already contains it).",
+                                self.tr2("Recording writes -landscape.mp4 and -portrait.mp4 at the same time. For dual streaming, enter the second orientation Server URL below (same stream key is used unless the URL already contains it).", "Rekaman menulis -landscape.mp4 dan -portrait.mp4 pada saat yang sama. Untuk streaming ganda, masukkan URL Server orientasi kedua di bawah (stream key yang sama dipakai kecuali URL sudah memuatnya)."),
                             )
                             .size(11.5)
                             .color(DIM),
                         );
-                        ui.label(egui::RichText::new("Second orientation Server URL").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Second orientation Server URL", "URL Server orientasi kedua")).size(11.5).color(DIM));
                         ui.text_edit_singleline(&mut self.profile.dual_rtmp_url);
                         if stats.dual_recording {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Dual recording: {} + {}",
+                                    "{}: {} + {}",
+                                    self.tr2("Dual recording", "Rekaman ganda"),
                                     stats.record_path, stats.dual_record_path
                                 ))
                                 .size(11.5)
@@ -6225,12 +6344,13 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Microphone", "Mikrofon")).strong().color(TEXT));
                         let inputs = audio::list_input_devices();
                         if inputs.is_empty() {
-                            ui.label(egui::RichText::new("No microphone detected.").color(AMBER));
+                            ui.label(egui::RichText::new(self.tr2("No microphone detected.", "Mikrofon tidak terdeteksi.")).color(AMBER));
                         } else {
                             let mut device = self.profile.mic_device.clone();
                             let current = if device.is_empty() {
                                 format!(
-                                    "Default ({})",
+                                    "{} ({})",
+                                    self.tr2("Default", "Bawaan"),
                                     audio::default_input_name().unwrap_or_default()
                                 )
                             } else {
@@ -6240,7 +6360,7 @@ impl AdiStudio {
                                 .selected_text(current)
                                 .width(ui.available_width())
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut device, String::new(), "Default");
+                                    ui.selectable_value(&mut device, String::new(), self.tr2("Default", "Bawaan"));
                                     for name in &inputs {
                                         ui.selectable_value(&mut device, name.clone(), name);
                                     }
@@ -6250,22 +6370,22 @@ impl AdiStudio {
                                 self.restart_audio();
                             }
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.tr2("Desktop audio", "Audio desktop")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(if cfg!(windows) {
-                                "Captured with WASAPI loopback from the default output device."
+                                self.tr2("Captured with WASAPI loopback from the default output device.", "Ditangkap dengan loopback WASAPI dari perangkat output bawaan.")
                             } else {
-                                "Captured from a monitor input device when present."
+                                self.tr2("Captured from a monitor input device when present.", "Ditangkap dari perangkat input monitor bila tersedia.")
                             })
                             .size(11.5)
                             .color(DIM),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new(self.tr2("Per-app audio capture", "Capture audio per-app")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
-                                "Capture only one application's audio (WASAPI process loopback, Windows 11) instead of the whole desktop.",
+                                self.tr2("Capture only one application's audio (WASAPI process loopback, Windows 11) instead of the whole desktop.", "Tangkap audio satu aplikasi saja (loopback proses WASAPI, Windows 11), bukan seluruh desktop."),
                             )
                             .size(11.5)
                             .color(DIM),
@@ -6274,7 +6394,7 @@ impl AdiStudio {
                             let processes = capture::list_processes();
                             let mut pid = self.profile.desktop_app_pid;
                             let current = if pid == 0 {
-                                "All desktop audio".to_owned()
+                                self.tr2("All desktop audio", "Semua audio desktop").to_owned()
                             } else if self.profile.desktop_app_name.is_empty() {
                                 format!("pid {pid}")
                             } else {
@@ -6284,7 +6404,7 @@ impl AdiStudio {
                                 .selected_text(current)
                                 .width(ui.available_width())
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut pid, 0, "All desktop audio");
+                                    ui.selectable_value(&mut pid, 0, self.tr2("All desktop audio", "Semua audio desktop"));
                                     for proc_ in &processes {
                                         if let Ok(p) = proc_.id.parse::<u32>() {
                                             ui.selectable_value(&mut pid, p, &proc_.name);
@@ -6303,19 +6423,23 @@ impl AdiStudio {
                             if processes.is_empty() {
                                 ui.label(
                                     egui::RichText::new(
-                                        "Process list is available on Windows; whole-desktop loopback is used here.",
+                                        self.tr2("Process list is available on Windows; whole-desktop loopback is used here.", "Daftar proses tersedia di Windows; di sini loopback seluruh desktop yang dipakai."),
                                     )
                                     .size(11.0)
                                     .color(DIM),
                                 );
                             }
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new("Pro Audio Expert + Ducking").strong().color(TEXT));
-                        ui.checkbox(&mut self.profile.pro_audio.enabled, "Enable mic chain (gain/gate/EQ/compressor/limiter)");
+                        let lbl = self.tr2("Enable mic chain (gain/gate/EQ/compressor/limiter)", "Aktifkan rantai mikrofon (gain/gate/EQ/compressor/limiter)");
+                        ui.checkbox(&mut self.profile.pro_audio.enabled, lbl);
                         {
                             let lbl_ratio = self.tr2("Ratio", "Rasio");
                             let lbl_thresh = self.tr2("Threshold dB", "Ambang dB");
+                            let lbl_ducking = self.tr2("Sidechain ducking (desktop dips while you talk)", "Ducking sidechain (audio desktop turun saat kamu bicara)");
+                            let lbl_duck_amount = self.tr2("Duck amount dB", "Jumlah duck dB");
+                            let lbl_auto_makeup = self.tr2("Broadcast loudness auto makeup gain", "Makeup gain otomatis untuk loudness siaran");
                             let pa = &mut self.profile.pro_audio;
                             ui.horizontal(|ui| {
                                 ui.label("Gain dB");
@@ -6339,14 +6463,14 @@ impl AdiStudio {
                                 ui.add(egui::DragValue::new(&mut pa.eq_mid_db).range(-15.0..=15.0).speed(0.5));
                                 ui.add(egui::DragValue::new(&mut pa.eq_high_db).range(-15.0..=15.0).speed(0.5));
                             });
-                            ui.checkbox(&mut pa.ducking_enabled, "Sidechain ducking (desktop dips while you talk)");
+                            ui.checkbox(&mut pa.ducking_enabled, lbl_ducking);
                             ui.horizontal(|ui| {
-                                ui.label("Duck amount dB");
+                                ui.label(lbl_duck_amount);
                                 ui.add(egui::DragValue::new(&mut pa.ducking_amount_db).range(-30.0..=0.0).speed(0.5));
                                 ui.label(lbl_thresh);
                                 ui.add(egui::DragValue::new(&mut pa.ducking_threshold_db).range(-60.0..=0.0).speed(0.5));
                             });
-                            ui.checkbox(&mut pa.auto_makeup_enabled, "Broadcast loudness auto makeup gain");
+                            ui.checkbox(&mut pa.auto_makeup_enabled, lbl_auto_makeup);
                             ui.horizontal(|ui| {
                                 ui.label("Target RMS dB");
                                 ui.add(egui::DragValue::new(&mut pa.target_rms_db).range(-30.0..=-6.0).speed(0.5));
@@ -6354,19 +6478,20 @@ impl AdiStudio {
                             ui.horizontal(|ui| {
                             });
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new("ReaStream DAW Receiver").strong().color(TEXT));
-                        ui.checkbox(&mut self.profile.reastream_enabled, "Receive DAW audio over UDP 58710 into mixer (native ReaStream)");
+                        let lbl = self.tr2("Receive DAW audio over UDP 58710 into mixer (native ReaStream)", "Terima audio DAW lewat UDP 58710 ke mixer (ReaStream native)");
+                        ui.checkbox(&mut self.profile.reastream_enabled, lbl);
                         ui.horizontal(|ui| {
-                            ui.label("Identifier");
+                            ui.label(self.tr2("Identifier", "Pengenal"));
                             ui.add(egui::TextEdit::singleline(&mut self.profile.reastream_identifier).desired_width(180.0).hint_text("default"));
                         });
-                        ui.label(egui::RichText::new("Set the same identifier in your DAW's ReaStream (Send) - default is 'default', max 31 chars. First two channels enter the stereo mix, resampled to 48 kHz. Allow AdiStudio through Windows Firewall for UDP 58710. MIDI packets are counted, not synthesized.").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Set the same identifier in your DAW's ReaStream (Send) - default is 'default', max 31 chars. First two channels enter the stereo mix, resampled to 48 kHz. Allow AdiStudio through Windows Firewall for UDP 58710. MIDI packets are counted, not synthesized.", "Atur pengenal yang sama di ReaStream (Send) DAW kamu - bawaannya 'default', maks 31 karakter. Dua channel pertama masuk ke mix stereo, di-resample ke 48 kHz. Izinkan AdiStudio lewat Windows Firewall untuk UDP 58710. Paket MIDI dihitung, tidak disintesis.")).size(11.0).color(DIM));
                         if let Some(rx) = &self.reastream_rx {
                             ui.label(egui::RichText::new(rx.status_line()).size(11.0).color(GREEN));
                         }
-                        ui.label(egui::RichText::new("Official ReaStream VST (your ReaPlugs install)").strong().color(TEXT));
-                        ui.label(egui::RichText::new("Path to reastream-standalone.dll from your own ReaPlugs installation. AdiStudio hosts it in an isolated helper; set Identifier + Receive + Enabled in the plug-in window. AdiStudio does not bundle Cockos binaries.").size(11.0).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Official ReaStream VST (your ReaPlugs install)", "VST ReaStream resmi (instalasi ReaPlugs kamu)")).strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Path to reastream-standalone.dll from your own ReaPlugs installation. AdiStudio hosts it in an isolated helper; set Identifier + Receive + Enabled in the plug-in window. AdiStudio does not bundle Cockos binaries.", "Path ke reastream-standalone.dll dari instalasi ReaPlugs kamu sendiri. AdiStudio menjalankannya di helper terisolasi; atur Identifier + Receive + Enabled di jendela plug-in. AdiStudio tidak menyertakan binary Cockos.")).size(11.0).color(DIM));
                         ui.text_edit_singleline(&mut self.profile.reastream_vst_path);
                         ui.horizontal(|ui| {
                             if self.vst_host.is_none() {
@@ -6376,17 +6501,17 @@ impl AdiStudio {
                                         self.audio_state.clone(),
                                     ) {
                                         Ok(host) => {
-                                            self.vst_status = "VST host running".into();
+                                            self.vst_status = self.tr2("VST host running", "VST host berjalan").into();
                                             self.vst_host = Some(host);
                                         }
                                         Err(e) => self.vst_status = e,
                                     }
                                 }
-                            } else if ui.button("Stop VST Host").clicked() {
+                            } else if ui.button(self.tr2("Stop VST Host", "Hentikan VST Host")).clicked() {
                                 if let Some(host) = self.vst_host.take() {
                                     host.stop();
                                 }
-                                self.vst_status = "VST host stopped".into();
+                                self.vst_status = self.tr2("VST host stopped", "VST host berhenti").into();
                             }
                             if let Some(host) = &self.vst_host {
                                 let line = host.status.lock().unwrap().clone();
@@ -6395,9 +6520,10 @@ impl AdiStudio {
                                 ui.label(egui::RichText::new(&self.vst_status).size(11.0).color(DIM));
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         ui.label(egui::RichText::new("Text-to-Speech").strong().color(TEXT));
-                        ui.checkbox(&mut self.profile.tts_enabled, "Read chat/gift/follow aloud (Windows SAPI voice, into mix)");
+                        let lbl = self.tr2("Read chat/gift/follow aloud (Windows SAPI voice, into mix)", "Bacakan chat/gift/follow dengan suara (suara Windows SAPI, ke mix)");
+                        ui.checkbox(&mut self.profile.tts_enabled, lbl);
                         if ui.button(self.tr2("Test TTS", "Tes TTS")).clicked() {
                             if self.tts.is_none() {
                                 self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
@@ -6411,7 +6537,7 @@ impl AdiStudio {
                             (st.mic.error.clone(), st.desktop.error.clone())
                         };
                         if let Some(e) = mic_err {
-                            ui.label(egui::RichText::new(format!("Mic: {e}")).color(AMBER).size(11.5));
+                            ui.label(egui::RichText::new(format!("{}: {e}", self.tr2("Mic", "Mikrofon"))).color(AMBER).size(11.5));
                         }
                         if let Some(e) = desk_err {
                             ui.label(
@@ -6437,7 +6563,17 @@ impl AdiStudio {
                                 if ui
                                     .radio(
                                         self.profile.orientation == orient,
-                                        format!("{} {}x{}", orient.label(), w, h),
+                                        format!(
+                                            "{} {}x{}",
+                                            match orient {
+                                                Orientation::Landscape => "Landscape",
+                                                Orientation::Portrait => {
+                                                    self.tr2("Portrait", "Potret")
+                                                }
+                                            },
+                                            w,
+                                            h
+                                        ),
                                     )
                                     .clicked()
                                 {
@@ -6457,11 +6593,13 @@ impl AdiStudio {
                         }
                         ui.label(
                             egui::RichText::new(format!(
-                                "Recommended video bitrate for {}: {} kbps. 720p30 is recommended for low-spec laptops.",
+                                "{} {}: {} kbps. {}",
+                                self.tr2("Recommended video bitrate for", "Bitrate video yang disarankan untuk"),
                                 self.profile.output_preset().short_label(),
                                 self.profile
                                     .output_preset()
-                                    .recommended_video_bitrate_kbps()
+                                    .recommended_video_bitrate_kbps(),
+                                self.tr2("720p30 is recommended for low-spec laptops.", "720p30 disarankan untuk laptop spek rendah.")
                             ))
                             .size(11.0)
                             .color(DIM),
@@ -6474,18 +6612,22 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Adaptive output", "Output adaptif")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
-                                "When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.",
+                                self.tr2("When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.", "Saat encoder tidak sanggup mengikuti, frame yang terbuang dihitung di status bar. Tangga yang disarankan: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pilih preset di tab Video; 720p30 adalah bawaan aman untuk laptop spek rendah."),
                             )
                             .size(11.5)
                             .color(DIM),
                         );
                         ui.label(format!(
-                            "Current: {} - dropped frames {} - encoder load {:.0}%",
+                            "{}: {} - {} {} - {} {:.0}%",
+                            self.tr2("Current", "Saat ini"),
                             self.profile.output_readout(),
+                            self.tr2("dropped frames", "frame terbuang"),
                             stats.dropped_frames,
+                            self.tr2("encoder load", "beban encoder"),
                             stats.encoder_load_pct
                         ));
-                        ui.checkbox(&mut self.profile.auto_adapt_enabled, "Auto-adapt: step down preset when frames drop (1080p60 -> 1080p30 -> 720p60 -> 720p30)");
+                        let lbl = self.tr2("Auto-adapt: step down preset when frames drop (1080p60 -> 1080p30 -> 720p60 -> 720p30)", "Auto-adapt: turunkan preset saat frame terbuang (1080p60 -> 1080p30 -> 720p60 -> 720p30)");
+                        ui.checkbox(&mut self.profile.auto_adapt_enabled, lbl);
                         if ui.button(self.tr2("Use 720p30 (recommended)", "Pakai 720p30 (disarankan)")).clicked() {
                             self.profile.set_output_preset(OutputPreset::P720_30);
                         }
@@ -6493,19 +6635,20 @@ impl AdiStudio {
                     SettingsTab::Updates => {
                         ui.label(egui::RichText::new(self.tr("updates")).strong().color(TEXT));
                         ui.label(format!("AdiStudio {}. GitHub: 0xAstrophile/AdiStudio", update::CURRENT_VERSION));
-                        ui.checkbox(&mut self.profile.auto_check_updates, "Check automatically / Cek otomatis");
+                        let lbl = self.tr2("Check automatically", "Cek otomatis");
+                        ui.checkbox(&mut self.profile.auto_check_updates, lbl);
                         ui.horizontal(|ui| {
                             if ui.button(self.tr("check_updates")).clicked() {
                                 match update::check_latest() {
                                     Ok(info) => {
                                         if update::is_newer(&info.version, update::CURRENT_VERSION) {
                                             if info.version == self.profile.skipped_update_version {
-                                                self.update_status = format!("{} {} (skipped)", info.tag, self.tr("skip_version"));
+                                                self.update_status = format!("{} {} ({})", info.tag, self.tr("skip_version"), self.tr2("skipped", "dilewati"));
                                             } else {
-                                                self.update_status = format!("Update available: {}", info.tag);
+                                                self.update_status = format!("{}: {}", self.tr2("Update available", "Pembaruan tersedia"), info.tag);
                                             }
                                         } else {
-                                            self.update_status = "AdiStudio is up to date.".into();
+                                            self.update_status = self.tr2("AdiStudio is up to date.", "AdiStudio sudah versi terbaru.").into();
                                         }
                                         self.update_info = Some(info);
                                     }
@@ -6519,7 +6662,7 @@ impl AdiStudio {
                                         // the release SHA256SUMS.txt or nothing runs.
                                         match update::download_verified_setup(&info) {
                                             Ok(path) => {
-                                                self.update_status = format!("Verified {}. Launching installer...", path.display());
+                                                self.update_status = format!("{} {}. {}...", self.tr2("Verified", "Terverifikasi"), path.display(), self.tr2("Launching installer", "Menjalankan installer"));
                                                 let _ = std::process::Command::new(&path).spawn();
                                             }
                                             Err(e) => self.update_status = e,
@@ -6527,7 +6670,7 @@ impl AdiStudio {
                                     }
                                     if ui.button(self.tr("skip_version")).clicked() {
                                         self.profile.skipped_update_version = info.version.clone();
-                                        self.update_status = format!("Skipped {}", info.tag);
+                                        self.update_status = format!("{} {}", self.tr2("Skipped", "Dilewati"), info.tag);
                                     }
                                 }
                             }
@@ -6535,17 +6678,44 @@ impl AdiStudio {
                         if !self.update_status.is_empty() {
                             ui.label(egui::RichText::new(&self.update_status).size(11.5).color(DIM));
                         }
-                        ui.label(egui::RichText::new("The installer is only launched after its SHA256 matches the release SHA256SUMS.txt. Profile and session are preserved.").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("The installer is only launched after its SHA256 matches the release SHA256SUMS.txt. Profile and session are preserved.", "Installer hanya dijalankan setelah SHA256-nya cocok dengan SHA256SUMS.txt rilis. Profil dan sesi tetap terjaga.")).size(11.5).color(DIM));
                     }
                     SettingsTab::Hotkeys => {
-                        ui.label(egui::RichText::new("Click Bind, then press the key combination. Esc cancels.").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Click Bind, then press the key combination. Esc cancels.", "Klik Atur tombol, lalu tekan kombinasi tombolnya. Esc membatalkan.")).size(11.5).color(DIM));
                         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                             for (action, _default) in extras::HOTKEY_ACTIONS {
+                                let action_label = match *action {
+                                    "toggle_stream" => self.tr2("Toggle stream", "Mulai/akhiri streaming"),
+                                    "toggle_record" => self.tr2("Toggle recording", "Mulai/akhiri rekaman"),
+                                    "toggle_replay_buffer" => self.tr2("Toggle replay buffer", "Aktif/nonaktif replay buffer"),
+                                    "save_replay_clip" => self.tr2("Save replay clip", "Simpan klip replay"),
+                                    "toggle_studio_mode" => self.tr2("Toggle studio mode", "Aktif/nonaktif mode studio"),
+                                    "studio_transition" => self.tr2("Studio transition", "Transisi studio"),
+                                    "toggle_eco_mode" => self.tr2("Toggle eco mode", "Aktif/nonaktif mode eco"),
+                                    "toggle_preview" => self.tr2("Toggle preview", "Tampilkan/sembunyikan pratinjau"),
+                                    "toggle_mute_mic" => self.tr2("Toggle mic mute", "Bisukan/aktifkan mikrofon"),
+                                    "toggle_mute_desktop" => self.tr2("Toggle desktop mute", "Bisukan/aktifkan audio desktop"),
+                                    "fill_source" => self.tr2("Fill source", "Sumber memenuhi layar"),
+                                    "toggle_source_visible" => self.tr2("Toggle source visibility", "Tampilkan/sembunyikan sumber"),
+                                    "toggle_source_lock" => self.tr2("Toggle source lock", "Kunci/buka kunci sumber"),
+                                    "duplicate_source" => self.tr2("Duplicate source", "Duplikat sumber"),
+                                    "remove_source" => self.tr2("Remove source", "Hapus sumber"),
+                                    "rename_scene" => self.tr2("Rename scene", "Ganti nama scene"),
+                                    "undo" => self.tr2("Undo", "Urungkan"),
+                                    "redo" => self.tr2("Redo", "Ulangi"),
+                                    "toggle_live_feed_popout_lock" => self.tr2("Toggle Live Feed pop-out lock", "Kunci/buka kunci pop-out Live Feed"),
+                                    "counter_increment" => self.tr2("Counter +1", "Penghitung +1"),
+                                    "counter_decrement" => self.tr2("Counter -1", "Penghitung -1"),
+                                    "counter_reset" => self.tr2("Counter reset", "Reset penghitung"),
+                                    "timer_toggle" => self.tr2("Timer start/stop", "Mulai/hentikan timer"),
+                                    "soundboard_stop_all" => self.tr2("Soundboard stop all", "Hentikan semua soundboard"),
+                                    other => other,
+                                };
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(*action).size(12.0).color(TEXT));
+                                    ui.label(egui::RichText::new(action_label).size(12.0).color(TEXT));
                                     let current = self.profile.hotkeys.get(*action).cloned().unwrap_or_default();
-                                    ui.label(egui::RichText::new(if current.is_empty() { "(unbound)".into() } else { current }).size(12.0).color(DIM));
-                                    if ui.button("Bind").clicked() {
+                                    ui.label(egui::RichText::new(if current.is_empty() { self.tr2("(unbound)", "(belum diatur)").into() } else { current }).size(12.0).color(DIM));
+                                    if ui.button(self.tr2("Bind", "Atur tombol")).clicked() {
                                         self.binding_action = Some(action.to_string());
                                     }
                                     if ui.button(self.tr2("Clear", "Bersihkan")).clicked() {
@@ -6557,10 +6727,10 @@ impl AdiStudio {
                         if ui.button(self.tr2("Reset hotkeys", "Reset pintasan")).clicked() {
                             self.profile.hotkeys = extras::default_hotkey_map();
                         }
-                        ui.label(egui::RichText::new("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.").size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.", "Ctrl+1-9 ganti scene, Ctrl+0 reset skala UI.")).size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.8");
+                        ui.heading("AdiStudio 1.0.9");
                         ui.label(self.tr2("Native Rust live studio. Not affiliated with TikTok or ByteDance.", "Studio LIVE Rust native. Tidak berafiliasi dengan TikTok atau ByteDance."));
                         ui.add_space(6.0);
                         if ui.button(self.tr2("Run Hardware Probe", "Jalankan Cek Hardware")).clicked() {
@@ -6579,7 +6749,7 @@ impl AdiStudio {
                         }
                     }
                 }
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 if ui.button(self.tr2("Close", "Tutup")).clicked() {
                     self.show_settings = false;
                 }
@@ -6656,6 +6826,13 @@ fn apply_named_font(ctx: &egui::Context, family: &str) -> bool {
     false
 }
 
+/// Ease-out cubic for short UI transitions (notice slide/fade).
+/// t in 0..1 -> 0..1, fast start, gentle settle; no overshoot.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 fn apply_theme(ctx: &egui::Context) {
     // DejaVu Sans as fallback so symbols/accents in user-entered names
     // never render as tofu boxes with the default egui font.
@@ -6685,7 +6862,18 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.widgets.active.bg_fill = BLUE;
     style.visuals.selection.bg_fill = BLUE;
     style.visuals.slider_trailing_fill = true;
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    // Compact density (reference-like): tight but readable on low-spec
+    // 1366x768 laptops; control height stays >= 20px for click targets.
+    style.spacing.item_spacing = egui::vec2(5.0, 4.0);
+    style.spacing.button_padding = egui::vec2(6.0, 2.0);
+    style.spacing.window_margin = egui::Margin::same(5);
+    style.spacing.menu_margin = egui::Margin::same(4);
+    style.spacing.indent = 16.0;
+    style.spacing.icon_spacing = 3.0;
+    // Subtle modern motion: egui hover/press/selection transitions.
+    // Short and purposeful; no continuous repaint (adaptive repaint
+    // in update() stays in charge on low-spec laptops).
+    style.animation_time = 0.12;
     ctx.set_style_of(egui::Theme::Dark, style);
     ctx.set_theme(egui::Theme::Dark);
 }
@@ -7128,6 +7316,7 @@ fn main() -> eframe::Result {
     let demo_hub = args.iter().any(|a| a == "--demo-hub");
     let demo_camera = args.iter().any(|a| a == "--demo-camera");
     let demo_phone = args.iter().any(|a| a == "--demo-phone");
+    let demo_iphone = args.iter().any(|a| a == "--demo-iphone");
     let demo_livefeed = args.iter().any(|a| a == "--demo-livefeed");
     let demo_detached = args.iter().any(|a| a == "--demo-detached");
     let options = eframe::NativeOptions {
@@ -7149,10 +7338,34 @@ fn main() -> eframe::Result {
             if demo_phone {
                 app.phone_popup = Some(extras::CastKind::IphoneAirPlay);
             }
+            if demo_iphone {
+                app.phone_popup = Some(extras::CastKind::IphoneUsb);
+            }
             app.show_live_feed_settings = demo_livefeed;
             app.detached_preview = demo_detached;
             if demo_detached { app.notice = Some("Profile saved.".into()); }
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod animation_tests {
+    use super::ease_out;
+
+    #[test]
+    fn ease_out_bounds_and_monotonic() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert_eq!(ease_out(-1.0), 0.0);
+        assert_eq!(ease_out(2.0), 1.0);
+        let mut prev = 0.0;
+        for i in 0..=10 {
+            let v = ease_out(i as f32 / 10.0);
+            assert!(v >= prev && v <= 1.0);
+            prev = v;
+        }
+        // Fast start: halfway through time is most of the way there.
+        assert!(ease_out(0.5) > 0.8);
+    }
 }

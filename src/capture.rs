@@ -210,6 +210,13 @@ pub fn start_provider_cfg(
                 run_media(state, stop, &path, control, audio_state);
             }))
         }
+        SourceKind::IphoneUsb => {
+            let state = state.clone();
+            let stop = stop.clone();
+            Some(std::thread::spawn(move || {
+                crate::iphone::run_iphone_usb(state, stop);
+            }))
+        }
         SourceKind::MobileCast | SourceKind::Guest => {
             let state = state.clone();
             let stop = stop.clone();
