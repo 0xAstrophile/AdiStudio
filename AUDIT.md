@@ -938,3 +938,9 @@ report from her laptop. Bar 100% NOT reached; do not claim/notify
   shape, immediate first poll, escalating backoff/stop, diag status.
   QR confirm still unproven.
 - Tests: cargo test 97 passed, 0 failed, 4 ignored.
+
+## 1.0.12 (2026-12-26)
+Login rebuilt on proven reference pattern: isolated TikTok login
+window (own profile, real /login/qrcode page, session imported
+locally with consent). Research: RESEARCH_112_LOGIN.md. 98 tests
+passed. Login NOT proven until Ximena's laptop.

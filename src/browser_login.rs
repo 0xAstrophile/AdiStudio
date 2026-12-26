@@ -49,6 +49,14 @@ pub fn detect_profiles() -> Vec<BrowserProfile> {
     }
     #[cfg(windows)]
     {
+        // AdiStudio's own isolated login profile first: the proven
+        // reference pattern (isolated browser login window, session
+        // cookie captured from its own profile). Custom
+        // --user-data-dir profiles are not app-bound (v20) encrypted
+        // by Chromium, so the session stays readable v10/DPAPI.
+        if let Some(dir) = login_profile_dir() {
+            collect_chromium(&mut out, "AdiStudio Login", &dir);
+        }
         if let Some(local) = env_path("LOCALAPPDATA") {
             collect_chromium(&mut out, "Microsoft Edge", &local.join("Microsoft/Edge/User Data"));
             collect_chromium(&mut out, "Google Chrome", &local.join("Google/Chrome/User Data"));
@@ -889,5 +897,83 @@ mod tests {
             cols,
             vec!["creation_utc", "host_key", "name", "value", "encrypted_value"]
         );
+    }
+}
+
+/// AdiStudio's isolated login profile (reference pattern: isolated
+/// browser login window for *.tiktok.com, only the session cookie
+/// is captured). Lives beside the DPAPI session file.
+pub fn login_profile_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env_path("APPDATA").map(|a| a.join("AdiStudio/login-profile"))
+    }
+    #[cfg(not(windows))]
+    {
+        env_path("HOME").map(|h| h.join(".local/share/AdiStudio/login-profile"))
+    }
+}
+
+/// Browser executable candidates for the isolated login window,
+/// Edge first (always on Windows), then Chrome, then Brave.
+pub fn login_browser_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = env_path(var) {
+                out.push(base.join("Microsoft/Edge/Application/msedge.exe"));
+                out.push(base.join("Google/Chrome/Application/chrome.exe"));
+                out.push(base.join("BraveSoftware/Brave-Browser/Application/brave.exe"));
+            }
+        }
+    }
+    out
+}
+
+/// Launch args for the isolated login window: dedicated profile,
+/// app window (no tabs/extensions), real visible TikTok QR login
+/// page (twitcher-proven: the page itself polls check_qrconnect;
+/// headless/hidden never confirms). User can switch to password
+/// login in that window; either way the session cookie lands in
+/// this profile and AdiStudio imports it locally with consent.
+pub fn login_window_args(profile_dir: &Path) -> Vec<String> {
+    vec![
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-extensions".into(),
+        "--app=https://www.tiktok.com/login/qrcode".into(),
+    ]
+}
+
+/// Open the isolated login window. Returns the browser name used.
+pub fn open_login_window() -> Result<String, String> {
+    let dir = login_profile_dir().ok_or("folder profil login tidak ditemukan")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("profil login tidak bisa dibuat: {e}"))?;
+    for exe in login_browser_candidates() {
+        if exe.is_file() {
+            let name = exe
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "browser".into());
+            std::process::Command::new(&exe)
+                .args(login_window_args(&dir))
+                .spawn()
+                .map_err(|e| format!("jendela login tidak bisa dibuka: {e}"))?;
+            return Ok(name);
+        }
+    }
+    Err("Edge/Chrome/Brave tidak ditemukan untuk jendela login".into())
+}
+
+#[cfg(test)]
+mod login_window_tests {
+    #[test]
+    fn login_window_uses_isolated_profile_and_qrcode_page() {
+        let args = super::login_window_args(std::path::Path::new("C:/AdiStudio/login-profile"));
+        assert!(args[0].contains("--user-data-dir=") && args[0].contains("login-profile"));
+        assert!(args.iter().any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
+        assert!(!args.iter().any(|a| a.contains("headless")));
     }
 }

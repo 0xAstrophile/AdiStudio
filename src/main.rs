@@ -4867,11 +4867,17 @@ impl AdiStudio {
                     if ui
                         .add_enabled(
                             self.auto_consent && self.auto_rx.is_none(),
-                            egui::Button::new("Buka TikTok di Browser + Tunggu Otomatis"),
+                            egui::Button::new("Login di Jendela TikTok (QR/Password) + Otomatis"),
                         )
                         .clicked()
                     {
-                        open_url("https://www.tiktok.com/login");
+                        // Proven pattern: isolated login window
+                        // (own profile, real visible QR page), then
+                        // poll that profile + user browsers.
+                        match browser_login::open_login_window() {
+                            Ok(_) => {}
+                            Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
+                        }
                         self.start_auto_import(true);
                     }
                     if self.auto_rx.is_some() && ui.button("Batal").clicked() {
