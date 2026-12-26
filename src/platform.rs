@@ -131,6 +131,9 @@ fn unprotect(data: &[u8]) -> Vec<u8> {
 /// DPAPI-unprotect bytes for the current Windows user (browser
 /// cookie key import). On non-Windows this is identity, which makes
 /// Chromium key import fail its length check honestly.
+pub fn protect_bytes(data: &[u8]) -> Vec<u8> {
+    protect(data)
+}
 pub fn unprotect_bytes(data: &[u8]) -> Vec<u8> {
     unprotect(data)
 }

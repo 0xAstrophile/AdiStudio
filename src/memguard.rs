@@ -15,6 +15,9 @@ pub struct MemSnapshot {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub process_rss_bytes: u64,
+    /// AdiStudio CPU as % of total machine capacity (Task Manager
+    /// style), measured between snapshots. 0 until second snapshot.
+    pub cpu_percent: f32,
 }
 
 impl MemSnapshot {
@@ -213,6 +216,7 @@ pub fn snapshot() -> MemSnapshot {
             total_bytes: total,
             available_bytes: avail,
             process_rss_bytes: rss,
+            cpu_percent: cpu_percent(),
         }
     }
     #[cfg(windows)]
@@ -262,7 +266,78 @@ fn windows_snapshot() -> MemSnapshot {
         total_bytes: total,
         available_bytes: avail,
         process_rss_bytes: rss,
+        cpu_percent: cpu_percent(),
     }
+}
+
+/// Process CPU time in milliseconds (user+kernel), platform source.
+fn process_cpu_ms() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // /proc/self/stat fields 14/15 (utime/stime, clock ticks).
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(rest) = stat.rsplit(") ").next() {
+                let f: Vec<&str> = rest.split_whitespace().collect();
+                // rest starts at field 3, so utime=idx 11, stime=12.
+                if f.len() > 12 {
+                    let ticks: u64 = f[11].parse().unwrap_or(0) + f[12].parse::<u64>().unwrap_or(0);
+                    return ticks * 10; // USER_HZ=100 on Linux x86_64
+                }
+            }
+        }
+        0
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let ok = unsafe {
+            GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).is_ok()
+        };
+        if ok {
+            let to_ms = |t: FILETIME| {
+                (((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64) / 10_000
+            };
+            return to_ms(k) + to_ms(u);
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        0
+    }
+}
+
+/// CPU % of total capacity between snapshot() calls (Task Manager
+/// semantics: 100% = every core busy).
+fn cpu_percent() -> f32 {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let cpu = process_cpu_ms();
+    let mut last = LAST.lock().unwrap();
+    let pct = match *last {
+        Some((t, prev)) if cpu >= prev => {
+            let wall = now.duration_since(t).as_millis() as f64;
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1) as f64;
+            if wall > 50.0 {
+                ((cpu - prev) as f64 / wall / cores * 100.0) as f32
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+    *last = Some((now, cpu));
+    pct.clamp(0.0, 100.0)
 }
 
 pub fn describe(s: &MemSnapshot) -> String {
@@ -334,6 +409,7 @@ mod tests {
             total_bytes: 4096 * MB,
             available_bytes: 256 * MB,
             process_rss_bytes: 200 * MB,
+            cpu_percent: 0.0,
         };
         assert_eq!(g.update(&tight), GuardLevel::Eco);
         assert!(g.preview_scale() < GuardLevel::Reduced.preview_scale());

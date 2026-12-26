@@ -296,6 +296,57 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
     let x_end = ((dx + dw).ceil() as i32).min(dst.width as i32);
     let y_end = ((dy + dh).ceil() as i32).min(dst.height as i32);
     let opacity = src.opacity.clamp(0.0, 1.0);
+
+    // Fast path (the common capture case): no filters/chroma/sharpen/
+    // corners/border, full opacity. Integer nearest mapping + direct
+    // byte copy instead of float math per pixel. Alpha is blended
+    // only when the source pixel is not opaque.
+    let plain = opacity >= 0.999
+        && !src.chroma_enabled
+        && src.sharpen <= 0.0
+        && src.rounded_corners <= 0.0
+        && src.border_width <= 0.0
+        && src.brightness == 0.0
+        && src.contrast == 1.0
+        && src.saturation == 1.0
+        && src.lut_path.is_empty()
+        && src.beauty_brighten == 0.0
+        && src.beauty_warmth == 0.0
+        && src.beauty_smooth == 0.0;
+    if plain {
+        let cols: Vec<usize> = (x_start..x_end)
+            .map(|xx| {
+                let mut u = (xx as f32 + 0.5 - dx) / dw;
+                if src.flip_h { u = 1.0 - u; }
+                let sx = (sx0 + u.clamp(0.0, 0.999_999) * (sx1 - sx0)) as u32;
+                sx.min(img.width - 1) as usize
+            })
+            .collect();
+        for yy in y_start..y_end {
+            let mut v = (yy as f32 + 0.5 - dy) / dh;
+            if !(0.0..1.0).contains(&v) { continue; }
+            if src.flip_v { v = 1.0 - v; }
+            let sy = ((sy0 + v * (sy1 - sy0)) as u32).min(img.height - 1) as usize;
+            let srow = sy * img.width as usize * 4;
+            let drow = yy as usize * dst.width as usize * 4;
+            for (i, &sx) in cols.iter().enumerate() {
+                let si = srow + sx * 4;
+                let di = drow + (x_start as usize + i) * 4;
+                let a = img.rgba[si + 3];
+                if a == 255 {
+                    dst.rgba[di..di + 4].copy_from_slice(&img.rgba[si..si + 4]);
+                } else if a > 0 {
+                    let af = a as u32;
+                    for c in 0..3 {
+                        dst.rgba[di + c] = ((img.rgba[si + c] as u32 * af
+                            + dst.rgba[di + c] as u32 * (255 - af)) / 255) as u8;
+                    }
+                    dst.rgba[di + 3] = 255;
+                }
+            }
+        }
+        return;
+    }
     // Resolve LUT once per source/frame, not hash+lock per pixel.
     let lut = lut_for(&src.lut_path);
     for yy in y_start..y_end {
@@ -597,6 +648,7 @@ fn render_sources(
                 }
             }
             SourceKind::Chatbox => draw_chatbox(dst, src, rect, chatbox_message_limit),
+            SourceKind::AiCohost => draw_cohost(dst, src, rect),
             SourceKind::Counter => draw_counter(dst, src, rect),
             SourceKind::Group => {
                 // render children into a transparent temp at group size, then
@@ -633,6 +685,97 @@ fn render_sources(
                 }
             }
         }
+    }
+}
+
+
+/// AI Co-host HUD: code-drawn flat hologram ring face, mouth/level
+/// follows speech, caption + viewer, honest AI badge, gift burst.
+fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    let hud = crate::cohost::hud();
+    let (dx, dy, dw, dh) = rect;
+    if dw < 40.0 || dh < 40.0 { return; }
+    let put = |dst: &mut Frame, x: i32, y: i32, c: [u8; 4]| {
+        if x >= 0 && y >= 0 && x < dst.width as i32 && y < dst.height as i32 {
+            let di = ((y as u32 * dst.width + x as u32) * 4) as usize;
+            let a = c[3] as u32;
+            for i in 0..3 {
+                dst.rgba[di + i] = ((c[i] as u32 * a + dst.rgba[di + i] as u32 * (255 - a)) / 255) as u8;
+            }
+            dst.rgba[di + 3] = 255;
+        }
+    };
+    // panel
+    for yy in dy as i32..(dy + dh) as i32 {
+        for xx in dx as i32..(dx + dw) as i32 {
+            put(dst, xx, yy, [6, 18, 28, 205]);
+        }
+    }
+    let cx = dx + dw / 2.0;
+    let cy = dy + dh * 0.36;
+    let r = dw.min(dh) * 0.26;
+    let level = hud.level();
+    let gift = hud.gift_active();
+    // rings (gift = gold burst ring)
+    for ring in 0..3 {
+        let rr = r * (1.0 + ring as f32 * 0.16) + if gift { 6.0 } else { 0.0 };
+        let col = if gift && ring == 1 { [255, 196, 64, 255] } else { [64, 200, 235, 220 - ring * 55] };
+        let steps = 90;
+        for i in 0..steps {
+            let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+            for t in 0..2 {
+                put(dst, (cx + (rr + t as f32) * a.cos()) as i32, (cy + (rr + t as f32) * a.sin() * 0.92) as i32, col);
+            }
+        }
+    }
+    // eyes
+    for sgn in [-1.0f32, 1.0] {
+        let ex = cx + sgn * r * 0.38;
+        let ey = cy - r * 0.18;
+        for yy in -2..=2 { for xx in -4..=4 {
+            put(dst, (ex + xx as f32) as i32, (ey + yy as f32) as i32, [140, 230, 255, 255]);
+        }}
+    }
+    // mouth: bar height follows speech level
+    let mh = 1.0 + level * (r * 0.10).max(3.0);
+    for yy in (-mh as i32)..=(mh as i32) {
+        for xx in (-(r * 0.34) as i32)..=((r * 0.34) as i32) {
+            put(dst, (cx + xx as f32) as i32, (cy + r * 0.34 + yy as f32) as i32, [64, 200, 235, 255]);
+        }
+    }
+    // name + AI badge + caption
+    let name = if hud.name.is_empty() { "Jarvis".to_string() } else { hud.name.clone() };
+    let mut title = Source::new(0, SourceKind::Text, 0);
+    title.text = format!("{name}  [AI]");
+    title.font_size = 30.0;
+    title.text_color = [140, 230, 255];
+    title.opacity = src.opacity;
+    draw_text(dst, &title, (dx, dy + dh * 0.64, dw, dh * 0.12), dst.height as f32);
+    if !hud.caption.is_empty() {
+        let mut cap = Source::new(0, SourceKind::Text, 0);
+        let full = if hud.viewer.is_empty() {
+            hud.caption.clone()
+        } else {
+            format!("@{}: {}", hud.viewer, hud.caption)
+        };
+        // Wrap to short lines so caption stays inside the HUD.
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in full.split_whitespace() {
+            if cur.chars().count() + word.chars().count() > 26 && !cur.is_empty() {
+                lines.push(cur);
+                cur = String::new();
+                if lines.len() >= 3 { break; }
+            }
+            if !cur.is_empty() { cur.push(' '); }
+            cur.push_str(word);
+        }
+        if lines.len() < 3 && !cur.is_empty() { lines.push(cur); }
+        cap.text = lines.join("\n");
+        cap.font_size = 18.0;
+        cap.text_color = [235, 245, 250];
+        cap.opacity = src.opacity;
+        draw_text(dst, &cap, (dx + dw * 0.05, dy + dh * 0.76, dw * 0.9, dh * 0.22), dst.height as f32);
     }
 }
 

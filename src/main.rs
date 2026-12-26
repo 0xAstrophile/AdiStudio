@@ -7,6 +7,7 @@ mod audio;
 mod browser;
 mod browser_login;
 mod capture;
+mod cohost;
 #[cfg(not(windows))]
 mod capture_linux;
 #[cfg(windows)]
@@ -322,7 +323,28 @@ struct AdiStudio {
     auto_update_checked: bool,
     device_enum_cache: Option<(Instant, Vec<String>, Vec<String>)>,
     update_rx: Option<mpsc::Receiver<Result<update::ReleaseInfo, String>>>,
+    // 1.0.18: measured preview pacing (real fps in status bar)
+    preview_fps: f32,
+    preview_last_upload: Option<Instant>,
+    preview_compose_ms: f32,
+    show_cohost: bool,
+    cohost_queue: cohost::Queue,
+    cohost_brain: Option<cohost::Brain>,
+    cohost_status: String,
+    cohost_brain_label: String,
+    cohost_test_user: String,
+    cohost_test_text: String,
+    cohost_pending: Option<(cohost::Event, String)>,
+    cohost_gemini_input: String,
+    cohost_reader_rx: Option<mpsc::Receiver<cohost::Event>>,
+    cohost_reader_stop: Arc<AtomicBool>,
+    cohost_gemini_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    cohost_gemini_event: Option<cohost::Event>,
+    cohost_last_speak: Instant,
+    cohost_last_event: Instant,
+    cohost_speaking_until: Instant,
 }
+
 
 impl AdiStudio {
     fn new(demo: bool) -> Self {
@@ -480,6 +502,25 @@ impl AdiStudio {
             auto_update_checked: false,
             device_enum_cache: None,
             update_rx: None,
+            preview_fps: 0.0,
+            preview_last_upload: None,
+            preview_compose_ms: 0.0,
+            show_cohost: false,
+            cohost_queue: cohost::Queue::new(),
+            cohost_brain: None,
+            cohost_status: String::new(),
+            cohost_brain_label: "Template".into(),
+            cohost_test_user: "Rina".into(),
+            cohost_test_text: "halo bang, lagi main apa?".into(),
+            cohost_pending: None,
+            cohost_gemini_input: String::new(),
+            cohost_reader_rx: None,
+            cohost_reader_stop: Arc::new(AtomicBool::new(true)),
+            cohost_gemini_rx: None,
+            cohost_gemini_event: None,
+            cohost_last_speak: Instant::now() - Duration::from_secs(60),
+            cohost_last_event: Instant::now(),
+            cohost_speaking_until: Instant::now(),
         };
         app.language_id = app.profile.language_id;
         app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
@@ -544,6 +585,445 @@ impl AdiStudio {
         let idx = self.profile.active_scene;
         &mut self.profile.scenes[idx]
     }
+    // ---------- AI Co-host (Jarvis) ----------
+    fn cohost_brain(&mut self) -> &mut cohost::Brain {
+        if self.cohost_brain.is_none() {
+            self.cohost_brain = Some(cohost::Brain::new(
+                cohost::Persona::from_str(&self.profile.cohost_persona),
+                &self.profile.cohost_name.clone(),
+                &self.profile.cohost_topic.clone(),
+                &self.profile.cohost_banned.clone(),
+            ));
+        }
+        self.cohost_brain.as_mut().unwrap()
+    }
+    fn cohost_refresh_brain(&mut self) {
+        self.cohost_brain = None;
+        let _ = self.cohost_brain();
+    }
+    fn cohost_ensure_hud(&mut self) {
+        let exists = self
+            .active_scene()
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::AiCohost);
+        if !exists {
+            let mut src = self.profile.new_source(SourceKind::AiCohost);
+            src.name = format!("{} HUD", self.profile.cohost_name);
+            src.x = 0.72;
+            src.y = 0.04;
+            src.w = 0.26;
+            src.h = 0.52;
+            let id = src.id;
+            self.active_scene_mut().sources.push(src);
+            self.selected_source = Some(id);
+        }
+    }
+    fn cohost_speak(&mut self, ev: &cohost::Event, reply: String) {
+        let dur = cohost::speak_duration(&reply);
+        cohost::set_hud(cohost::HudState {
+            enabled: true,
+            name: self.profile.cohost_name.clone(),
+            caption: reply.clone(),
+            viewer: cohost::safe_name(&ev.user),
+            speaking_until: Some(Instant::now() + dur),
+            gift_until: if ev.priority == cohost::Priority::Gift {
+                Some(Instant::now() + Duration::from_secs(6))
+            } else {
+                cohost::hud().gift_until
+            },
+            brain: self.cohost_brain_label.clone(),
+        });
+        if !self.profile.cohost_muted {
+            if self.tts.is_none() {
+                self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+            }
+            if let Some(tts) = &self.tts {
+                tts.speak(&reply);
+            }
+        }
+        self.cohost_last_speak = Instant::now();
+        self.cohost_speaking_until = Instant::now() + dur;
+        self.cohost_status = format!("{}: {reply}", self.profile.cohost_name);
+    }
+    fn cohost_start_reader(&mut self) {
+        if self.cohost_reader_rx.is_some() {
+            return;
+        }
+        let username = self
+            .session
+            .as_ref()
+            .map(|s| s.username.clone())
+            .unwrap_or_default();
+        if username.trim().is_empty() {
+            self.cohost_status = self
+                .tr2(
+                    "Jarvis on (template brain). Sign in first so Jarvis can read your LIVE comments; manual test below works now.",
+                    "Jarvis nyala (otak template). Masuk dulu supaya Jarvis bisa baca komentar LIVE kamu; tes manual di bawah langsung jalan.",
+                )
+                .into();
+            return;
+        }
+        let url = format!("https://www.tiktok.com/@{}/live", username.trim_start_matches('@'));
+        match browser_login::open_isolated_window(&url) {
+            Ok(_) => {
+                self.cohost_status = self
+                    .tr2(
+                        "Jarvis on. Reading comments from your LIVE page in the isolated window.",
+                        "Jarvis nyala. Membaca komentar dari halaman LIVE kamu di jendela terisolasi.",
+                    )
+                    .into();
+            }
+            Err(e) => {
+                self.cohost_status = format!("Jarvis nyala (template). Jendela LIVE gagal dibuka: {e}");
+                return;
+            }
+        }
+        let (tx, rx) = mpsc::channel::<cohost::Event>();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.cohost_reader_stop = stop.clone();
+        self.cohost_reader_rx = Some(rx);
+        std::thread::spawn(move || {
+            // DOM scrape of the own LIVE page chat. Heuristic selectors;
+            // dedupe/filter happen in the queue. Honest failure: no
+            // events, panel status explains manual test.
+            let js = r#"(()=>{const out=[];const seen=new Set();
+              const nodes=document.querySelectorAll('[data-e2e*="chat"],[data-e2e*="comment"],[class*="ChatMessage"],[class*="chat-message"]');
+              nodes.forEach(n=>{const t=(n.innerText||'').trim();if(!t||t.length>220||seen.has(t))return;seen.add(t);
+                const lines=t.split('\n').map(s=>s.trim()).filter(Boolean);
+                if(lines.length>=2)out.push({user:lines[0],text:lines.slice(1).join(' ')});
+                else{const m=t.match(/^([^:]{2,30}):\s*(.+)$/);if(m)out.push({user:m[1],text:m[2]});}});
+              return JSON.stringify(out.slice(-40));})()"#;
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(v) = browser_login::isolated_evaluate(js) {
+                    if let Some(text) = v.as_str() {
+                        if let Ok(items) =
+                            serde_json::from_str::<Vec<serde_json::Value>>(text)
+                        {
+                            for item in items {
+                                let user = item["user"].as_str().unwrap_or("").to_string();
+                                let text = item["text"].as_str().unwrap_or("").to_string();
+                                if user.is_empty() || text.is_empty() {
+                                    continue;
+                                }
+                                let lower = text.to_ascii_lowercase();
+                                let (priority, gift_name) =
+                                    if lower.contains("sent ") || lower.contains("mengirim") {
+                                        (cohost::Priority::Gift, text.clone())
+                                    } else if lower.contains("joined")
+                                        || lower.contains("bergabung")
+                                    {
+                                        (cohost::Priority::NewViewer, String::new())
+                                    } else {
+                                        (cohost::Priority::Comment, String::new())
+                                    };
+                                let _ = tx.send(cohost::Event {
+                                    user,
+                                    text,
+                                    priority,
+                                    gift_name,
+                                });
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    }
+    fn cohost_set_enabled(&mut self, on: bool) {
+        self.profile.cohost_enabled = on;
+        if on {
+            self.cohost_ensure_hud();
+            self.cohost_refresh_brain();
+            self.cohost_brain_label = if cohost::load_gemini_key().is_some() {
+                "Gemini".into()
+            } else {
+                "Template".into()
+            };
+            self.cohost_start_reader();
+            let greet = cohost::Event {
+                user: String::new(),
+                text: String::new(),
+                priority: cohost::Priority::Idle,
+                gift_name: String::new(),
+            };
+            self.cohost_queue.push(greet, "");
+            self.cohost_last_event = Instant::now();
+        } else {
+            self.cohost_reader_stop.store(true, Ordering::Relaxed);
+            self.cohost_reader_rx = None;
+            self.cohost_queue.clear();
+            self.cohost_pending = None;
+            cohost::set_hud(cohost::HudState {
+                enabled: false,
+                name: self.profile.cohost_name.clone(),
+                ..Default::default()
+            });
+            self.cohost_status = self.tr2("Jarvis off.", "Jarvis mati.").into();
+        }
+    }
+    fn cohost_tick(&mut self) {
+        if !self.profile.cohost_enabled {
+            return;
+        }
+        if let Some(rx) = &self.cohost_reader_rx {
+            while let Ok(ev) = rx.try_recv() {
+                let banned = self.profile.cohost_banned.clone();
+                if self.cohost_queue.push(ev, &banned) {
+                    self.cohost_last_event = Instant::now();
+                }
+            }
+        }
+        // Gemini async result (fallback to template on any failure).
+        if let Some(rx) = &self.cohost_gemini_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.cohost_gemini_rx = None;
+                if let Some(ev) = self.cohost_gemini_event.take() {
+                    match result {
+                        Ok(reply) if !cohost::contains_bad(&reply, &self.profile.cohost_banned) => {
+                            self.cohost_brain_label = "Gemini".into();
+                            self.deliver_cohost_reply(ev, reply);
+                        }
+                        _ => {
+                            self.cohost_brain_label = "Template (Gemini gagal/kuota)".into();
+                            if let Some(reply) = self.cohost_brain().reply(&ev) {
+                                self.deliver_cohost_reply(ev, reply);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        if now < self.cohost_speaking_until || self.cohost_pending.is_some() || self.cohost_gemini_rx.is_some() {
+            return;
+        }
+        if now.duration_since(self.cohost_last_speak)
+            < Duration::from_secs(self.profile.cohost_cooldown_secs.max(2) as u64)
+        {
+            return;
+        }
+        // Idle talk when quiet for 45 s.
+        if self.cohost_queue.len() == 0
+            && now.duration_since(self.cohost_last_event) > Duration::from_secs(45)
+        {
+            self.cohost_last_event = now;
+            self.cohost_queue.push(
+                cohost::Event {
+                    user: String::new(),
+                    text: String::new(),
+                    priority: cohost::Priority::Idle,
+                    gift_name: String::new(),
+                },
+                "",
+            );
+        }
+        let Some(ev) = self.cohost_queue.pop() else {
+            return;
+        };
+        // Gemini only for real comments/gifts when a key exists.
+        if ev.priority >= cohost::Priority::Comment {
+            if let Some(key) = cohost::load_gemini_key() {
+                let prompt = self.cohost_brain().gemini_prompt(&ev);
+                let (tx, rx) = mpsc::channel();
+                self.cohost_gemini_rx = Some(rx);
+                self.cohost_gemini_event = Some(ev);
+                std::thread::spawn(move || {
+                    let _ = tx.send(cohost::gemini_reply(&key, &prompt));
+                });
+                return;
+            }
+        }
+        self.cohost_brain_label = "Template".into();
+        if let Some(reply) = self.cohost_brain().reply(&ev) {
+            self.deliver_cohost_reply(ev, reply);
+        }
+    }
+    fn deliver_cohost_reply(&mut self, ev: cohost::Event, reply: String) {
+        if self.profile.cohost_approve {
+            self.cohost_pending = Some((ev, reply));
+        } else {
+            self.cohost_speak(&ev, reply);
+        }
+    }
+    fn cohost_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new(self.tr2("AI Co-host — Jarvis", "AI Co-host — Jarvis"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(self.tr2(
+                    "Free, no API key needed. One button: Jarvis replies to viewers by name, thanks gifts, greets new viewers, and talks when quiet. Voice goes into your LIVE mix; HUD is on your scene.",
+                    "Gratis, tanpa API key. Satu tombol: Jarvis membalas penonton menyebut nama, berterima kasih gift, menyapa penonton baru, dan ngobrol saat sepi. Suara masuk mix LIVE; HUD terpasang di scene.",
+                ));
+                ui.add_space(6.0);
+                let on = self.profile.cohost_enabled;
+                let btn = egui::Button::new(
+                    egui::RichText::new(if on {
+                        self.tr2("Turn Jarvis OFF", "Matikan Jarvis")
+                    } else {
+                        self.tr2("Turn Jarvis ON", "Nyalakan Jarvis")
+                    })
+                    .color(egui::Color32::WHITE)
+                    .strong(),
+                )
+                .fill(if on { RED } else { BLUE })
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+                if ui.add(btn).clicked() {
+                    self.cohost_set_enabled(!on);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}: {}",
+                        self.tr2("Brain", "Otak"),
+                        self.cohost_brain_label
+                    ));
+                    let lbl_mute = self.tr2("Mute voice", "Bisukan suara");
+                    ui.checkbox(&mut self.profile.cohost_muted, lbl_mute);
+                    let lbl_appr = self.tr2("Approve first", "Setujui dulu");
+                    ui.checkbox(&mut self.profile.cohost_approve, lbl_appr);
+                });
+                if !self.cohost_status.is_empty() {
+                    ui.label(egui::RichText::new(&self.cohost_status).color(DIM).size(11.5));
+                }
+                if let Some((ev, reply)) = self.cohost_pending.clone() {
+                    ui.separator();
+                    ui.label(format!("{}: {reply}", cohost::safe_name(&ev.user)));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr2("Speak it", "Bacakan")).clicked() {
+                            self.cohost_pending = None;
+                            self.cohost_speak(&ev, reply.clone());
+                        }
+                        if ui.button(self.tr2("Skip", "Lewati")).clicked() {
+                            self.cohost_pending = None;
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(self.tr2("Manual test (works now, no LIVE needed)", "Tes manual (langsung jalan, tanpa LIVE)")).strong());
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Viewer", "Penonton"));
+                    ui.text_edit_singleline(&mut self.cohost_test_user);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Comment", "Komentar"));
+                    ui.text_edit_singleline(&mut self.cohost_test_text);
+                });
+                if ui.button(self.tr2("Send test comment", "Kirim komentar tes")).clicked() {
+                    if !self.profile.cohost_enabled {
+                        self.cohost_set_enabled(true);
+                    }
+                    let ev = cohost::Event {
+                        user: if self.cohost_test_user.trim().is_empty() {
+                            "Penonton".into()
+                        } else {
+                            self.cohost_test_user.clone()
+                        },
+                        text: self.cohost_test_text.clone(),
+                        priority: cohost::Priority::Comment,
+                        gift_name: String::new(),
+                    };
+                    let banned = self.profile.cohost_banned.clone();
+                    if self.cohost_queue.push(ev, &banned) {
+                        self.cohost_last_speak = Instant::now() - Duration::from_secs(60);
+                        self.cohost_speaking_until = Instant::now();
+                    } else {
+                        self.cohost_status = self.tr2(
+                            "Test comment filtered (spam/profanity/duplicate).",
+                            "Komentar tes tersaring (spam/kata kasar/duplikat).",
+                        ).into();
+                    }
+                }
+                ui.separator();
+                egui::CollapsingHeader::new(self.tr2("Persona & settings", "Persona & pengaturan")).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Name", "Nama"));
+                        if ui.text_edit_singleline(&mut self.profile.cohost_name).changed() {
+                            self.cohost_refresh_brain();
+                        }
+                    });
+                    let current = cohost::Persona::from_str(&self.profile.cohost_persona);
+                    egui::ComboBox::from_label(self.tr2("Persona", "Persona"))
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            for p in [
+                                cohost::Persona::Jarvis,
+                                cohost::Persona::Penyayang,
+                                cohost::Persona::Penjilat,
+                                cohost::Persona::Sarjana,
+                                cohost::Persona::Peramal,
+                            ] {
+                                if ui.selectable_label(current == p, p.label()).clicked() {
+                                    self.profile.cohost_persona = p.as_str().into();
+                                    self.cohost_refresh_brain();
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("LIVE topic", "Topik LIVE"));
+                        if ui.text_edit_singleline(&mut self.profile.cohost_topic).changed() {
+                            self.cohost_refresh_brain();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(self.tr2("Banned words (comma)", "Kata terlarang (koma)"));
+                        if ui.text_edit_singleline(&mut self.profile.cohost_banned).changed() {
+                            self.cohost_refresh_brain();
+                        }
+                    });
+                    let lbl_cd = self.tr2("Pause between replies (s)", "Jeda antar jawaban (detik)");
+                    ui.add(egui::Slider::new(&mut self.profile.cohost_cooldown_secs, 2..=30).text(lbl_cd));
+                    if ui.button(self.tr2("Add HUD to scene", "Pasang HUD ke scene")).clicked() {
+                        self.cohost_ensure_hud();
+                    }
+                });
+                ui.separator();
+                ui.label(egui::RichText::new(self.tr2("Gemini API key (optional, free quota)", "Gemini API key (opsional, kuota gratis)")).strong());
+                ui.label(egui::RichText::new(self.tr2(
+                    "Jarvis works without a key. With your own free key from Google AI Studio (aistudio.google.com/apikey) replies get smarter; free quota is limited per day, and Jarvis falls back to template automatically. Key is stored DPAPI-local, never shown in full or logged.",
+                    "Jarvis jalan tanpa key. Dengan key gratis milikmu dari Google AI Studio (aistudio.google.com/apikey) jawaban lebih pintar; kuota gratis terbatas per hari, dan Jarvis otomatis balik ke template. Key disimpan DPAPI lokal, tidak pernah ditampilkan utuh/di-log.",
+                )).color(DIM).size(11.5));
+                if let Some(key) = cohost::load_gemini_key() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Key: {}", cohost::masked_key(&key)));
+                        if ui.button(self.tr2("Test key", "Tes key")).clicked() {
+                            self.cohost_status = match cohost::gemini_reply(&key, "Balas satu kata: siap") {
+                                Ok(_) => self.tr2("Gemini key works.", "Key Gemini berfungsi.").into(),
+                                Err(e) => format!("Gemini: {e}"),
+                            };
+                        }
+                        if ui.button(self.tr2("Delete key", "Hapus key")).clicked() {
+                            cohost::delete_gemini_key();
+                            self.cohost_brain_label = "Template".into();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.cohost_gemini_input).password(true).hint_text("AIza..."));
+                    if ui.button(self.tr2("Save key", "Simpan key")).clicked() {
+                        let key = self.cohost_gemini_input.trim().to_string();
+                        if key.len() >= 20 {
+                            match cohost::save_gemini_key(&key) {
+                                Ok(()) => {
+                                    self.cohost_gemini_input.clear();
+                                    self.cohost_brain_label = "Gemini".into();
+                                    self.cohost_status = self.tr2("Gemini key saved locally.", "Key Gemini tersimpan lokal.").into();
+                                }
+                                Err(e) => self.cohost_status = e,
+                            }
+                        } else {
+                            self.cohost_status = self.tr2("Key looks too short.", "Key terlihat terlalu pendek.").into();
+                        }
+                    }
+                });
+            });
+        if !open {
+            self.show_cohost = false;
+        }
+    }
+
     fn selected(&self) -> Option<&Source> {
         let id = self.selected_source?;
         self.active_scene().sources.iter().find(|s| s.id == id)
@@ -866,7 +1346,8 @@ impl AdiStudio {
         } else {
             1.0
         };
-        let scale = 640.0 * guard_scale / cw.max(ch) as f32;
+        let preview_w = if self.preview_compose_ms > 26.0 { 480.0 } else { 640.0 };
+        let scale = preview_w * guard_scale / cw.max(ch) as f32;
         let w = ((cw as f32 * scale) as u32).max(16);
         let h = ((ch as f32 * scale) as u32).max(16);
         let frames = self.providers.frames();
@@ -917,6 +1398,7 @@ impl AdiStudio {
             };
         }
         self.preview_cache[slot_idx] = Some(cache_key);
+        let compose_t0 = Instant::now();
         let frame = compose::render_scene(
             &scene,
             w,
@@ -925,6 +1407,27 @@ impl AdiStudio {
             &mut self.images,
             self.profile.chatbox_message_limit,
         );
+        if slot == 0 {
+            let ms = compose_t0.elapsed().as_secs_f32() * 1000.0;
+            self.preview_compose_ms = if self.preview_compose_ms == 0.0 {
+                ms
+            } else {
+                self.preview_compose_ms * 0.8 + ms * 0.2
+            };
+            let now = Instant::now();
+            if let Some(prev) = self.preview_last_upload {
+                let dt = now.duration_since(prev).as_secs_f32();
+                if dt > 0.001 && dt < 2.0 {
+                    let fps = 1.0 / dt;
+                    self.preview_fps = if self.preview_fps == 0.0 {
+                        fps
+                    } else {
+                        self.preview_fps * 0.8 + fps * 0.2
+                    };
+                }
+            }
+            self.preview_last_upload = Some(now);
+        }
         let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &frame.rgba);
         let handle_slot = match slot {
             0 => &mut self.preview_texture,
@@ -1435,14 +1938,47 @@ impl eframe::App for AdiStudio {
         } else {
             0
         };
+        // A visible dynamic source (capture/camera/media) must pace
+        // the preview at capture cadence even while Offline: the old
+        // 500 ms idle repaint showed video at 2 fps, which reads as
+        // "lag" although CPU/RAM were tiny. Static scenes stay 2 fps.
+        let preview_dynamic = self
+            .profile
+            .scenes
+            .get(self.profile.active_scene)
+            .map(|sc| {
+                sc.sources.iter().any(|src| {
+                    src.visible
+                        && matches!(
+                            src.kind,
+                            SourceKind::DisplayCapture
+                                | SourceKind::WindowCapture
+                                | SourceKind::GameCapture
+                                | SourceKind::Camera
+                                | SourceKind::Media
+                                | SourceKind::MobileCast
+                                | SourceKind::IphoneUsb
+                                | SourceKind::Browser
+                                | SourceKind::Guest
+                                | SourceKind::PluginOverlay
+                                | SourceKind::ImageSlideshow
+                        )
+                })
+            })
+            .unwrap_or(false);
         let repaint_ms = if self.eco_mode && !active {
             1000
-        } else if active {
-            66u64.max(guard_cap_ms)
+        } else if active || preview_dynamic {
+            // 33 ms = 30 fps pacing matching capture; if compose is
+            // measurably slow on this laptop, ease to ~20 fps rather
+            // than queueing stale frames (output unaffected).
+            let base = if self.preview_compose_ms > 26.0 { 50 } else { 33 };
+            base.max(guard_cap_ms)
         } else {
             500
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        self.cohost_tick();
         if self.last_mem_check.elapsed() > Duration::from_secs(2) {
             self.mem_snapshot = memguard::snapshot();
             // Hysteresis: worsening applies at once, recovery needs
@@ -1779,7 +2315,10 @@ impl eframe::App for AdiStudio {
                                 self.show_live_summary = true;
                                 ui.close();
                             }
-                            if ui.button(self.tr("tutorial")).clicked() {
+                            if ui.button("AI Co-host").clicked() {
+                        self.show_cohost = true;
+                    }
+                    if ui.button(self.tr("tutorial")).clicked() {
                                 self.show_tutorial = true;
                                 ui.close();
                             }
@@ -1928,6 +2467,21 @@ impl eframe::App for AdiStudio {
                             )
                             .on_hover_text(memguard::describe(&self.mem_snapshot));
                         }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {:.0} fps - CPU {:.1}% - RAM {:.0} MB",
+                                self.tr2("Preview", "Pratinjau"),
+                                self.preview_fps,
+                                self.mem_snapshot.cpu_percent,
+                                self.mem_snapshot.process_rss_bytes as f64 / 1048576.0
+                            ))
+                            .color(DIM)
+                            .size(11.5),
+                        )
+                        .on_hover_text(self.tr2(
+                            "Measured preview frame rate and AdiStudio CPU/RAM. Low preview fps with low CPU means the source itself (browser/game) is slow.",
+                            "FPS pratinjau terukur + CPU/RAM AdiStudio. FPS pratinjau rendah tapi CPU rendah berarti sumbernya (browser/game) yang lambat.",
+                        ));
                         ui.label(
                             egui::RichText::new(format!(
                                 "{}x{} - {} FPS - {} kbps - {} {}",
@@ -3828,6 +4382,9 @@ impl AdiStudio {
         }
         if self.show_signin {
             self.signin_dialog(ctx);
+        }
+        if self.show_cohost {
+            self.cohost_dialog(ctx);
         }
         if self.show_manage_broadcast {
             self.manage_broadcast_dialog(ctx);
@@ -6725,6 +7282,9 @@ impl AdiStudio {
                     SourceKind::PluginOverlay => {
                         ui.label(egui::RichText::new(format!("Plugin entry: {}", src.media_path)).size(11.5).color(DIM));
                     }
+                    SourceKind::AiCohost => {
+                        ui.label(egui::RichText::new(self.tr2("Jarvis HUD. Control in AI Co-host panel (top bar).", "HUD Jarvis. Atur di panel AI Co-host (bar atas).")).size(11.5).color(DIM));
+                    }
                 }
                 ui.add_space(6.0);
                 let mut opacity = src.opacity;
@@ -7878,6 +8438,46 @@ fn apply_theme(ctx: &egui::Context) {
 
 /// Headless integration modes used by the audit tests (same engine as UI).
 fn cli_modes(args: &[String]) -> Option<i32> {
+    if args.iter().any(|a| a == "--bench-preview") {
+        // Honest preview-path measurement: compose one full-screen
+        // 1280x720 capture source into the 640x360 preview and into
+        // the 1280x720 output, exactly like the UI/engine do.
+        let mut src_frame = compose::Frame::new(1280, 720);
+        for (i, px) in src_frame.rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i / 1280) % 241) as u8;
+            px[2] = 128;
+            px[3] = 255;
+        }
+        let mut scene = model::Scene {
+            name: "bench".into(),
+            sources: vec![Source::new(1, SourceKind::WindowCapture, 0)],
+        };
+        scene.sources[0].x = 0.0;
+        scene.sources[0].y = 0.0;
+        scene.sources[0].w = 1.0;
+        scene.sources[0].h = 1.0;
+        let mut frames = std::collections::HashMap::new();
+        frames.insert(1u64, Arc::new(src_frame));
+        for (label, w, h) in [("preview 640x360", 640, 360), ("output 1280x720", 1280, 720)] {
+            let mut images = compose::ImageCache::new();
+            let n = 120;
+            let t0 = Instant::now();
+            let mut checksum = 0u64;
+            for _ in 0..n {
+                let f = compose::render_scene(&scene, w, h, &frames, &mut images, 6);
+                checksum = checksum.wrapping_add(f.rgba[100] as u64);
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            println!(
+                "bench {label}: {n} frames in {secs:.2}s = {:.1} fps compose, {:.2} ms/frame (checksum {checksum})",
+                n as f64 / secs.max(0.001),
+                secs * 1000.0 / n as f64
+            );
+        }
+        println!("{}", memguard::describe(&memguard::snapshot()));
+        return Some(0);
+    }
     if args.iter().any(|a| a == "--bench-encode") {
         // Honest encode measurement: software OpenH264 path timing +
         // process RSS. Hardware MF timing is laptop-only (probe lists it).
@@ -8311,6 +8911,7 @@ fn main() -> eframe::Result {
     }
     let demo = args.iter().any(|a| a.starts_with("--demo"));
     let demo_signin = args.iter().any(|a| a == "--demo-signin");
+    let demo_cohost = args.iter().any(|a| a == "--demo-cohost");
     let demo_hub = args.iter().any(|a| a == "--demo-hub");
     let demo_camera = args.iter().any(|a| a == "--demo-camera");
     let demo_phone = args.iter().any(|a| a == "--demo-phone");
@@ -8331,6 +8932,8 @@ fn main() -> eframe::Result {
             apply_theme(&cc.egui_ctx);
             let mut app = AdiStudio::new(demo);
             app.show_signin = demo_signin;
+            app.show_cohost = demo_cohost;
+            if demo_cohost { app.cohost_set_enabled(true); }
             app.show_extension_hub = demo_hub;
             app.show_camera_devices = demo_camera;
             if demo_phone {

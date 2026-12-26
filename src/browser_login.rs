@@ -1175,6 +1175,76 @@ pub fn session_from_cdp_cookies(result: &serde_json::Value) -> Option<Session> {
     session.is_logged_in().then_some(session)
 }
 
+
+/// Open the isolated profile window at a TikTok URL (own account
+/// LIVE page for AI Co-host comment reading). Same profile as login,
+/// so the proven session is already there.
+pub fn open_isolated_window(url: &str) -> Result<String, String> {
+    let dir = login_profile_dir().ok_or("folder profil login tidak ditemukan")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Some(port) = devtools_port(&dir) {
+        if crate::browser::http_get(port, "/json/version").is_ok() {
+            // Window already open: navigate it via CDP.
+            if let Ok(body) = crate::browser::http_get(port, "/json/list") {
+                if let Ok(targets) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(ws) = targets.as_array().and_then(|a| {
+                        a.iter()
+                            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                            .and_then(|t| t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()))
+                            .map(|s| s.to_string())
+                    }) {
+                        if let Ok(mut cdp) = crate::browser::Cdp::connect(&ws) {
+                            let _ = cdp.call("Page.navigate", serde_json::json!({"url": url}));
+                            return Ok("jendela terisolasi (sudah terbuka)".into());
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
+        }
+    }
+    for exe in login_browser_candidates() {
+        if exe.is_file() {
+            let mut args = login_window_args(&dir);
+            if let Some(last) = args.last_mut() {
+                *last = format!("--app={url}");
+            }
+            std::process::Command::new(&exe)
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("jendela LIVE tidak bisa dibuka: {e}"))?;
+            return Ok(exe.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+        }
+    }
+    Err("Edge/Chrome/Brave tidak ditemukan".into())
+}
+
+/// Evaluate JS in the isolated window page via CDP, return JSON value.
+pub fn isolated_evaluate(js: &str) -> Result<serde_json::Value, String> {
+    let dir = login_profile_dir().ok_or("profil tidak ditemukan")?;
+    let port = devtools_port(&dir).ok_or("jendela terisolasi belum terbuka")?;
+    let body = crate::browser::http_get(port, "/json/list")?;
+    let targets: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let ws = targets
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                .find(|t| t.get("url").and_then(|v| v.as_str()).map(|u| u.contains("tiktok.com")).unwrap_or(false))
+                .or_else(|| a.iter().find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page")))
+                .and_then(|t| t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()))
+                .map(|s| s.to_string())
+        })
+        .ok_or("halaman TikTok tidak ditemukan di jendela terisolasi")?;
+    let mut cdp = crate::browser::Cdp::connect(&ws)?;
+    let result = cdp.call(
+        "Runtime.evaluate",
+        serde_json::json!({"expression": js, "returnByValue": true}),
+    )?;
+    Ok(result["result"]["value"].clone())
+}
+
 /// Close the isolated login window politely via CDP
 /// Browser.close, after the user confirmed the imported
 /// account. Best-effort: the session is already captured.

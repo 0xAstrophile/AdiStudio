@@ -245,6 +245,7 @@ pub enum SourceKind {
     Guest,
     PluginOverlay,
     IphoneUsb,
+    AiCohost,
 }
 impl SourceKind {
     pub fn label(&self) -> &'static str {
@@ -267,6 +268,7 @@ impl SourceKind {
             SourceKind::Guest => "Guest Feed (Multi-Guest)",
             SourceKind::PluginOverlay => "Plugin Overlay",
             SourceKind::IphoneUsb => "iPhone USB",
+            SourceKind::AiCohost => "AI Co-host HUD",
         }
     }
     /// Bahasa Indonesia label, plain words for non-technical users.
@@ -292,6 +294,7 @@ impl SourceKind {
             SourceKind::Guest => "Tamu (Multi-Guest)",
             SourceKind::PluginOverlay => "Overlay Plugin",
             SourceKind::IphoneUsb => "iPhone USB",
+            SourceKind::AiCohost => "HUD AI Co-host",
         }
     }
     /// Label in the UI language (`language_id` = Bahasa Indonesia).
@@ -302,7 +305,7 @@ impl SourceKind {
             self.label()
         }
     }
-    pub fn all() -> [SourceKind; 18] {
+    pub fn all() -> [SourceKind; 19] {
         [
             SourceKind::DisplayCapture,
             SourceKind::WindowCapture,
@@ -322,6 +325,7 @@ impl SourceKind {
             SourceKind::PluginOverlay,
             SourceKind::Text,
             SourceKind::Color,
+            SourceKind::AiCohost,
         ]
     }
     /// Kinds backed by a live capture provider thread. `sync_providers`
@@ -715,7 +719,27 @@ pub struct Profile {
     pub pin_join_bar: bool,
     #[serde(default = "default_chatbox_message_limit")]
     pub chatbox_message_limit: u32,
+    /// AI Co-host (Jarvis): one-click, template brain by default.
+    #[serde(default)]
+    pub cohost_enabled: bool,
+    #[serde(default = "default_cohost_name")]
+    pub cohost_name: String,
+    #[serde(default = "default_cohost_persona")]
+    pub cohost_persona: String,
+    #[serde(default)]
+    pub cohost_topic: String,
+    #[serde(default)]
+    pub cohost_banned: String,
+    #[serde(default = "default_cohost_cooldown")]
+    pub cohost_cooldown_secs: u32,
+    #[serde(default)]
+    pub cohost_approve: bool,
+    #[serde(default)]
+    pub cohost_muted: bool,
 }
+pub fn default_cohost_name() -> String { "Jarvis".into() }
+pub fn default_cohost_persona() -> String { "jarvis".into() }
+pub fn default_cohost_cooldown() -> u32 { 8 }
 pub fn default_live_feed_filter() -> String { "all".into() }
 pub fn default_live_feed_font_px() -> f32 { 11.5 }
 pub fn default_popout_opacity() -> f32 { 1.0 }
@@ -808,6 +832,14 @@ impl Default for Profile {
             popout_click_through: false,
             pin_join_bar: false,
             chatbox_message_limit: default_chatbox_message_limit(),
+            cohost_enabled: false,
+            cohost_name: default_cohost_name(),
+            cohost_persona: default_cohost_persona(),
+            cohost_topic: String::new(),
+            cohost_banned: String::new(),
+            cohost_cooldown_secs: default_cohost_cooldown(),
+            cohost_approve: false,
+            cohost_muted: false,
         };
         let mut main = Scene {
             name: "Main".into(),
@@ -1050,8 +1082,8 @@ mod tests {
     }
 
     #[test]
-    fn source_kind_labels_bilingual_all_18() {
-        assert_eq!(SourceKind::all().len(), 18);
+    fn source_kind_labels_bilingual_all_19() {
+        assert_eq!(SourceKind::all().len(), 19);
         for kind in SourceKind::all() {
             assert!(!kind.label().trim().is_empty(), "{kind:?} EN label");
             assert!(!kind.label_id().trim().is_empty(), "{kind:?} ID label");
