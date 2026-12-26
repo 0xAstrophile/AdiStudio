@@ -326,6 +326,7 @@ pub fn run_browser_cfg(
         let mut st = state.lock().unwrap();
         st.running = true;
         st.error = None;
+        st.status = Some("Menyalakan browser kepala (Edge)…".into());
         st.width = cfg.width;
         st.height = cfg.height;
     }
@@ -701,6 +702,9 @@ fn session_inner(
                                 rgba: rgba.into_raw(),
                             }));
                             st.error = None;
+                            st.status = None;
+                            st.frames_received += 1;
+                            st.last_frame = Some(Instant::now());
                             if fps_since.elapsed() >= Duration::from_secs(1) {
                                 st.fps = frames as f32 / fps_since.elapsed().as_secs_f32();
                                 frames = 0;

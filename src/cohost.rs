@@ -595,6 +595,10 @@ pub struct HudState {
     /// Real gift-goal tally (coins from actual gifts) + target.
     pub gift_goal_current: u64,
     pub gift_goal_target: u64,
+    /// Head-browser status for stage + panel: empty once her head
+    /// frame is arriving; otherwise why it is still waiting
+    /// (starting / browser error). Never a substitute head.
+    pub head_status: String,
 }
 
 /// One recent-chat row on the stage. After Adi AI answers it, the
@@ -813,30 +817,69 @@ pub fn masked_key(key: &str) -> String {
     format!("••••{tail}")
 }
 
-/// One Gemini generateContent call. Key goes only to Google's
-/// endpoint in the x-goog-api-key header, never logged.
-pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
+/// Gemini models in order: Google's current suggestion first, then
+/// the latest alias, then a known-stable fallback. A 404 (model
+/// retired) automatically tries the next model instead of failing
+/// the reply (Ximena 22:53: pinned 2.0-flash retired under her).
+pub const GEMINI_MODELS: [&str; 3] = [
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+    "gemini-2.5-flash",
+];
+static GEMINI_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static GEMINI_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Live Gemini attempt status for the panel ("mencoba ulang…"),
+/// so a slow connection never looks like silent death.
+pub fn gemini_status() -> String {
+    GEMINI_STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+pub fn gemini_active_model() -> String {
+    let m = GEMINI_MODEL.lock().map(|s| s.clone()).unwrap_or_default();
+    if m.is_empty() { GEMINI_MODELS[0].to_string() } else { m }
+}
+fn set_gemini_status(s: String) {
+    if let Ok(mut g) = GEMINI_STATUS.lock() { *g = s; }
+}
+
+/// Human stage for a network failure: DNS / connect timeout / TLS /
+/// read timeout, with the likely fix. Never raw OS error soup.
+pub fn human_net_error(e: &str) -> String {
+    let l = e.to_lowercase();
+    if l.contains("dns") || l.contains("resolve") || l.contains("no such host") {
+        format!("DNS ke Google gagal, cek internet/DNS ({e})")
+    } else if l.contains("proxy") {
+        format!("Proxy sistem bermasalah untuk koneksi ke Google ({e})")
+    } else if l.contains("tls") || l.contains("certificate") {
+        format!("TLS ke Google gagal, cek jam/antivirus yang menyadap HTTPS ({e})")
+    } else if l.contains("10060") || l.contains("timed out") || l.contains("timeout") {
+        format!("Koneksi ke Google timeout, cek internet/firewall/antivirus ({e})")
+    } else if l.contains("10061") || l.contains("refused") {
+        format!("Koneksi ke Google ditolak, cek firewall/antivirus ({e})")
+    } else {
+        format!("Koneksi ke Google gagal, cek internet/firewall ({e})")
+    }
+}
+
+fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, String> {
     let body = serde_json::json!({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"maxOutputTokens": 120, "temperature": 0.8}
     })
     .to_string();
-    let resp = crate::platform::https_request(
+    let resp = crate::platform::https_request_pooled(
         "POST",
         "generativelanguage.googleapis.com",
-        // "-latest" alias: pinned 2.0-flash was retired and every
-        // call 404'd, silently dropping Adi AI to template answers.
-        "/v1beta/models/gemini-flash-latest:generateContent",
+        &format!("/v1beta/models/{model}:generateContent"),
         &[
             ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+            ("User-Agent".into(), "AdiStudio/1.0.28 (+https://github.com/0xAstrophile/AdiStudio)".into()),
             ("x-goog-api-key".into(), key.to_string()),
         ],
         Some(body.as_bytes()),
-    )?;
+    )
+    .map_err(|e| human_net_error(&e))?;
     if resp.status != 200 {
-        // Status first so rotation can spot quota/limit (429) and
-        // key problems (400/403); Google's own message follows so
-        // the panel can say exactly why in human words.
         let detail = serde_json::from_slice::<serde_json::Value>(&resp.body)
             .ok()
             .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
@@ -845,12 +888,13 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
             429 => "kuota/limit key habis",
             400 => "key tidak valid atau permintaan ditolak",
             401 | 403 => "key salah/dicabut atau API belum aktif",
-            404 => "model tidak ditemukan",
+            404 => "model tidak tersedia lagi",
             500..=599 => "server Gemini gangguan",
             _ => "Gemini menolak permintaan",
         };
-        return Err(format!("HTTP {} {human}: {}", resp.status, detail.chars().take(160).collect::<String>()));
+        return Err(format!("HTTP {} {human} (model {model}): {}", resp.status, detail.chars().take(160).collect::<String>()));
     }
+    if let Ok(mut g) = GEMINI_MODEL.lock() { *g = model.to_string(); }
     let v: serde_json::Value =
         serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
     let text = v["candidates"][0]["content"]["parts"][0]["text"]
@@ -863,6 +907,44 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
     } else {
         Ok(text.chars().take(300).collect())
     }
+}
+
+/// One Gemini reply with model fallback + connection retry:
+/// 404 -> next model at once; network failure -> retry same model
+/// with backoff (0.8/2/4 s), status visible in the panel; key
+/// problems (400/401/403/429) return immediately for key rotation.
+pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
+    let mut last_err = String::new();
+    for model in GEMINI_MODELS {
+        for attempt in 0..3 {
+            if attempt > 0 {
+                set_gemini_status(format!(
+                    "Koneksi ke Google gagal, mencoba ulang ({}/{}) model {model}…",
+                    attempt + 1, 3
+                ));
+                std::thread::sleep(std::time::Duration::from_millis([800, 2000, 4000][attempt - 1]));
+            } else {
+                set_gemini_status(format!("Menghubungi Gemini ({model})…"));
+            }
+            match gemini_call_model(key, model, prompt) {
+                Ok(r) => {
+                    set_gemini_status(String::new());
+                    return Ok(r);
+                }
+                Err(e) if e.starts_with("HTTP 404") => {
+                    last_err = e;
+                    break; // next model
+                }
+                Err(e) if e.starts_with("HTTP ") => {
+                    set_gemini_status(String::new());
+                    return Err(e); // key rotation handles it
+                }
+                Err(e) => last_err = e, // network: retry
+            }
+        }
+    }
+    set_gemini_status(String::new());
+    Err(last_err)
 }
 
 /// True when a Gemini failure means "this key is done for now":
@@ -968,6 +1050,13 @@ mod tests {
     }
     fn ev(user: &str, text: &str, p: Priority) -> Event {
         Event::new(user, text, p)
+    }
+    #[test]
+    fn gemini_models_current_first_no_retired() {
+        assert_eq!(GEMINI_MODELS[0], "gemini-3.8-flash");
+        assert!(!GEMINI_MODELS.iter().any(|m| m.contains("2.0-flash")));
+        assert!(human_net_error("os error 10060").contains("timeout"));
+        assert!(human_net_error("DNS gagal").contains("DNS"));
     }
     #[test]
     fn template_mentions_viewer_and_filters_bad() {

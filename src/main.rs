@@ -610,10 +610,13 @@ impl AdiStudio {
             src: &Source,
             wanted: &mut Vec<(u64, capture::ProviderConfig)>,
             cohost_head: bool,
+            cohost_on: bool,
         ) {
             // AiCohost browser stage only in head style; ring is
             // native-drawn and must not burn a browser on the laptop.
-            if src.kind.is_capture() && (src.kind != SourceKind::AiCohost || cohost_head) {
+            if src.kind.is_capture()
+                && (src.kind != SourceKind::AiCohost || (cohost_head && cohost_on))
+            {
                 wanted.push((
                     src.id,
                     capture::ProviderConfig {
@@ -627,14 +630,17 @@ impl AdiStudio {
                 ));
             }
             for child in &src.children {
-                collect(child, wanted, cohost_head);
+                collect(child, wanted, cohost_head, cohost_on);
             }
         }
         let mut wanted = Vec::new();
         let cohost_head = self.profile.cohost_style != "ring";
+        // Head browser runs whenever AI Co-host is ON, including
+        // offline preview before LIVE (1.0.28); OFF stops it.
+        let cohost_on = self.profile.cohost_enabled;
         for scene in &self.profile.scenes {
             for src in &scene.sources {
-                collect(src, &mut wanted, cohost_head);
+                collect(src, &mut wanted, cohost_head, cohost_on);
             }
         }
         self.providers.sync_cfg(&wanted);
@@ -740,6 +746,40 @@ impl AdiStudio {
         hud.recent_chat = self.cohost_recent.iter().cloned().collect();
         hud.gift_goal_current = self.cohost_gift_coins;
         hud.gift_goal_target = self.profile.cohost_gift_goal;
+        // Head-browser status: her file's frame arriving = empty;
+        // otherwise the exact reason, shown on stage + panel.
+        hud.head_status = {
+            let head_src = self
+                .profile
+                .scenes
+                .iter()
+                .flat_map(|sc| sc.sources.iter())
+                .find(|x| x.kind == SourceKind::AiCohost);
+            match head_src.and_then(|x| self.providers.state(x.id)) {
+                Some(state) => {
+                    let st = state.lock().unwrap();
+                    if st.frame.is_some() {
+                        String::new()
+                    } else if let Some(e) = &st.error {
+                        e.clone()
+                    } else if let Some(status) = &st.status {
+                        status.clone()
+                    } else {
+                        self.tr2(
+                            "Starting the head browser (Edge)…",
+                            "Menyalakan browser kepala (Edge)…",
+                        )
+                        .into()
+                    }
+                }
+                None => self
+                    .tr2(
+                        "Head browser not started yet.",
+                        "Browser kepala belum jalan.",
+                    )
+                    .into(),
+            }
+        };
         hud.reader_live = self.cohost_reader_rx.is_some()
             && self
                 .cohost_reader_status
@@ -850,6 +890,7 @@ impl AdiStudio {
             },
             gift_goal_current: self.cohost_gift_coins,
             gift_goal_target: self.profile.cohost_gift_goal,
+            head_status: prev.head_status.clone(),
         });
         if !self.profile.cohost_muted {
             if self.tts.is_none() {
@@ -959,6 +1000,7 @@ impl AdiStudio {
                 ..Default::default()
             });
             self.cohost_status = self.tr2("Adi AI off.", "Adi AI mati.").into();
+            self.sync_providers();
         }
     }
     fn cohost_tick(&mut self) {
@@ -1331,6 +1373,22 @@ impl AdiStudio {
                 if !self.cohost_status.is_empty() {
                     ui.label(egui::RichText::new(&self.cohost_status).color(DIM).size(11.5));
                 }
+                {
+                    let hs = cohost::hud().head_status;
+                    ui.label(
+                        egui::RichText::new(if hs.is_empty() {
+                            self.tr2(
+                                "Head: your ai-host-manusia.html is on stage.",
+                                "Kepala: file ai-host-manusia.html kamu yang tampil.",
+                            )
+                            .to_string()
+                        } else {
+                            format!("{}: {hs}", self.tr2("Head waiting", "Kepala menunggu"))
+                        })
+                        .color(DIM)
+                        .size(11.5),
+                    );
+                }
                 // Clear next steps so the HUD appearing is never a dead end.
                 ui.separator();
                 ui.label(egui::RichText::new(self.tr2("Next steps", "Langkah berikutnya")).strong());
@@ -1513,6 +1571,17 @@ impl AdiStudio {
                 )).color(DIM).size(11.5));
                 if !self.cohost_brain_detail.is_empty() {
                     ui.label(egui::RichText::new(&self.cohost_brain_detail).color(DIM).size(11.5));
+                }
+                ui.label(egui::RichText::new(format!(
+                    "{}: {}",
+                    self.tr2("Gemini model", "Model Gemini"),
+                    cohost::gemini_active_model()
+                )).color(DIM).size(11.5));
+                {
+                    let gs = cohost::gemini_status();
+                    if !gs.is_empty() {
+                        ui.label(egui::RichText::new(gs).color(DIM).size(11.5));
+                    }
                 }
                 if let Some(rx) = &self.cohost_key_test_rx {
                     if let Ok(msg) = rx.try_recv() {
@@ -1983,6 +2052,7 @@ impl AdiStudio {
                         | SourceKind::Guest
                         | SourceKind::PluginOverlay
                         | SourceKind::MobileCast
+                        | SourceKind::AiCohost
                 )
         });
         let cache_key = {
@@ -2626,6 +2696,7 @@ impl eframe::App for AdiStudio {
                                 | SourceKind::Guest
                                 | SourceKind::PluginOverlay
                                 | SourceKind::ImageSlideshow
+                                | SourceKind::AiCohost
                         )
                 })
             })
@@ -2642,6 +2713,7 @@ impl eframe::App for AdiStudio {
             500
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        self.cohost_sync_hud_meta();
         self.cohost_tick();
         if self.last_mem_check.elapsed() > Duration::from_secs(2) {
             self.mem_snapshot = memguard::snapshot();
@@ -9317,29 +9389,30 @@ fn cli_modes(args: &[String]) -> Option<i32> {
             .find_map(|a| a.strip_prefix("--color="))
             .unwrap_or("orange")
             .to_string();
+        let offline = args.iter().any(|a| a == "--offline");
         cohost::set_hud(cohost::HudState {
             enabled: true,
             name: "Adi AI".into(),
-            caption: "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into(),
+            caption: if offline { String::new() } else { "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into() },
             viewer: "Rina".into(),
             question_user: "Rina".into(),
             question_text: "halo bang, lagi main apa?".into(),
             color,
             style: "head".into(),
-            speaking_until: Some(Instant::now() + Duration::from_secs(30)),
-            speak_started: Some(Instant::now()),
+            speaking_until: if offline { None } else { Some(Instant::now() + Duration::from_secs(30)) },
+            speak_started: if offline { None } else { Some(Instant::now()) },
             speak_dur: Duration::from_secs(30),
-            recent_chat: vec![
+            recent_chat: if offline { vec![] } else { vec![
                 cohost::ChatRow { user: "Budi".into(), text: "semangat livenya".into(), ..Default::default() },
                 cohost::ChatRow { user: "Sari".into(), text: "baru gabung nih".into(), ..Default::default() },
                 cohost::ChatRow { user: "Rina".into(), text: "halo bang, lagi main apa?".into(), ..Default::default() },
-            ],
-            reader_live: true,
-            read_text: "halo bang, lagi main apa?".into(),
+            ] },
+            reader_live: !offline,
+            read_text: if offline { String::new() } else { "halo bang, lagi main apa?".into() },
             read_frac: 0.9,
-            gift_effect: "heart".into(),
-            gift_until: Some(Instant::now() + Duration::from_secs(30)),
-            gift_goal_current: 175,
+            gift_effect: if offline { String::new() } else { "heart".into() },
+            gift_until: if offline { None } else { Some(Instant::now() + Duration::from_secs(30)) },
+            gift_goal_current: if offline { 0 } else { 175 },
             gift_goal_target: 1000,
             ..Default::default()
         });

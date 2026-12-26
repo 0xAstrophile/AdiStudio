@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -188,15 +188,107 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 pub const PLATFORM_RESPONSE_CAP: usize = 8 * 1024 * 1024;
 
 fn tls_connect(host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
-    let addr = (host, 443)
+    tls_connect_timed(host, Duration::from_secs(8), Duration::from_secs(30))
+}
+
+/// System proxy (env HTTPS_PROXY/ALL_PROXY, else Windows Internet
+/// Settings registry) as (host, port) for an HTTP CONNECT tunnel.
+fn system_proxy() -> Option<(String, u16)> {
+    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(var) {
+            if let Some(p) = parse_proxy(&v) {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let enabled = text.lines().any(|l| l.contains("ProxyEnable") && l.trim_end().ends_with("0x1"));
+        if enabled {
+            for line in text.lines() {
+                if line.contains("ProxyServer") {
+                    if let Some(v) = line.split_whitespace().last() {
+                        // may be "https=host:port;http=host:port"
+                        for part in v.split(';') {
+                            let cand = part.split_once('=').map(|(_, x)| x).unwrap_or(part);
+                            if let Some(p) = parse_proxy(cand) {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+fn parse_proxy(v: &str) -> Option<(String, u16)> {
+    let v = v.trim().trim_start_matches("http://").trim_start_matches("https://");
+    let v = v.rsplit('@').next().unwrap_or(v).trim_end_matches('/');
+    let (h, p) = v.rsplit_once(':')?;
+    Some((h.trim_matches(['[', ']']).to_string(), p.parse().ok()?))
+}
+
+fn tcp_connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("Could not resolve {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Could not resolve {host}"))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("Could not connect to {host}: {e}"))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
+        .map_err(|e| format!("DNS gagal untuk {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS gagal untuk {host}: tidak ada alamat"));
+    }
+    let mut last = String::new();
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("Koneksi ke {host} gagal/timeout: {last}"))
+}
+
+fn tls_connect_timed(
+    host: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
+    let tcp = if let Some((ph, pp)) = system_proxy() {
+        // HTTP CONNECT tunnel through the system proxy, then TLS.
+        let mut tcp = tcp_connect(&ph, pp, connect_timeout)
+            .map_err(|e| format!("Proxy sistem {ph}:{pp} tidak terjangkau: {e}"))?;
+        tcp.set_read_timeout(Some(connect_timeout)).ok();
+        tcp.set_write_timeout(Some(connect_timeout)).ok();
+        let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nProxy-Connection: keep-alive\r\n\r\n");
+        tcp.write_all(req.as_bytes())
+            .map_err(|e| format!("Proxy CONNECT gagal: {e}"))?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+            match tcp.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => head.push(byte[0]),
+                Err(e) => return Err(format!("Proxy CONNECT gagal dibaca: {e}")),
+            }
+        }
+        let head = String::from_utf8_lossy(&head);
+        if !head.contains(" 200") {
+            return Err(format!(
+                "Proxy sistem menolak CONNECT ke {host}: {}",
+                head.lines().next().unwrap_or("")
+            ));
+        }
+        tcp
+    } else {
+        tcp_connect(host, 443, connect_timeout)?
+    };
+    tcp.set_read_timeout(Some(read_timeout)).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    tcp.set_nodelay(true).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()
@@ -205,7 +297,7 @@ fn tls_connect(host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnectio
     let server_name =
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| "Invalid host")?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| format!("TLS setup failed: {e}"))?;
+        .map_err(|e| format!("TLS gagal ke {host}: {e}"))?;
     Ok(rustls::StreamOwned::new(conn, tcp))
 }
 
@@ -225,7 +317,9 @@ fn write_request<W: Write>(
     if !has("accept") {
         req.push_str("Accept: application/json, text/plain, */*\r\n");
     }
-    req.push_str("Connection: close\r\n");
+    if !has("connection") {
+        req.push_str("Connection: close\r\n");
+    }
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -262,6 +356,95 @@ pub fn https_request(
         return Err("Platform response too large".into());
     }
     parse_http_response(&raw)
+}
+
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+static HTTPS_POOL: Mutex<Option<HashMap<String, TlsStream>>> = Mutex::new(None);
+
+fn read_http_response_framed(io: &mut TlsStream) -> Result<HttpResponse, String> {
+    // Read until header end, then exactly Content-Length / chunked.
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let head_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match io.read(&mut buf) {
+            Ok(0) => return Err("Koneksi tertutup sebelum respons".into()),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(format!("Membaca respons gagal: {e}")),
+        }
+        if raw.len() > 64 * 1024 {
+            return Err("Header respons terlalu besar".into());
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+    let chunked = head.contains("transfer-encoding:") && head.contains("chunked");
+    let content_len: Option<usize> = head.lines().find_map(|l| {
+        l.strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+    });
+    loop {
+        let body = &raw[head_end..];
+        let done = if chunked {
+            // terminal 0-chunk
+            body.windows(5).any(|w| w == b"\r\n0\r\n") || body.starts_with(b"0\r\n")
+        } else if let Some(n) = content_len {
+            body.len() >= n
+        } else {
+            false
+        };
+        if done {
+            break;
+        }
+        if raw.len() > PLATFORM_RESPONSE_CAP {
+            return Err("Platform response too large".into());
+        }
+        match io.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(format!("Membaca respons gagal: {e}")),
+        }
+    }
+    parse_http_response(&raw)
+}
+
+/// HTTPS request on a pooled keep-alive connection (Gemini path):
+/// connect 8 s, read 20 s, system proxy honoured, dead pooled
+/// connections evicted so the caller's retry gets a fresh one.
+pub fn https_request_pooled(
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, String> {
+    let mut io = {
+        let mut pool = HTTPS_POOL.lock().unwrap();
+        pool.get_or_insert_with(HashMap::new).remove(host)
+    };
+    if io.is_none() {
+        io = Some(tls_connect_timed(host, Duration::from_secs(8), Duration::from_secs(20))?);
+    }
+    let mut io = io.unwrap();
+    let mut hdrs: Vec<(String, String)> = headers.to_vec();
+    hdrs.push(("Connection".into(), "keep-alive".into()));
+    let result = write_request(&mut io, method, host, path_and_query, &hdrs, body)
+        .and_then(|_| read_http_response_framed(&mut io));
+    match result {
+        Ok(resp) => {
+            let close = resp
+                .headers
+                .get("connection")
+                .map(|v| v.to_lowercase().contains("close"))
+                .unwrap_or(false);
+            if !close {
+                let mut pool = HTTPS_POOL.lock().unwrap();
+                pool.get_or_insert_with(HashMap::new).insert(host.to_string(), io);
+            }
+            Ok(resp)
+        }
+        Err(e) => Err(e), // evicted: not returned to pool
+    }
 }
 
 pub struct DownloadOutcome {

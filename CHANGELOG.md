@@ -3,6 +3,25 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.28
+- Native fallback head REMOVED entirely: the Adi AI stage is only
+  Ximena's own ai-host-manusia.html. While its browser frame has not
+  arrived, the stage shows background + "Menunggu kepala Adi AI…"
+  with the exact reason (stage + panel), never a substitute head.
+- Head browser runs whenever AI Co-host is ON, including offline
+  preview before LIVE; AiCohost is a dynamic preview source again
+  (30 fps pacing + no stale cached fallback frame).
+- Balanced stage composition offline too: gift goal + gift menu
+  visible, title/waveform below the chin, idle narration/status
+  box at the bottom, no half-empty black frame.
+- Gemini connection hardened: model list gemini-3.8-flash ->
+  gemini-flash-latest -> gemini-2.5-flash with automatic fallback
+  on 404 (no retired 2.0-flash anywhere), connection retry with
+  backoff, pooled keep-alive connection, system proxy honoured
+  (env + Windows Internet Settings), all DNS addresses tried,
+  human DNS/timeout/TLS/proxy errors, panel shows active model +
+  live retry status.
+
 ## 1.0.26
 - Adi AI stage tidied to the reference layout: gift-menu panel with
   proper icons, ADI AI title + SPEAKING waveform, chat pills,

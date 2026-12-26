@@ -689,11 +689,11 @@ fn render_sources(
 }
 
 
-// ---- AI Co-host full-screen wireframe head (clean-room) ----
-// Procedural low-poly face mesh drawn by our own CPU rasterizer:
-// shaded triangles + wireframe lines, realistic-ish eyes with gaze
-// and blink, lip-sync mouth from speech level, gentle head sway.
-// No model/asset from any reference product is used.
+// ---- Adi AI stage overlay helpers ----
+// The head itself is ONLY Ximena's own ai-host-manusia.html frame
+// (browser capture). There is no native/fallback head mesh: when
+// no frame has arrived yet the stage shows its background plus a
+// waiting status, never a different head.
 
 fn put_px(dst: &mut Frame, x: i32, y: i32, c: [u8; 4]) {
     if x >= 0 && y >= 0 && x < dst.width as i32 && y < dst.height as i32 {
@@ -892,381 +892,6 @@ fn wrap_px(text: &str, px: f32, max_w: f32, max_lines: usize) -> Vec<String> {
     }
     lines
 }
-
-fn shade(base: [u8; 3], k: f32, alpha: u8) -> [u8; 4] {
-    [
-        (base[0] as f32 * k).clamp(0.0, 255.0) as u8,
-        (base[1] as f32 * k).clamp(0.0, 255.0) as u8,
-        (base[2] as f32 * k).clamp(0.0, 255.0) as u8,
-        alpha,
-    ]
-}
-fn lighten(base: [u8; 3], amt: f32, alpha: u8) -> [u8; 4] {
-    let mix = |c: u8| (c as f32 + (255.0 - c as f32) * amt).clamp(0.0, 255.0) as u8;
-    [mix(base[0]), mix(base[1]), mix(base[2]), alpha]
-}
-
-/// Head half-width profile over v (-1 crown .. 1 chin): wide
-/// forehead/cheeks, narrower jaw, rounded chin. Our own control
-/// points, smoothstep-interpolated.
-fn head_profile(v: f32) -> f32 {
-    const PTS: &[(f32, f32)] = &[
-        (-1.0, 0.06),
-        (-0.97, 0.34),
-        (-0.94, 0.52),
-        (-0.82, 0.76),
-        (-0.55, 0.94),
-        (-0.15, 1.0),
-        (0.25, 0.95),
-        (0.55, 0.84),
-        (0.82, 0.60),
-        (0.93, 0.40),
-        (0.985, 0.20),
-        (1.0, 0.06),
-    ];
-    for w in PTS.windows(2) {
-        let (v0, f0) = w[0];
-        let (v1, f1) = w[1];
-        if v >= v0 && v <= v1 {
-            let t = (v - v0) / (v1 - v0);
-            let s = t * t * (3.0 - 2.0 * t);
-            return f0 + (f1 - f0) * s;
-        }
-    }
-    0.16
-}
-
-/// Face surface depth: ellipsoid + nose/brow/lip bumps.
-fn face_z(u: f32, v: f32) -> f32 {
-    let ell = (1.0 - u * u * 0.94 - ((v + 0.04) / 1.08).powi(2) * 0.52).max(0.0).sqrt();
-    let bump = |cu: f32, cv: f32, su: f32, sv: f32, amp: f32| {
-        amp * (-(((u - cu) / su).powi(2) + ((v - cv) / sv).powi(2))).exp()
-    };
-    ell + bump(0.0, 0.16, 0.15, 0.30, 0.34) // nose bridge+tip
-        + bump(0.0, -0.30, 0.55, 0.16, 0.06) // brow
-        + bump(-0.45, 0.12, 0.28, 0.30, 0.08) // cheeks
-        + bump(0.45, 0.12, 0.28, 0.30, 0.08)
-        + bump(0.0, 0.52, 0.30, 0.13, 0.10) // lips
-        + bump(0.0, 0.86, 0.34, 0.18, 0.08) // chin
-}
-
-// ---- Adi AI human head (1.0.23) -------------------------------------
-// Real human head mesh: Face Cap model by bannaflak
-// (bannaflak.com/face-cap), as shipped in the three.js examples
-// (MIT; model owner confirmed MIT redistribution). Stripped to
-// positions/normals/indices + jawOpen/eyeBlink/mouthSmile morphs in
-// assets/facecap-head.bin (363 KB, embedded). Rendered natively in
-// Rust: z-buffered shaded triangles + thin wireframe overlay, mouth
-// follows the TTS voice level, natural blink, gentle sway. No
-// browser/WebGL needed, so it stays light on a low-end laptop.
-struct HeadMesh {
-    pos: Vec<[f32; 3]>,
-    nor: Vec<[f32; 3]>,
-    idx: Vec<u32>,
-    morphs: Vec<Vec<[f32; 3]>>,
-    edges: Vec<(u32, u32)>,
-}
-
-fn decode_b64(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut nbits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => continue,
-        } as u32;
-        acc = (acc << 6) | v;
-        nbits += 6;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push((acc >> nbits) as u8);
-        }
-    }
-    out
-}
-
-fn head_meshes() -> &'static Vec<HeadMesh> {
-    static MESHES: std::sync::OnceLock<Vec<HeadMesh>> = std::sync::OnceLock::new();
-    MESHES.get_or_init(|| {
-        let data_owned = decode_b64(include_str!("../assets/facecap-head.b64"));
-        let data: &[u8] = &data_owned;
-        let mut meshes = Vec::new();
-        if data.len() < 8 || &data[..8] != b"ADIHEAD1" {
-            return meshes;
-        }
-        let mut off = 8usize;
-        let rd_u32 = |data: &[u8], off: &mut usize| -> u32 {
-            let v = u32::from_le_bytes(data[*off..*off + 4].try_into().unwrap_or([0; 4]));
-            *off += 4;
-            v
-        };
-        let rd_vec3 = |data: &[u8], off: &mut usize, n: usize| -> Vec<[f32; 3]> {
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
-                let mut p = [0f32; 3];
-                for c in &mut p {
-                    *c = f32::from_le_bytes(data[*off..*off + 4].try_into().unwrap_or([0; 4]));
-                    *off += 4;
-                }
-                v.push(p);
-            }
-            v
-        };
-        for _ in 0..4 {
-            if off + 12 > data.len() {
-                break;
-            }
-            let nv = rd_u32(data, &mut off) as usize;
-            let ni = rd_u32(data, &mut off) as usize;
-            let nm = rd_u32(data, &mut off) as usize;
-            let pos = rd_vec3(data, &mut off, nv);
-            let nor = rd_vec3(data, &mut off, nv);
-            let mut idx = Vec::with_capacity(ni);
-            for _ in 0..ni {
-                idx.push(rd_u32(data, &mut off));
-            }
-            let mut morphs = Vec::new();
-            for _ in 0..nm {
-                morphs.push(rd_vec3(data, &mut off, nv));
-            }
-            let mut edges: Vec<(u32, u32)> = Vec::new();
-            for tri in idx.chunks_exact(3) {
-                for e in 0..3 {
-                    let (a, b) = (tri[e], tri[(e + 1) % 3]);
-                    edges.push(if a < b { (a, b) } else { (b, a) });
-                }
-            }
-            edges.sort_unstable();
-            edges.dedup();
-            meshes.push(HeadMesh { pos, nor, idx, morphs, edges });
-        }
-        meshes
-    })
-}
-
-fn draw_wireframe_head(
-    dst: &mut Frame,
-    cx: f32,
-    cy: f32,
-    hw: f32,
-    hh: f32,
-    base: [u8; 3],
-    level: f32,
-    t_ms: f32,
-    opacity: f32,
-) {
-    let meshes = head_meshes();
-    if meshes.is_empty() {
-        return;
-    }
-    // Soft halo behind the head.
-    let halo_rx = hw * 1.5;
-    let halo_ry = hh * 0.8;
-    let x0 = (cx - halo_rx).max(0.0) as i32;
-    let x1 = (cx + halo_rx).min(dst.width as f32 - 1.0) as i32;
-    let y0 = (cy - halo_ry).max(0.0) as i32;
-    let y1 = (cy + halo_ry).min(dst.height as f32 - 1.0) as i32;
-    for y in (y0..=y1).step_by(2) {
-        for x in (x0..=x1).step_by(2) {
-            let dx = (x as f32 - cx) / halo_rx;
-            let dy = (y as f32 - cy) / halo_ry;
-            let d = (dx * dx + dy * dy).sqrt();
-            if d < 1.0 {
-                let a = (1.0 - d).powf(2.2) * 0.30 * opacity;
-                blend_pixel(dst, x, y, base, a);
-            }
-        }
-    }
-    // Animation: gentle sway, blink every ~4 s, mouth from voice.
-    let yaw = (t_ms / 2800.0).sin() * 0.16;
-    let pitch = (t_ms / 3600.0).cos() * 0.05;
-    let bob = (t_ms / 1300.0).sin() * hh * 0.008;
-    let blink_phase = (t_ms % 4200.0) / 4200.0;
-    let blink = if blink_phase > 0.955 {
-        ((blink_phase - 0.955) / 0.045 * std::f32::consts::PI).sin()
-    } else {
-        0.0
-    };
-    let jaw = (level * 1.15).clamp(0.0, 1.0) * 0.38;
-    let smile = 0.12 + (t_ms / 2700.0).sin().max(0.0) * 0.22;
-    let funnel = jaw * (t_ms / 190.0).sin().max(0.0) * 0.45;
-    let brow = (t_ms / 1250.0).sin().max(0.0) * jaw * 0.6;
-    // Model bounds (face mesh): x 712..10474, y 1480..13569,
-    // z 2196..14187. Center + scale to fit hw/hh.
-    let center = [-5593.0f32, -8191.0, -7524.0];
-    let scale = (hh * 1.02) / 11991.0;
-    let (sy, cyw) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    let light = normalize3([-0.35, 0.45, 0.82]);
-    let mut zbuf = vec![f32::NEG_INFINITY; (dst.width * dst.height) as usize];
-    // Mesh order: face, eyeL, eyeR, teeth. Eyes/teeth brighter.
-    let shades = [1.0f32, 0.55, 0.55, 1.25];
-    for (mi, mesh) in meshes.iter().enumerate().take(1) { // face only; eye/teeth node offsets not baked
-        let weights: &[f32] = if mi == 0 {
-            &[jaw, blink, blink, smile, smile, funnel, brow, 0.0, 0.0]
-        } else {
-            &[]
-        };
-        let mut screen: Vec<[f32; 3]> = Vec::with_capacity(mesh.pos.len());
-        let mut norms: Vec<[f32; 3]> = Vec::with_capacity(mesh.pos.len());
-        for (i, p) in mesh.pos.iter().enumerate() {
-            let mut v = *p;
-            for (w, morph) in weights.iter().zip(mesh.morphs.iter()) {
-                if *w != 0.0 {
-                    v[0] += morph[i][0] * w;
-                    v[1] += morph[i][1] * w;
-                    v[2] += morph[i][2] * w;
-                }
-            }
-            // Model node grp_scale rotates +90deg about X:
-            // raw (x,y,z) -> (x,-z,y) puts the face toward viewer.
-            let v = [-v[0], -v[2], -v[1]]; // face toward viewer
-            let mut q = [v[0] - center[0], v[1] - center[1], v[2] - center[2]];
-            // yaw around Y, pitch around X
-            q = [q[0] * cyw + q[2] * sy, q[1], -q[0] * sy + q[2] * cyw];
-            q = [q[0], q[1] * cp - q[2] * sp, q[1] * sp + q[2] * cp];
-            let persp = 1.0 + q[2] / 26000.0;
-            screen.push([
-                cx + q[0] * scale * persp,
-                cy + bob - q[1] * scale * persp,
-                q[2],
-            ]);
-            let n0 = mesh.nor[i];
-            let n = [-n0[0], -n0[2], -n0[1]];
-            let mut nn = [n[0] * cyw + n[2] * sy, n[1], -n[0] * sy + n[2] * cyw];
-            nn = [nn[0], nn[1] * cp - nn[2] * sp, nn[1] * sp + nn[2] * cp];
-            norms.push(normalize3(nn));
-        }
-        let shade_mul = shades.get(mi).copied().unwrap_or(1.0);
-        for tri in mesh.idx.chunks_exact(3) {
-            let (a, b, c) = (
-                screen[tri[0] as usize],
-                screen[tri[1] as usize],
-                screen[tri[2] as usize],
-            );
-            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            if area <= 0.0 {
-                continue; // backface (model winding faces viewer)
-            }
-            let na = norms[tri[0] as usize];
-            let nb = norms[tri[1] as usize];
-            let nc = norms[tri[2] as usize];
-            let n = normalize3([
-                na[0] + nb[0] + nc[0],
-                na[1] + nb[1] + nc[1],
-                na[2] + nb[2] + nc[2],
-            ]);
-            let diffuse =
-                (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]).clamp(0.0, 1.0);
-            let rim = (1.0 - n[2].clamp(0.0, 1.0)).powi(2);
-            let k = (0.22 + 0.72 * diffuse + 0.55 * rim) * shade_mul;
-            let tri_col = [
-                (base[0] as f32 * k + 26.0 * rim).clamp(0.0, 255.0) as u8,
-                (base[1] as f32 * k + 12.0 * rim).clamp(0.0, 255.0) as u8,
-                (base[2] as f32 * k + 6.0 * rim).clamp(0.0, 255.0) as u8,
-            ];
-            let minx = a[0].min(b[0]).min(c[0]).floor().max(0.0) as i32;
-            let maxx = a[0].max(b[0]).max(c[0]).ceil().min(dst.width as f32 - 1.0) as i32;
-            let miny = a[1].min(b[1]).min(c[1]).floor().max(0.0) as i32;
-            let maxy = a[1].max(b[1]).max(c[1]).ceil().min(dst.height as f32 - 1.0) as i32;
-            for y in miny..=maxy {
-                for x in minx..=maxx {
-                    let px = x as f32 + 0.5;
-                    let py = y as f32 + 0.5;
-                    let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / area;
-                    let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / area;
-                    let w2 = 1.0 - w0 - w1;
-                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                        continue;
-                    }
-                    let z = w0 * a[2] + w1 * b[2] + w2 * c[2];
-                    let zi = (y as u32 * dst.width + x as u32) as usize;
-                    if z <= zbuf[zi] {
-                        continue;
-                    }
-                    zbuf[zi] = z;
-                    blend_pixel(dst, x, y, tri_col, opacity);
-                }
-            }
-        }
-        // Thin wireframe overlay on the face mesh only.
-        if mi == 0 {
-            for &(ia, ib) in &mesh.edges {
-                draw_line_faint(
-                    dst,
-                    screen[ia as usize],
-                    screen[ib as usize],
-                    base,
-                    0.16 * opacity,
-                    &zbuf,
-                );
-            }
-        }
-    }
-}
-
-fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-    [v[0] / l, v[1] / l, v[2] / l]
-}
-
-fn blend_pixel(dst: &mut Frame, x: i32, y: i32, col: [u8; 3], alpha: f32) {
-    if x < 0 || y < 0 || x >= dst.width as i32 || y >= dst.height as i32 {
-        return;
-    }
-    let i = ((y as u32 * dst.width + x as u32) * 4) as usize;
-    let a = alpha.clamp(0.0, 1.0);
-    if a >= 0.999 {
-        dst.rgba[i] = col[0];
-        dst.rgba[i + 1] = col[1];
-        dst.rgba[i + 2] = col[2];
-        dst.rgba[i + 3] = 255;
-        return;
-    }
-    for c in 0..3 {
-        dst.rgba[i + c] =
-            (dst.rgba[i + c] as f32 * (1.0 - a) + col[c] as f32 * a).round() as u8;
-    }
-    dst.rgba[i + 3] = 255;
-}
-
-fn draw_line_faint(
-    dst: &mut Frame,
-    p: [f32; 3],
-    q: [f32; 3],
-    base: [u8; 3],
-    alpha: f32,
-    zbuf: &[f32],
-) {
-    let steps = ((q[0] - p[0]).abs().max((q[1] - p[1]).abs())).ceil() as i32;
-    if steps <= 0 || steps > 400 {
-        return;
-    }
-    let bright = [
-        (base[0] as f32 * 1.5 + 60.0).min(255.0) as u8,
-        (base[1] as f32 * 1.5 + 40.0).min(255.0) as u8,
-        (base[2] as f32 * 1.5 + 20.0).min(255.0) as u8,
-    ];
-    for s in 0..=steps {
-        let f = s as f32 / steps as f32;
-        let x = (p[0] + (q[0] - p[0]) * f).round() as i32;
-        let y = (p[1] + (q[1] - p[1]) * f).round() as i32;
-        if x < 0 || y < 0 || x >= dst.width as i32 || y >= dst.height as i32 {
-            continue;
-        }
-        let z = p[2] + (q[2] - p[2]) * f;
-        let zi = (y as u32 * dst.width + x as u32) as usize;
-        if z + 60.0 >= zbuf[zi] {
-            blend_pixel(dst, x, y, bright, alpha);
-        }
-    }
-}
-
 
 fn draw_rose(dst: &mut Frame, cx: f32, cy: f32, r: f32) {
     // Stem + leaf.
@@ -1483,12 +1108,30 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         zoomed.crop_b = src.crop_b + 0.056 * (1.0 - src.crop_t - src.crop_b);
         blit(dst, img, (dx + sway, dy, dw, dh), &zoomed);
     } else {
+        // No browser frame yet: stage background + honest waiting
+        // status only. NEVER a substitute head (Ximena, 1.0.28:
+        // "kenapa ada fallback kocak").
         fill_rect_px(dst, dx as i32, dy as i32, (dx + dw) as i32, (dy + dh) as i32,
                      [4, 5, 8, (255.0 * opacity) as u8]);
-        let base = crate::cohost::head_color(&hud.color);
-        draw_wireframe_head(dst, dx + dw * 0.455 + sway, dy + dh * 0.365,
-                            (dw * 0.36).min(dh * 0.205), dh * 0.47, base,
-                            hud.level(), t_ms, opacity);
+        // Soft radial-ish glow where her head will appear.
+        for i in (0..8).rev() {
+            let f = i as f32 / 8.0;
+            fill_ellipse(dst, dx + dw * 0.456, dy + dh * 0.369,
+                         dw * 0.34 * (0.35 + 0.65 * f), dh * 0.24 * (0.35 + 0.65 * f),
+                         [26, 18, 38, ((1.0 - f) * 26.0 * opacity) as u8]);
+        }
+        let wait_px = (dh * 0.021).clamp(14.0, 28.0);
+        draw_text_center_px(dst, "Menunggu kepala Adi AI\u{2026}",
+                            dx + dw * 0.40, dy + dh * 0.369, wait_px * 0.88,
+                            [226, 232, 240], opacity);
+        if !hud.head_status.is_empty() {
+            let sub_px = (dh * 0.0155).clamp(11.0, 20.0);
+            for (i, line) in wrap_px(&hud.head_status, sub_px, dw * 0.80, 3).iter().enumerate() {
+                draw_text_center_px(dst, line, dx + dw / 2.0,
+                                    dy + dh * 0.369 + wait_px * (1.5 + i as f32 * 1.3),
+                                    sub_px, [156, 164, 178], opacity);
+            }
+        }
     }
     // ---- gift effects over the head ----
     // Effect geometry follows the head actually on stage. Her page
@@ -1607,7 +1250,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         _ => {}
     }
     // ---- gift goal bar (real coins only), centred like the reference ----
-    if hud.gift_goal_target > 0 && hud.reader_live {
+    if hud.gift_goal_target > 0 {
         let bw = dw * 0.56;
         let bx = dx + (dw - bw) / 2.0;
         let by = dy + dh * 0.020;
@@ -1624,7 +1267,10 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         draw_text_center_px(dst, &pct, dx + dw / 2.0, bar_y + bar_h * 0.82, bar_h * 0.78, [240, 248, 250], opacity);
     }
     // ---- gift menu (right panel): every row is a real effect ----
-    if hud.reader_live {
+    // Shown whenever the stage is up (offline preview included) so
+    // the composition matches the reference; effects fire on real
+    // gifts once LIVE.
+    if hud.enabled {
         let rows: [(&str, &str, &str); 5] = [
             ("rose", "NEON PINK", "& PULSE"),
             ("heart", "CYBER BLUE", "KACAMATA+HEADSET"),
@@ -1669,7 +1315,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         // Chin sits at ~59% after the zoom; title clears it with a
         // real gap instead of touching the jaw.
         let title_px = (dh * 0.033).clamp(18.0, 44.0);
-        let ty = dy + dh * 0.640;
+        let ty = dy + dh * 0.680;
         draw_text_center_px(dst, &hud.name.to_uppercase(), dx + dw / 2.0, ty, title_px, [245, 247, 250], opacity);
         let speaking = hud.speaking();
         let wy = ty + dh * 0.033;
@@ -1700,7 +1346,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     let chat_px = (dh * 0.0165).clamp(11.0, 21.0);
     let visible: Vec<&crate::cohost::ChatRow> = hud.recent_chat.iter().filter(|r| r.alpha() > 0.02).collect();
     for (i, row) in visible.iter().rev().take(4).collect::<Vec<_>>().iter().rev().enumerate() {
-        let y = dy + dh * 0.728 + i as f32 * row_h;
+        let y = dy + dh * 0.775 + i as f32 * row_h;
         let a = row.alpha() * opacity;
         let mut msg = row.text.clone();
         while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 { msg.pop(); }
@@ -1723,6 +1369,16 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         (hud.question_user.clone(), hud.read_text.clone(), hud.question_avatar.clone())
     } else if speaking || progress < 1.0 {
         (hud.name.clone(), hud.caption.clone(), String::new())
+    } else if hud.enabled {
+        // Idle status box: fills the bottom of the stage like the
+        // reference narration bar instead of empty black.
+        (hud.name.clone(),
+         if hud.reader_live {
+             "Siap ngobrol. Kirim komentar atau gift, nanti aku bacakan.".to_string()
+         } else {
+             "Siap. Nyalakan LIVE, nanti aku yang menyapa dan membalas penonton.".to_string()
+         },
+         String::new())
     } else {
         (String::new(), String::new(), String::new())
     };
@@ -2100,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn cohost_head_portrait_renders_wireframe() {
+    fn cohost_head_no_frame_waits_without_fallback_head() {
         crate::cohost::set_hud(crate::cohost::HudState {
             enabled: true,
             name: "Adi AI".into(),
@@ -2131,7 +1787,9 @@ mod tests {
         scene.sources.push(src);
         let mut cache = ImageCache::new();
         let f = render_scene(&scene, 720, 1280, &HashMap::new(), &mut cache, 6);
-        // Black stage corners, orange wireframe head in the middle.
+        // No browser frame = waiting stage, NEVER a fallback head:
+        // dark corners, waiting/title text present, and no big
+        // orange mesh blob in the middle.
         assert!(f.rgba[0] < 20 && f.rgba[1] < 20 && f.rgba[2] < 20);
         let mut orange = 0usize;
         let mut bright = 0usize;
@@ -2143,8 +1801,8 @@ mod tests {
                 bright += 1;
             }
         }
-        assert!(orange > 20_000, "wireframe head pixels: {orange}");
-        assert!(bright > 500, "caption/eyes/card text pixels: {bright}");
+        assert!(orange < 20_000, "fallback head pixels must be gone: {orange}");
+        assert!(bright > 500, "waiting/title text pixels: {bright}");
     }
 
     #[test]

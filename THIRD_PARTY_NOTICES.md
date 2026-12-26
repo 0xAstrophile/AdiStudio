@@ -158,10 +158,10 @@ Unlicense / Unicode). No GPL code is included.
 
 - **Face Cap head model** by bannaflak (https://www.bannaflak.com/face-cap),
   as distributed in the three.js examples (facecap.glb); MIT license
-  confirmed by the model owner for redistribution. AdiStudio embeds a
-  stripped copy (positions/normals/indices + jawOpen/eyeBlink/
-  mouthSmile morphs, assets/facecap-head.b64) and renders it with its
-  own Rust software rasterizer. Copyright remains with the author;
+  confirmed by the model owner for redistribution. The model is used
+  inside Ximena's own ai-host-manusia.html head page (embedded at her
+  instruction, rendered via the isolated browser); AdiStudio ships no
+  separate native head mesh. Copyright remains with the author;
   MIT permission notice: permission is hereby granted, free of
   charge, to any person obtaining a copy, to use, copy, modify,
   merge, publish, distribute, sublicense, and/or sell copies,
