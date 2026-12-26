@@ -149,3 +149,17 @@ Unlicense / Unicode). No GPL code is included.
   endpoint, free without an API key; it can change or refuse, and
   AdiStudio falls back to local TTS. No commercial license is
   claimed for that service.
+
+## 1.0.23 additions
+
+- **Face Cap head model** by bannaflak (https://www.bannaflak.com/face-cap),
+  as distributed in the three.js examples (facecap.glb); MIT license
+  confirmed by the model owner for redistribution. AdiStudio embeds a
+  stripped copy (positions/normals/indices + jawOpen/eyeBlink/
+  mouthSmile morphs, assets/facecap-head.b64) and renders it with its
+  own Rust software rasterizer. Copyright remains with the author;
+  MIT permission notice: permission is hereby granted, free of
+  charge, to any person obtaining a copy, to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies,
+  subject to including this notice; provided "as is" without
+  warranty.
