@@ -1176,9 +1176,32 @@ pub fn session_from_cdp_cookies(result: &serde_json::Value) -> Option<Session> {
 }
 
 
+/// Args for the isolated LIVE-page window: same profile as login
+/// but HIDDEN in the background (Ximena 23:39: the TikTok Edge
+/// window popping up on AdiStudio start is very annoying). It must
+/// never steal focus; only the explicit login window is visible.
+/// Background-throttling is disabled so DOM comment reading keeps
+/// working while minimized/off-screen.
+pub fn isolated_window_args(profile_dir: &Path, url: &str) -> Vec<String> {
+    let mut args = login_window_args(profile_dir);
+    if let Some(last) = args.last_mut() {
+        *last = format!("--app={url}");
+    }
+    args.extend([
+        "--start-minimized".into(),
+        "--window-position=-32000,-32000".into(),
+        "--window-size=900,700".into(),
+        "--disable-background-timer-throttling".into(),
+        "--disable-backgrounding-occluded-windows".into(),
+        "--disable-renderer-backgrounding".into(),
+    ]);
+    args
+}
+
 /// Open the isolated profile window at a TikTok URL (own account
-/// LIVE page for AI Co-host comment reading). Same profile as login,
-/// so the proven session is already there.
+/// LIVE page for AI Co-host comment reading), hidden/minimized in
+/// the background. Same profile as login, so the proven session is
+/// already there.
 pub fn open_isolated_window(url: &str) -> Result<String, String> {
     let dir = login_profile_dir().ok_or("folder profil login tidak ditemukan")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1206,10 +1229,7 @@ pub fn open_isolated_window(url: &str) -> Result<String, String> {
     }
     for exe in login_browser_candidates() {
         if exe.is_file() {
-            let mut args = login_window_args(&dir);
-            if let Some(last) = args.last_mut() {
-                *last = format!("--app={url}");
-            }
+            let args = isolated_window_args(&dir, url);
             std::process::Command::new(&exe)
                 .args(&args)
                 .spawn()
@@ -1284,6 +1304,13 @@ mod login_window_tests {
         // live window, whose Cookies file is locked no-share.
         assert!(args.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+        // Isolated LIVE window: hidden background, never in front;
+        // login window stays visible (no minimized flag).
+        let hidden = super::isolated_window_args(std::path::Path::new("/tmp/p"), "https://www.tiktok.com/@x/live");
+        assert!(hidden.iter().any(|a| a == "--start-minimized"));
+        assert!(hidden.iter().any(|a| a == "--window-position=-32000,-32000"));
+        assert!(hidden.iter().any(|a| a == "--app=https://www.tiktok.com/@x/live"));
+        assert!(!args.iter().any(|a| a == "--start-minimized"));
     }
 }
 

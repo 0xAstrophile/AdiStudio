@@ -668,18 +668,26 @@ impl AdiStudio {
     // ---------- AI Co-host (Adi AI) ----------
     fn cohost_brain(&mut self) -> &mut cohost::Brain {
         if self.cohost_brain.is_none() {
-            self.cohost_brain = Some(cohost::Brain::new(
+            let mut brain = cohost::Brain::new(
                 cohost::Persona::from_str(&self.profile.cohost_persona),
                 &self.profile.cohost_name.clone(),
                 &self.profile.cohost_topic.clone(),
                 &self.profile.cohost_banned.clone(),
-            ));
+            );
+            brain.set_persona_text(&self.profile.cohost_persona_text.clone());
+            self.cohost_brain = Some(brain);
         }
         self.cohost_brain.as_mut().unwrap()
     }
     fn cohost_refresh_brain(&mut self) {
+        // Settings edits must not wipe the bounded chat context.
+        let history = self
+            .cohost_brain
+            .as_mut()
+            .map(|b| b.take_history())
+            .unwrap_or_default();
         self.cohost_brain = None;
-        let _ = self.cohost_brain();
+        self.cohost_brain().restore_history(history);
     }
     fn cohost_ensure_hud(&mut self) {
         // Head style = the AI is the show: full-screen portrait host
@@ -1215,11 +1223,14 @@ impl AdiStudio {
         // limited/dead first key silently meant template answers).
         if !cohost::load_gemini_keys().is_empty() {
             let prompt = self.cohost_brain().gemini_prompt(&ev);
+            let (_, max_chars, max_tokens) = cohost::Brain::reply_budget(&ev);
             let (tx, rx) = mpsc::channel();
             self.cohost_gemini_rx = Some(rx);
             self.cohost_gemini_event = Some(ev);
             std::thread::spawn(move || {
-                let _ = tx.send(cohost::gemini_reply_rotating(&prompt));
+                let _ = tx.send(cohost::gemini_reply_rotating_budget(
+                    &prompt, max_tokens, max_chars,
+                ));
             });
             return;
         }
@@ -1234,6 +1245,8 @@ impl AdiStudio {
         }
     }
     fn deliver_cohost_reply(&mut self, ev: cohost::Event, reply: String) {
+        // Bounded context for the next Gemini request.
+        self.cohost_brain().remember(&ev, &reply);
         if self.profile.cohost_approve {
             self.cohost_pending = Some((ev, reply));
         } else {
@@ -1558,6 +1571,22 @@ impl AdiStudio {
                                 }
                             }
                         });
+                    ui.label(self.tr2(
+                        "Persona text (how Adi AI talks; answers stay short, context = last 8 turns)",
+                        "Teks persona (cara Adi AI ngobrol; jawaban tetap pendek, konteks 8 giliran terakhir)",
+                    ));
+                    if ui.add(
+                        egui::TextEdit::multiline(&mut self.profile.cohost_persona_text)
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    ).changed() {
+                        self.cohost_refresh_brain();
+                    }
+                    if ui.button(self.tr2("Reset persona", "Reset persona")).clicked() {
+                        self.profile.cohost_persona_text =
+                            cohost::DEFAULT_PERSONA_TEXT.into();
+                        self.cohost_refresh_brain();
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.label(self.tr2("LIVE topic", "Topik LIVE"));
                         if ui.text_edit_singleline(&mut self.profile.cohost_topic).changed() {

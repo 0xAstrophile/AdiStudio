@@ -748,6 +748,9 @@ pub struct Profile {
     pub cohost_name: String,
     #[serde(default = "default_cohost_persona")]
     pub cohost_persona: String,
+    /// Editable Adi AI persona text for the Gemini prompt.
+    #[serde(default = "default_cohost_persona_text")]
+    pub cohost_persona_text: String,
     #[serde(default)]
     pub cohost_topic: String,
     #[serde(default)]
@@ -781,6 +784,9 @@ pub struct Profile {
 }
 pub fn default_cohost_name() -> String { "Adi AI".into() }
 pub fn default_cohost_persona() -> String { "adi-ai".into() }
+pub fn default_cohost_persona_text() -> String {
+    crate::cohost::DEFAULT_PERSONA_TEXT.into()
+}
 pub fn default_cohost_cooldown() -> u32 { 8 }
 pub fn default_cohost_volume() -> f32 { 1.0 }
 pub fn default_cohost_color() -> String { "orange".into() }
@@ -883,6 +889,7 @@ impl Default for Profile {
             cohost_enabled: false,
             cohost_name: default_cohost_name(),
             cohost_persona: default_cohost_persona(),
+            cohost_persona_text: default_cohost_persona_text(),
             cohost_topic: String::new(),
             cohost_banned: String::new(),
             cohost_cooldown_secs: default_cohost_cooldown(),

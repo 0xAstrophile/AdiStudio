@@ -1249,22 +1249,90 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         }
         _ => {}
     }
+    // ---- HUD rings + collar, like the reference example ----
+    // Two elliptical arcs circling above the crown with orange tick
+    // marks and dots; her head itself is untouched.
+    if hud.enabled {
+        for (ring, (rx, ry, cy_off, col)) in [
+            (hr * 1.42, dh * 0.052, dh * 0.028, [64, 200, 255, 215]),
+            (hr * 1.58, dh * 0.066, dh * 0.010, [64, 160, 255, 150]),
+        ].iter().enumerate() {
+            let cy = head_top + cy_off;
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..=72 {
+                let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                // Gap at the front-bottom so the ring passes behind
+                // the face like the example.
+                let pt = (hx + rx * a.cos(), cy + ry * a.sin());
+                if let Some(pr) = prev {
+                    if !(a.sin() > 0.55 && a.cos().abs() < 0.75) {
+                        draw_line(dst, pr, pt, *col, 3 - ring as i32);
+                    }
+                }
+                prev = Some(pt);
+                if i % 6 == 0 {
+                    // Orange tick marks standing on the ring.
+                    let tx = hx + rx * a.cos();
+                    let ty = cy + ry * a.sin();
+                    if a.sin() < 0.3 {
+                        draw_line(dst, (tx, ty), (tx, ty - dh * 0.016), [255, 150, 60, 230], 2);
+                    }
+                }
+            }
+        }
+        for (fx, fy) in [(-1.18f32, -0.02f32), (1.22, 0.05), (-0.55, -0.10), (0.72, -0.08)] {
+            fill_ellipse(dst, hx + hr * fx, head_top + dh * fy, dw * 0.006, dw * 0.006, [255, 170, 60, 255]);
+        }
+        // Collar base under the chin: trapezoid plate, cyan outline,
+        // centre panel with three orange dots, like the example.
+        let collar_y = dy + dh * 0.598;
+        let collar_h = dh * 0.052;
+        let top_w = dw * 0.52;
+        let bot_w = dw * 0.62;
+        let cx = hx;
+        for row in 0..(collar_h as i32).max(1) {
+            let f = row as f32 / collar_h;
+            let w = top_w + (bot_w - top_w) * f;
+            fill_rect_px(dst, (cx - w / 2.0) as i32, (collar_y + row as f32) as i32,
+                         (cx + w / 2.0) as i32, (collar_y + row as f32 + 1.0) as i32,
+                         [10, 26, 48, 235]);
+        }
+        draw_line(dst, (cx - top_w / 2.0, collar_y), (cx + top_w / 2.0, collar_y), [64, 200, 255, 255], 3);
+        draw_line(dst, (cx - bot_w / 2.0, collar_y + collar_h), (cx + bot_w / 2.0, collar_y + collar_h), [64, 200, 255, 255], 3);
+        draw_line(dst, (cx - top_w / 2.0, collar_y), (cx - bot_w / 2.0, collar_y + collar_h), [64, 200, 255, 255], 3);
+        draw_line(dst, (cx + top_w / 2.0, collar_y), (cx + bot_w / 2.0, collar_y + collar_h), [64, 200, 255, 255], 3);
+        let panel_w = dw * 0.20;
+        fill_rounded_rect(dst, (cx - panel_w / 2.0, collar_y + collar_h * 0.16, panel_w, collar_h * 0.68),
+                          collar_h * 0.10, [8, 18, 36, 255]);
+        draw_line(dst, (cx - panel_w / 2.0, collar_y + collar_h * 0.16),
+                  (cx + panel_w / 2.0, collar_y + collar_h * 0.16), [255, 150, 60, 255], 2);
+        draw_line(dst, (cx - panel_w / 2.0, collar_y + collar_h * 0.84),
+                  (cx + panel_w / 2.0, collar_y + collar_h * 0.84), [255, 150, 60, 255], 2);
+        draw_line(dst, (cx - panel_w / 2.0, collar_y + collar_h * 0.16),
+                  (cx - panel_w / 2.0, collar_y + collar_h * 0.84), [255, 150, 60, 255], 2);
+        draw_line(dst, (cx + panel_w / 2.0, collar_y + collar_h * 0.16),
+                  (cx + panel_w / 2.0, collar_y + collar_h * 0.84), [255, 150, 60, 255], 2);
+        for i in -1..=1 {
+            fill_ellipse(dst, cx + i as f32 * dw * 0.045, collar_y + collar_h * 0.52,
+                         dw * 0.013, dw * 0.013, [255, 140, 40, 255]);
+        }
+    }
     // ---- gift goal bar (real coins only), centred like the reference ----
     if hud.gift_goal_target > 0 {
-        let bw = dw * 0.56;
+        let bw = dw * 0.62;
         let bx = dx + (dw - bw) / 2.0;
         let by = dy + dh * 0.020;
         let label = format!("Gift goal {}/{}", hud.gift_goal_current, hud.gift_goal_target);
         draw_text_center_px(dst, &label, dx + dw / 2.0, by + dh * 0.014, (dh * 0.0155).clamp(10.0, 20.0), [226, 232, 240], opacity);
         let bar_y = by + dh * 0.021;
-        let bar_h = dh * 0.013;
-        fill_rounded_rect(dst, (bx, bar_y, bw, bar_h), bar_h / 2.0, [38, 44, 56, 235]);
+        let bar_h = dh * 0.017;
+        fill_rounded_rect(dst, (bx, bar_y, bw, bar_h), bar_h * 0.22, [235, 242, 245, 255]);
         let frac = (hud.gift_goal_current as f32 / hud.gift_goal_target as f32).clamp(0.0, 1.0);
         if frac > 0.0 {
-            fill_rounded_rect(dst, (bx, bar_y, (bw * frac).max(bar_h), bar_h), bar_h / 2.0, [64, 220, 230, 255]);
+            fill_rounded_rect(dst, (bx, bar_y, (bw * frac).max(bar_h), bar_h), bar_h * 0.22, [64, 220, 230, 255]);
         }
         let pct = format!("{}%", (frac * 100.0).round() as i32);
-        draw_text_center_px(dst, &pct, dx + dw / 2.0, bar_y + bar_h * 0.82, bar_h * 0.78, [240, 248, 250], opacity);
+        draw_text_center_px(dst, &pct, dx + dw / 2.0, bar_y + bar_h * 0.82, bar_h * 0.78, [20, 60, 70], opacity);
     }
     // ---- gift menu (right panel): every row is a real effect ----
     // Shown whenever the stage is up (offline preview included) so
@@ -1281,19 +1349,17 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         let panel_w = dw * 0.238;
         let panel_x = dx + dw - panel_w - dw * 0.016;
         let row_h = dh * 0.054;
-        let panel_y = dy + dh * 0.205;
+        let panel_y = dy + dh * 0.218;
         let panel_h = row_h * 5.0 + dh * 0.016;
-        fill_rounded_rect(dst, (panel_x, panel_y, panel_w, panel_h), dw * 0.022, [8, 10, 16, 158]);
+        let _ = panel_h; // No panel box: rows float like the example.
         let px = (dh * 0.0132).clamp(9.0, 17.0);
         for (i, (kind, line1, line2)) in rows.iter().enumerate() {
             let row_y = panel_y + dh * 0.008 + i as f32 * row_h;
             let cy = row_y + row_h / 2.0;
             let active = effect == *kind;
-            if active {
-                fill_rounded_rect(dst, (panel_x + dw * 0.008, row_y + row_h * 0.06, panel_w - dw * 0.016, row_h * 0.88),
-                                  row_h * 0.20, [255, 170, 60, 46]);
-            }
-            let ix = panel_x + dw * 0.034;
+            // Active row: orange text only, no highlight box
+            // (rows float like the example).
+            let ix = dx + dw * 0.972 - dw * 0.205;
             match *kind {
                 "rose" => draw_rose(dst, ix, cy - dh * 0.004, dw * 0.019),
                 "heart" => draw_heart_icon(dst, ix, cy, dw * 0.019),
@@ -1301,26 +1367,31 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
                 "plasma" => draw_bolt_icon(dst, ix, cy, dw * 0.019),
                 _ => draw_crown_icon(dst, ix, cy, dw * 0.019),
             }
-            let tx = panel_x + dw * 0.064;
+            // Right-aligned to the stage edge, slight italic slant
+            // faked by a 1px shadow offset, like the example menu.
+            let tx = dx + dw * 0.972 - text_width_px(px, line1).max(text_width_px(px, line2));
             let col = if active { [255, 214, 130] } else { [238, 241, 246] };
             // Shrink the long second line to fit the panel neatly.
             let mut px2 = px;
             while text_width_px(px2, line2) > panel_w - dw * 0.072 && px2 > 8.0 { px2 -= 0.5; }
+            draw_text_px(dst, line1, tx + 1.0, cy - px * 0.12, px, [0, 0, 0], opacity * 0.65);
             draw_text_px(dst, line1, tx, cy - px * 0.12, px, col, opacity);
-            draw_text_px(dst, line2, tx, cy + px * 1.05, px2, col, opacity);
+            let tx2 = dx + dw * 0.972 - text_width_px(px2, line2);
+            draw_text_px(dst, line2, tx2 + 1.0, cy + px * 1.05, px2, [0, 0, 0], opacity * 0.65);
+            draw_text_px(dst, line2, tx2, cy + px * 1.05, px2, col, opacity);
         }
     }
     // ---- host name + speaking waveform under the head ----
     {
         // Chin sits at ~59% after the zoom; title clears it with a
         // real gap instead of touching the jaw.
-        let title_px = (dh * 0.033).clamp(18.0, 44.0);
-        let ty = dy + dh * 0.680;
+        let title_px = (dh * 0.040).clamp(20.0, 52.0);
+        let ty = dy + dh * 0.695;
         draw_text_center_px(dst, &hud.name.to_uppercase(), dx + dw / 2.0, ty, title_px, [245, 247, 250], opacity);
         let speaking = hud.speaking();
         let wy = ty + dh * 0.033;
         // Thin rules either side of the SPEAKING label.
-        let label = if speaking { "SPEAKING" } else { "ADI AI LIVE" };
+        let label = if speaking { "S P E A K I N G" } else { "A D I  A I  L I V E" };
         let label_px = (dh * 0.0140).clamp(10.0, 18.0);
         let lw = text_width_px(label_px, label);
         let rule_y = wy - label_px * 0.32;
@@ -1330,12 +1401,12 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         // Centred waveform, alive while speaking, flat when idle.
         let lvl = if speaking { hud.level().max(0.15) } else { 0.0 };
         let bars = 40;
-        let wave_w = dw * 0.46;
+        let wave_w = dw * 0.64;
         let wave_y = wy + dh * 0.024;
         for i in 0..bars {
             let x = dx + (dw - wave_w) / 2.0 + i as f32 * wave_w / bars as f32;
             let env = 1.0 - ((i as f32 / bars as f32) - 0.5).abs() * 1.1;
-            let h = (dh * 0.0045 + lvl * env.max(0.15) * dh * 0.020
+            let h = (dh * 0.005 + lvl * env.max(0.15) * dh * 0.030
                      * (0.35 + 0.65 * ((i as f32 * 1.63 + t_ms / 85.0).sin().abs())));
             let a = if speaking { 255 } else { 90 };
             draw_line(dst, (x, wave_y - h / 2.0), (x, wave_y + h / 2.0), [255, 140, 60, a], 3);
@@ -1346,7 +1417,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     let chat_px = (dh * 0.0165).clamp(11.0, 21.0);
     let visible: Vec<&crate::cohost::ChatRow> = hud.recent_chat.iter().filter(|r| r.alpha() > 0.02).collect();
     for (i, row) in visible.iter().rev().take(4).collect::<Vec<_>>().iter().rev().enumerate() {
-        let y = dy + dh * 0.775 + i as f32 * row_h;
+        let y = dy + dh * 0.762 + i as f32 * row_h;
         let a = row.alpha() * opacity;
         let mut msg = row.text.clone();
         while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 { msg.pop(); }
@@ -1383,17 +1454,20 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         (String::new(), String::new(), String::new())
     };
     if !box_text.is_empty() {
-        let bw = dw * 0.92;
-        let bx = dx + dw * 0.04;
+        let bw = dw;
+        let bx = dx;
         let text_px = (dh * 0.0205).clamp(13.0, 27.0);
         let tx = bx + if reading { dh * 0.062 } else { bw * 0.045 };
         let lines = wrap_px(&box_text, text_px, bx + bw - tx - bw * 0.045, 2);
         // Box height follows the content: no big empty slab.
         let bh = (dh * (0.038 + lines.len() as f32 * 0.023)).clamp(dh * 0.058, dh * 0.096);
-        let by = dy + dh - bh - dh * 0.024;
-        fill_rounded_rect(dst, (bx, by, bw, bh), bh * 0.14, [9, 11, 17, 236]);
-        // Slim accent bar on the left edge.
-        fill_rounded_rect(dst, (bx, by + bh * 0.14, 4.0, bh * 0.72), 2.0, [255, 140, 60, 255]);
+        let by = dy + dh - bh - dh * 0.012;
+        // Full-width narration strip with orange accent lines top
+        // and bottom, like the example.
+        fill_rect_px(dst, bx as i32, by as i32, (bx + bw) as i32, (by + bh) as i32,
+                     [7, 9, 14, 238]);
+        draw_line(dst, (bx, by), (bx + bw, by), [255, 140, 60, 255], 2);
+        draw_line(dst, (bx, by + bh), (bx + bw, by + bh), [255, 140, 60, 255], 2);
         if reading {
             draw_avatar_photo(dst, bx + dh * 0.034, by + bh / 2.0, bh * 0.24, &box_label, &box_avatar, opacity);
         }

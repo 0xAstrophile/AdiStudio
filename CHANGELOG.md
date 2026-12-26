@@ -3,6 +3,21 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.30
+- Adi AI persona: clear consistent fun Indonesian LIVE-host persona
+  in every Gemini prompt, editable in Persona & settings (stored,
+  reset button).
+- Short replies by budget per event (comment 2 sentences/220 chars,
+  gift 2/180, social/new viewer 1/140, opening 3/280), enforced via
+  prompt + maxOutputTokens + sentence-boundary trim.
+- Bounded Gemini context: last 8 turns only, truncated lines.
+- Isolated TikTok LIVE window opens hidden/minimized in the
+  background, never steals focus; only explicit login is visible.
+- Stage accessories matched to the reference: HUD rings + ticks,
+  collar plate with dots, bright gift-goal bar, floating gift menu,
+  bigger title, letterspaced SPEAKING, wide orange waveform,
+  full-width narration strip. Head remains her own file only.
+
 ## 1.0.28
 - Native fallback head REMOVED entirely: the Adi AI stage is only
   Ximena's own ai-host-manusia.html. While its browser frame has not

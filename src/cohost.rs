@@ -56,6 +56,13 @@ impl Persona {
     }
 }
 
+/// Default Adi AI persona: a fun Indonesian LIVE host, not a formal
+/// assistant. Editable in Persona & settings, stored in the profile.
+pub const DEFAULT_PERSONA_TEXT: &str = "Host LIVE Indonesia yang asik dan ramah: ngobrol santai sama viewer kayak teman nongkrong, lucu secukupnya, hangat, pede, cepat nangkap candaan. Sapa viewer pakai namanya, bikin mereka betah dan mau komentar lagi. Bukan asisten formal, bukan guru, tidak ceramah, tidak kaku.";
+/// Bounded Gemini context: only the last few turns travel with each
+/// request (quota + speed + no rambling from a huge history).
+pub const CONTEXT_TURNS: usize = 8;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Priority {
     Idle = 0,
@@ -176,16 +183,20 @@ fn seed_of(s: &str) -> u64 {
 
 pub struct Brain {
     pub persona: Persona,
+    pub persona_text: String,
     pub name: String,
     pub topic: String,
     pub banned: String,
     seen_users: HashSet<String>,
     counter: u64,
+    /// Last turns (viewer line, Adi reply), bounded to CONTEXT_TURNS.
+    history: VecDeque<(String, String)>,
 }
 impl Brain {
     pub fn new(persona: Persona, name: &str, topic: &str, banned: &str) -> Self {
         Self {
             persona,
+            persona_text: DEFAULT_PERSONA_TEXT.into(),
             name: if name.trim().is_empty() {
                 "Adi AI".into()
             } else {
@@ -195,6 +206,44 @@ impl Brain {
             banned: banned.into(),
             seen_users: HashSet::new(),
             counter: 0,
+            history: VecDeque::new(),
+        }
+    }
+    pub fn set_persona_text(&mut self, text: &str) {
+        let t = text.trim();
+        self.persona_text = if t.is_empty() {
+            DEFAULT_PERSONA_TEXT.into()
+        } else {
+            t.chars().take(600).collect()
+        };
+    }
+    /// Remember one delivered turn for bounded context. Lines are
+    /// truncated so a long comment/reply never bloats the prompt.
+    pub fn remember(&mut self, ev: &Event, reply: &str) {
+        let who = safe_name(&ev.user);
+        let viewer = match ev.priority {
+            Priority::Comment => format!("{who}: {}", ev.text.trim()),
+            Priority::Gift => format!("{who} kirim gift {}", ev.gift_name.trim()),
+            Priority::Social => format!("{who} {}", ev.gift_name.trim()),
+            Priority::NewViewer => format!("{who} baru gabung"),
+            Priority::Idle => return,
+        };
+        self.history.push_back((
+            viewer.chars().take(80).collect(),
+            reply.trim().chars().take(120).collect(),
+        ));
+        while self.history.len() > CONTEXT_TURNS {
+            self.history.pop_front();
+        }
+    }
+    pub fn history_len(&self) -> usize { self.history.len() }
+    pub fn take_history(&mut self) -> VecDeque<(String, String)> {
+        std::mem::take(&mut self.history)
+    }
+    pub fn restore_history(&mut self, h: VecDeque<(String, String)>) {
+        self.history = h;
+        while self.history.len() > CONTEXT_TURNS {
+            self.history.pop_front();
         }
     }
     fn style_wrap(&self, core: String, seed: u64) -> String {
@@ -430,6 +479,17 @@ impl Brain {
         };
         Some(self.style_wrap(core, seed))
     }
+    /// (max sentences, max chars, max output tokens) per event kind:
+    /// short enough to be spoken by TTS without lecturing.
+    pub fn reply_budget(ev: &Event) -> (usize, usize, u32) {
+        match ev.priority {
+            Priority::Comment => (2, 220, 90),
+            Priority::Gift => (2, 180, 80),
+            Priority::Social | Priority::NewViewer => (1, 140, 60),
+            Priority::Idle if ev.text == "__opening__" => (3, 280, 110),
+            Priority::Idle => (2, 200, 80),
+        }
+    }
     pub fn gemini_prompt(&self, ev: &Event) -> String {
         let task = match ev.priority {
             Priority::Gift => format!(
@@ -462,13 +522,32 @@ impl Brain {
                 ev.text.chars().take(200).collect::<String>()
             ),
         };
+        let (sentences, chars, _) = Self::reply_budget(ev);
+        let context = if self.history.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = self
+                .history
+                .iter()
+                .map(|(v, a)| format!("- {v} -> {a}"))
+                .collect();
+            format!(
+                "\nKonteks singkat ({} giliran terakhir saja, jangan diulang):\n{}",
+                lines.len(),
+                lines.join("\n")
+            )
+        };
         format!(
-            "Kamu {}, AI co-host LIVE TikTok. Persona: {}. Topik LIVE: {}. {} Bahasa Indonesia kasual, 1-2 kalimat. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
+            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}.{}\nTugas: {}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
             self.name,
+            self.persona_text,
             self.persona.tone(),
             if self.topic.is_empty() { "umum" } else { &self.topic },
+            context,
             task,
-            self.banned
+            sentences,
+            chars,
+            if self.banned.trim().is_empty() { "-" } else { &self.banned }
         )
     }
 }
@@ -862,10 +941,34 @@ pub fn human_net_error(e: &str) -> String {
     }
 }
 
-fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, String> {
+/// Enforce the spoken-length budget even if the model rambles:
+/// strip markdown, collapse whitespace, cut at a sentence boundary
+/// inside the char budget (word boundary as last resort).
+pub fn trim_reply(text: &str, max_chars: usize) -> String {
+    let clean: String = text
+        .chars()
+        .filter(|c| !matches!(c, '*' | '#' | '`' | '_'))
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let head: String = clean.chars().take(max_chars).collect();
+    if let Some(pos) = head.rfind(['.', '!', '?']) {
+        if pos > max_chars / 3 {
+            return head[..=pos].trim().to_string();
+        }
+    }
+    match head.rfind(' ') {
+        Some(pos) => format!("{}…", head[..pos].trim()),
+        None => head,
+    }
+}
+
+fn gemini_call_model(key: &str, model: &str, prompt: &str, max_tokens: u32) -> Result<String, String> {
     let body = serde_json::json!({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"maxOutputTokens": 120, "temperature": 0.8}
+        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.7}
     })
     .to_string();
     let resp = crate::platform::https_request_pooled(
@@ -875,7 +978,7 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, Str
         &[
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), "AdiStudio/1.0.29 (+https://github.com/0xAstrophile/AdiStudio)".into()),
+            ("User-Agent".into(), "AdiStudio/1.0.30 (+https://github.com/0xAstrophile/AdiStudio)".into()),
             ("x-goog-api-key".into(), key.to_string()),
         ],
         Some(body.as_bytes()),
@@ -907,7 +1010,7 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, Str
     if text.is_empty() {
         Err("Gemini menjawab kosong".into())
     } else {
-        Ok(text.chars().take(300).collect())
+        Ok(text)
     }
 }
 
@@ -916,6 +1019,9 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, Str
 /// with backoff (0.8/2/4 s), status visible in the panel; key
 /// problems (400/401/403/429) return immediately for key rotation.
 pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
+    gemini_reply_budget(key, prompt, 80, 220)
+}
+pub fn gemini_reply_budget(key: &str, prompt: &str, max_tokens: u32, max_chars: usize) -> Result<String, String> {
     let mut last_err = String::new();
     for (mi, model) in GEMINI_MODELS.iter().enumerate() {
         if mi > 0 {
@@ -935,8 +1041,8 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
                 ));
                 std::thread::sleep(std::time::Duration::from_millis([800, 2000, 4000][attempt - 1]));
             }
-            match gemini_call_model(key, model, prompt) {
-                Ok(r) => { set_gemini_status(String::new()); return Ok(r); }
+            match gemini_call_model(key, model, prompt, max_tokens) {
+                Ok(r) => { set_gemini_status(String::new()); return Ok(trim_reply(&r, max_chars)); }
                 Err(e) if model_fallback_worthy(&e) => { last_err = e; break; }
                 Err(e) if e.starts_with("HTTP ") => {
                     set_gemini_status(String::new());
@@ -1019,12 +1125,15 @@ static KEY_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// (reply, masked key that answered, key number, total keys) so the
 /// panel can prove which key is actually in use, never the full key.
 pub fn gemini_reply_rotating(prompt: &str) -> Result<(String, String, usize, usize), String> {
+    gemini_reply_rotating_budget(prompt, 80, 220)
+}
+pub fn gemini_reply_rotating_budget(prompt: &str, max_tokens: u32, max_chars: usize) -> Result<(String, String, usize, usize), String> {
     let keys = load_gemini_keys();
     if keys.is_empty() {
         return Err("tidak ada API key".into());
     }
     let start = KEY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % keys.len();
-    let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply(key, prompt))
+    let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply_budget(key, prompt, max_tokens, max_chars))
         .map_err(|e| concise_gemini_error(&e))?;
     KEY_CURSOR.store(used + 1, std::sync::atomic::Ordering::Relaxed);
     Ok((reply, masked_key(&keys[used]), used + 1, keys.len()))
@@ -1212,6 +1321,41 @@ mod tests {
         let r = b.reply(&ev("Sari", "!khodam", Priority::Comment)).unwrap();
         assert!(r.contains("Sari") && r.contains("hiburan"));
     }
+    #[test]
+    fn persona_prompt_short_bounded_context() {
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "game bola", "");
+        assert!(b.persona_text.contains("Host LIVE"));
+        b.set_persona_text("Host kocak yang suka pantun.");
+        let comment_ev = ev("Rina", "halo bang lagi main apa?", Priority::Comment);
+        let p = b.gemini_prompt(&comment_ev);
+        assert!(p.contains("Host kocak yang suka pantun."), "{p}");
+        assert!(p.contains("MAKSIMAL 2 kalimat pendek dan 220 karakter"), "{p}");
+        assert!(!p.contains("Konteks singkat"), "no history yet: {p}");
+        // History is bounded to CONTEXT_TURNS and truncated.
+        for i in 0..20 {
+            b.remember(&ev(&format!("user{i}"), &"x".repeat(300), Priority::Comment),
+                       &"y".repeat(300));
+        }
+        assert_eq!(b.history_len(), CONTEXT_TURNS);
+        let p = b.gemini_prompt(&comment_ev);
+        assert!(p.contains("8 giliran terakhir"), "{p}");
+        assert!(p.contains("user19") && !p.contains("user0:"), "{p}");
+        assert!(p.chars().count() < 2600, "prompt bounded: {}", p.chars().count());
+        // Budgets: social shorter than comment, opening longest.
+        assert!(Brain::reply_budget(&ev("a", "", Priority::Social)).1
+            < Brain::reply_budget(&comment_ev).1);
+        assert_eq!(Brain::reply_budget(&ev("", "__opening__", Priority::Idle)).0, 3);
+        // trim_reply enforces spoken length at sentence boundary.
+        let long = format!("{} {}", "Kalimat pertama yang cukup panjang sekali. ".repeat(3),
+                           "terus ngomong tanpa henti ".repeat(30));
+        let t = trim_reply(&long, 220);
+        assert!(t.chars().count() <= 220 && t.ends_with('.'), "{t}");
+        assert_eq!(trim_reply("**halo**  Rina", 220), "halo Rina");
+        // Empty persona text restores the default.
+        b.set_persona_text("  ");
+        assert_eq!(b.persona_text, DEFAULT_PERSONA_TEXT);
+    }
+
 }
 
 /// JS evaluated in the isolated LIVE page. Robust extraction:
