@@ -565,10 +565,28 @@ impl AdiStudio {
             );
         } else {
             if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
-                self.settings_tab = SettingsTab::Stream;
-                self.show_settings = true;
-                self.notice =
-                    Some("Enter the Server URL and stream key from your platform first.".into());
+                // Account path first: a logged-in user never needs
+                // to type a stream key. Manage Broadcast creates
+                // the LIVE room from the session and fills URL+key.
+                // Manual RTMP (Settings > Stream) is the alternative.
+                if self
+                    .session
+                    .as_ref()
+                    .map(|s| s.is_logged_in())
+                    .unwrap_or(false)
+                {
+                    self.show_manage_broadcast = true;
+                    self.notice = Some(self.tr2(
+                        "You are signed in: set title/category in Manage Broadcast, press Create LIVE Room (URL + key fill in automatically from your account), then Start Streaming. No manual stream key needed.",
+                        "Kamu sudah login: atur judul/kategori di Manage Broadcast, tekan Buat Room LIVE (URL + key terisi otomatis dari akunmu), lalu Start Streaming. Stream key manual tidak wajib.",
+                    ).into());
+                } else {
+                    self.show_signin = true;
+                    self.notice = Some(self.tr2(
+                        "Sign in with your own account to go LIVE without a manual stream key, or enter RTMP manually in Settings > Stream (alternative path).",
+                        "Login pakai akunmu untuk LIVE tanpa stream key manual, atau isi RTMP manual di Settings > Stream (jalur alternatif).",
+                    ).into());
+                }
                 return;
             }
             let youtube = if self.profile.youtube_enabled {
@@ -590,6 +608,15 @@ impl AdiStudio {
                 key: self.stream_key.clone(),
                 youtube,
             });
+            // Chat should just come along: connect Live Feed
+            // automatically for the signed-in account/room.
+            if let Some(sess) = self.session.clone() {
+                if sess.is_logged_in()
+                    && !self.live.state.lock().unwrap().connected
+                {
+                    self.live.connect(sess.clone(), sess.username.clone());
+                }
+            }
         }
     }
 
@@ -1112,21 +1139,20 @@ impl AdiStudio {
     }
 
     fn mixer_channel(&mut self, ui: &mut egui::Ui, title: &str, is_mic: bool) {
-        let (peak_raw, device_name, error, running, no_signal) = {
+        let (peak_raw, peak_age, device_name, error, running, no_signal) = {
             let st = self.audio_state.lock().unwrap();
             let ch = if is_mic { &st.mic } else { &st.desktop };
-            let no_signal = ch.running
-                && ch.error.is_none()
-                && ch
-                    .started
-                    .map(|t| t.elapsed().as_secs() >= 4)
-                    .unwrap_or(false)
-                && ch
-                    .last_signal
-                    .map(|t| t.elapsed().as_secs() >= 4)
-                    .unwrap_or(true);
+            let no_signal = crate::audio::no_signal_hint(
+                ch.running,
+                ch.error.is_some(),
+                ch.started.map(|t| t.elapsed().as_secs_f32()),
+                ch.last_signal.map(|t| t.elapsed().as_secs_f32()),
+            );
             (
                 ch.peak,
+                ch.peak_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(f32::MAX),
                 ch.device_name.clone(),
                 ch.error.clone(),
                 ch.running,
@@ -1138,13 +1164,10 @@ impl AdiStudio {
         } else {
             (self.profile.desktop_volume, self.profile.desktop_muted)
         };
-        let display = if is_mic {
-            &mut self.mic_peak_display
-        } else {
-            &mut self.desktop_peak_display
-        };
-        *display = (*display * 0.82).max(peak_raw * gain);
-        let peak = *display;
+        // Decay by peak age: a silent desktop (no WASAPI
+        // buffers) or dead stream must fall to zero, and the
+        // meter can never contradict the no-signal hint.
+        let peak = crate::audio::display_peak(peak_raw, peak_age, gain);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).size(12.0).color(TEXT).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1652,7 +1675,7 @@ impl eframe::App for AdiStudio {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Stream Key").clicked() {
+                        if ui.button("RTMP Manual").clicked() {
                             self.settings_tab = SettingsTab::Stream;
                             self.show_settings = true;
                         }
@@ -2279,6 +2302,26 @@ impl AdiStudio {
         {
             self.toggle_stream();
         }
+        if !stats.streaming {
+            let hint = match &self.session {
+                Some(sess) if sess.is_logged_in() => format!(
+                    "{} @{} - {}",
+                    self.tr2("LIVE with your account", "LIVE pakai akunmu"),
+                    sess.username,
+                    self.tr2(
+                        "title/category in Manage Broadcast, no manual stream key.",
+                        "judul/kategori di Manage Broadcast, tanpa stream key manual."
+                    )
+                ),
+                _ => self
+                    .tr2(
+                        "Sign in to go LIVE with your account (no manual stream key), or use manual RTMP in Settings > Stream.",
+                        "Login untuk LIVE pakai akunmu (tanpa stream key manual), atau pakai RTMP manual di Settings > Stream.",
+                    )
+                    .into(),
+            };
+            ui.label(egui::RichText::new(hint).size(10.5).color(DIM));
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
@@ -2510,10 +2553,12 @@ impl AdiStudio {
                         }
                     }
                 }
-                if !live_status.is_empty() {
-                    ui.label(egui::RichText::new(&live_status).size(10.5).color(DIM));
-                }
             });
+            if !live_status.is_empty() {
+                // Full width + wrapping: the exact cause must
+                // never be truncated next to the button.
+                ui.label(egui::RichText::new(&live_status).size(10.5).color(AMBER));
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 for (value, label) in [
@@ -5228,6 +5273,15 @@ impl AdiStudio {
             .collapsible(false)
             .default_width(460.0)
             .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(self.tr2(
+                        "Go LIVE with your signed-in account: 1) title/category below, 2) Create LIVE Room (Server URL + key fill in automatically), 3) Go LIVE. No manual stream key needed.",
+                        "LIVE pakai akun yang sudah login: 1) judul/kategori di bawah, 2) Buat Room LIVE (Server URL + key terisi otomatis), 3) Go LIVE. Stream key manual tidak wajib.",
+                    ))
+                    .size(11.5)
+                    .color(TEXT),
+                );
+                ui.add_space(4.0);
                 ui.label(egui::RichText::new("Title (max 32 characters)").size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.broadcast_title);
                 ui.label(egui::RichText::new("Category").size(11.5).color(DIM));
@@ -5243,7 +5297,7 @@ impl AdiStudio {
                     .color(DIM),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button(self.tr2("Create LIVE Room (get Server URL + key)", "Buat Room LIVE (ambil Server URL + key)")).clicked() {
+                    if ui.button(self.tr2("Create LIVE Room from My Account (automatic)", "Buat Room LIVE dari Akunku (otomatis)")).clicked() {
                         match &self.session {
                             Some(sess) if sess.is_logged_in() => {
                                 match platform::create_broadcast(
@@ -5257,8 +5311,12 @@ impl AdiStudio {
                                         self.stream_key = info.stream_key;
                                         self.live.state.lock().unwrap().room_id = info.room_id;
                                         self.notice = Some(format!(
-                                            "{} - Server URL and stream key filled. Press Start Streaming.",
-                                            info.message
+                                            "{} - {}",
+                                            info.message,
+                                            self.tr2(
+                                                "Room created from your account, URL + key filled automatically. Press Go LIVE / Start Streaming.",
+                                                "Room dibuat dari akunmu, URL + key terisi otomatis. Tekan Go LIVE / Start Streaming."
+                                            )
                                         ));
                                     }
                                     Err(e) => self.notice = Some(e),
@@ -5326,10 +5384,10 @@ impl AdiStudio {
                     }
                 });
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Server URL").size(11.5).color(DIM));
+                ui.label(egui::RichText::new(self.tr2("Server URL (auto-filled from your account; manual entry = alternative path)", "Server URL (terisi otomatis dari akunmu; isi manual = jalur alternatif)")).size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.rtmp_url);
                 ui.label(
-                    egui::RichText::new("Stream key (session only, never saved or logged)")
+                    egui::RichText::new(self.tr2("Stream key (auto-filled, session only, never saved or logged)", "Stream key (terisi otomatis, hanya sesi ini, tidak disimpan/dicatat)"))
                         .size(11.5)
                         .color(DIM),
                 );
@@ -5898,6 +5956,26 @@ impl AdiStudio {
                             }
                         }
                         if let Some(state) = self.providers.state(src.id) {
+                            // Always name the active method (and why
+                            // it fell back), even while a status
+                            // warning is showing.
+                            {
+                                let st = state.lock().unwrap();
+                                if !st.method.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Metode: {} - {}x{} - {:.0} FPS - {} frame diterima",
+                                            st.method,
+                                            st.width,
+                                            st.height,
+                                            st.fps,
+                                            st.frames_received
+                                        ))
+                                        .color(DIM)
+                                        .size(11.5),
+                                    );
+                                }
+                            }
                             let (text, color) = {
                                 let st = state.lock().unwrap();
                                 let black = st
@@ -6447,10 +6525,10 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Type a system font family installed on this PC (e.g. Segoe UI). Empty = AdiStudio default.", "Ketik nama font sistem yang terpasang di PC ini (mis. Segoe UI). Kosong = bawaan AdiStudio.")).size(11.5).color(DIM));
                     }
                     SettingsTab::Stream => {
-                        ui.label(egui::RichText::new(self.tr2("RTMP / RTMPS publishing", "Publikasi RTMP / RTMPS")).strong().color(TEXT));
+                        ui.label(egui::RichText::new(self.tr2("Manual RTMP (alternative path - not required)", "RTMP manual (jalur alternatif - tidak wajib diisi)")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
-                                self.tr2("Use the Server URL and stream key from your platform's official LIVE/encoder settings. AdiStudio never asks for your platform password.", "Gunakan Server URL dan stream key dari pengaturan LIVE/encoder resmi platform kamu. AdiStudio tidak pernah meminta kata sandi platform kamu."),
+                                self.tr2("Signed in? You do not need this form: Manage Broadcast creates the LIVE room from your account and fills URL + key automatically. Only fill this in for a manual RTMP/RTMPS encoder path with a Server URL and stream key from your platform's official LIVE/encoder settings. AdiStudio never asks for your platform password.", "Sudah login? Form ini tidak wajib: Manage Broadcast membuat room LIVE dari akunmu dan mengisi URL + key otomatis. Isi form ini hanya untuk jalur encoder RTMP/RTMPS manual dengan Server URL dan stream key dari pengaturan LIVE/encoder resmi platform kamu. AdiStudio tidak pernah meminta kata sandi platform kamu."),
                             )
                             .size(11.5)
                             .color(DIM),

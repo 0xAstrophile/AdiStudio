@@ -218,31 +218,48 @@ pub fn run_capture(
                         device_id,
                         "Windows Graphics Capture tidak mengirim frame",
                     );
-                } else if let Some(t) = st.last_frame {
-                    let age = t.elapsed().as_secs();
-                    if age >= 3 {
-                        st.status = Some(format!(
-                            "Tidak ada frame baru {age} detik. Window mungkin diminimize/ditutup, atau game exclusive fullscreen — coba borderless/windowed."
-                        ));
-                    }
-                }
-                continue;
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let zero = state.lock().unwrap().frames_received == 0;
-                if zero && !stop.load(Ordering::SeqCst) {
+                } else if crate::capture::stale_fallback_due(
+                    st.frames_received,
+                    st.last_frame.map(|t| t.elapsed().as_secs_f32()),
+                ) {
+                    // WGC delivered frames, then stopped while the
+                    // target was still open (42 s stale on Ximena's
+                    // laptop 2026-12-26). A perfectly static window
+                    // also yields no new WGC frames. Either way the
+                    // preview must not stay frozen: switch to the
+                    // polling BitBlt fallback, which is always fresh.
+                    let age = st
+                        .last_frame
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0);
+                    drop(st);
                     let _ = control.stop();
                     return bitblt_fallback(
                         state,
                         stop,
                         kind,
                         device_id,
-                        "Windows Graphics Capture berhenti tanpa frame",
+                        &format!(
+                            "Windows Graphics Capture berhenti mengirim frame baru ({age} detik)"
+                        ),
                     );
                 }
-                let mut st = state.lock().unwrap();
-                st.error = Some("Capture berhenti. Refresh Devices atau pilih ulang target di Properties.".into());
-                st.running = false;
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !stop.load(Ordering::SeqCst) {
+                    // Handler died, with or without frames: BitBlt
+                    // can still serve the target, so fall back
+                    // instead of leaving a frozen/black source.
+                    let _ = control.stop();
+                    return bitblt_fallback(
+                        state,
+                        stop,
+                        kind,
+                        device_id,
+                        "Windows Graphics Capture berhenti",
+                    );
+                }
                 break;
             }
         }
@@ -418,6 +435,13 @@ fn bitblt_fallback(
                     st.status = Some(format!(
                         "BitBlt fallback belum dapat frame ({reason}). Pastikan window target terbuka dan tidak diminimize."
                     ));
+                } else if let Some(t) = st.last_frame {
+                    let age = t.elapsed().as_secs();
+                    if age >= 3 {
+                        st.status = Some(format!(
+                            "BitBlt fallback tidak dapat frame baru {age} detik ({reason}). Window target mungkin ditutup/diminimize — pilih ulang di Properties."
+                        ));
+                    }
                 }
             }
         }
@@ -529,6 +553,13 @@ fn push_desktop(st: &mut AudioState, stereo: &[f32]) {
         peak = peak.max(s.abs());
     }
     st.desktop.peak = peak;
+    st.desktop.peak_at = Some(std::time::Instant::now());
+    // Bug 2026-12-26: this path never set last_signal, so the
+    // mixer showed a full green meter AND "Tidak ada sinyal
+    // desktop" at the same time. Same threshold as push_samples.
+    if peak > crate::audio::SIGNAL_THRESHOLD {
+        st.desktop.last_signal = Some(std::time::Instant::now());
+    }
     st.desktop.ring.extend(stereo.iter().copied());
     let max = 48000 * 2 * 2;
     while st.desktop.ring.len() > max {

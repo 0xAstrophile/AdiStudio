@@ -642,6 +642,31 @@ mod tests {
     }
 
     #[test]
+    fn im_fetch_refusal_is_exact_and_fatal() {
+        // Ximena's real LIVE 2026-12-26: HTTP 200, 0 bytes.
+        let e = super::im_fetch_refusal("7300000000000000000", 200, "-", &[]);
+        assert!(e.contains("im/fetch HTTP 200, 0 bytes"));
+        assert!(e.contains("room 7300000000000000000"));
+        assert!(e.contains("request signing"));
+        assert!(e.contains("LIVE/stream kamu tetap jalan"));
+        // Deterministic refusal: no reconnect spam.
+        assert!(super::live_feed_error_is_fatal(&e));
+        assert!(super::live_feed_error_is_fatal("HTTP 403"));
+        assert!(!super::live_feed_error_is_fatal(
+            "Websocket connect failed: timed out"
+        ));
+        // ws URL nested in non-UTF8 protobuf bytes still found.
+        let mut body = vec![0x52, 0x20, 0xff, 0xfe];
+        body.extend_from_slice(b"wss://webcast-ws.example/live?room=1");
+        body.extend_from_slice(&[0x00, 0x08, 0x01]);
+        assert_eq!(
+            super::extract_ws_url(&body).as_deref(),
+            Some("wss://webcast-ws.example/live?room=1")
+        );
+        assert_eq!(super::extract_ws_url(b"no url here"), None);
+    }
+
+    #[test]
     fn backoff_caps_at_30s() {
         assert_eq!(super::backoff_delay(1).as_secs(), 1);
         assert_eq!(super::backoff_delay(2).as_secs(), 2);
@@ -963,6 +988,13 @@ impl LiveFeed {
     /// Connect to the live room of `username` (own account) and stream
     /// chat/gift/follow/like/viewer events over the webcast websocket.
     pub fn connect(&self, session: Session, username: String) {
+        let known = self.state.lock().unwrap().room_id.clone();
+        self.connect_room(session, username, known);
+    }
+
+    /// Connect, preferring a room id we already know (from
+    /// Create LIVE Room) over re-resolving it by username.
+    pub fn connect_room(&self, session: Session, username: String, known_room_id: String) {
         // Generation guard: a rapid disconnect->connect must not revive
         // the old thread; only the newest generation may push events.
         let gen = self
@@ -986,7 +1018,12 @@ impl LiveFeed {
                 if !alive(&feed) {
                     return;
                 }
-                let result = resolve_room_id(&session, &username).and_then(|room_id| {
+                let resolved = if known_room_id.trim().is_empty() || known_room_id == "0" {
+                    resolve_room_id(&session, &username)
+                } else {
+                    Ok(known_room_id.clone())
+                };
+                let result = resolved.and_then(|room_id| {
                     {
                         let mut st = feed.state.lock().unwrap();
                         st.room_id = room_id.clone();
@@ -1007,10 +1044,7 @@ impl LiveFeed {
                     Err(e) => {
                         attempt += 1;
                         // Auth / not-live errors will not heal by retrying.
-                        let fatal = e.contains("401")
-                            || e.contains("403")
-                            || e.to_lowercase().contains("not live")
-                            || attempt > 8;
+                        let fatal = live_feed_error_is_fatal(&e) || attempt > 8;
                         let mut st = feed.state.lock().unwrap();
                         st.connected = false;
                         st.status = e.clone();
@@ -1103,6 +1137,57 @@ pub fn parse_room_response(json: &serde_json::Value, user: &str) -> Result<Strin
     Ok(room_id)
 }
 
+/// Errors retrying cannot heal: auth, not-live, and the
+/// signing-protected im/fetch refusal (HTTP 200, empty body,
+/// proven on Ximena's LIVE 2026-12-26). Retrying those only
+/// spams the feed with "reconnecting in 1s/2s/4s...".
+pub fn live_feed_error_is_fatal(e: &str) -> bool {
+    let l = e.to_lowercase();
+    e.contains("401")
+        || e.contains("403")
+        || l.contains("not live")
+        || l.contains("no live room")
+        || l.contains("im/fetch")
+        || l.contains("request signing")
+}
+
+/// Extract a wss:// URL anywhere in a protobuf body, including
+/// nested messages whose bytes are not valid UTF-8 as a whole.
+pub fn extract_ws_url(body: &[u8]) -> Option<String> {
+    let needle = b"wss://";
+    let pos = body.windows(needle.len()).position(|w| w == needle)?;
+    let tail = &body[pos..];
+    let end = tail
+        .iter()
+        .position(|b| *b <= b' ' || *b == b'"' || *b == 0x7f)
+        .unwrap_or(tail.len());
+    let url = String::from_utf8_lossy(&tail[..end]).into_owned();
+    if url.len() > needle.len() {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// Exact, untruncated im/fetch refusal for the feed/status.
+/// Never includes cookies or stream keys.
+pub fn im_fetch_refusal(room_id: &str, status: u16, content_type: &str, body: &[u8]) -> String {
+    let preview: String = String::from_utf8_lossy(body)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let preview = if preview.trim().is_empty() {
+        "empty body".to_string()
+    } else {
+        format!("body starts: {preview}")
+    };
+    format!(
+        "Chat Live Feed tidak tersambung: platform menolak membuka stream chat (im/fetch HTTP {status}, {} bytes, content-type {content_type}, room {room_id}; {preview}). Endpoint ini butuh request signing yang tidak bisa dibuat AdiStudio secara clean-room, jadi chat/gift tidak bisa dibaca dari sini dan tidak ditampilkan palsu. LIVE/stream kamu tetap jalan; pantau chat sementara dari HP/app resmi.",
+        body.len()
+    )
+}
+
 /// Fetch webcast websocket URL + cursor via im/fetch (publicly
 /// documented webcast protocol shape).
 fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), String> {
@@ -1140,14 +1225,20 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), St
         }
     }
     if ws_url.is_empty() {
-        // Proven 2026-12-26: unsigned im/fetch can return HTTP 200
-        // with a 0-byte body. Include status+size for Self-Test
-        // diagnosis; never fake chat.
-        return Err(format!(
-            "Platform did not return a live event websocket (HTTP {}, {} bytes; signing/session may be required). No fake chat is shown.",
-            resp.status,
-            resp.body.len()
-        ));
+        ws_url = extract_ws_url(&resp.body).unwrap_or_default();
+    }
+    if ws_url.is_empty() {
+        // Proven 2026-12-26 on a real LIVE: unsigned im/fetch
+        // returns HTTP 200 with a 0-byte body (signing-protected).
+        // Say exactly that, once, instead of retry-spamming a
+        // truncated "Platform did not return..." line.
+        let ct = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("-");
+        return Err(im_fetch_refusal(room_id, resp.status, ct, &resp.body));
     }
     Ok((ws_url, internal_ext))
 }

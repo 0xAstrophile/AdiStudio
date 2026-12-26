@@ -615,6 +615,21 @@ pub fn frame_is_black(frame: &Frame) -> bool {
     true
 }
 
+/// No new frame for this long (after at least one frame) means
+/// the capture path is stale: WGC delivered, then stopped
+/// (proven on Ximena's laptop 2026-12-26, 42 s stale with the
+/// target window open), or the content is perfectly static.
+/// Either way, switch to the polling BitBlt fallback so the
+/// preview is provably fresh instead of frozen.
+pub const STALE_FRAME_SECS: f32 = 4.0;
+
+pub fn stale_fallback_due(frames_received: u64, last_frame_age_secs: Option<f32>) -> bool {
+    frames_received > 0
+        && last_frame_age_secs
+            .map(|age| age >= STALE_FRAME_SECS)
+            .unwrap_or(false)
+}
+
 /// Canvas/Properties status line for a capture-like source.
 /// None = live with real frames, nothing to explain.
 pub fn capture_status(
@@ -644,9 +659,15 @@ pub fn capture_status(
         }));
     }
     if let Some(age) = last_frame_age_secs {
-        if age > 3.0 {
+        if age > STALE_FRAME_SECS {
+            // Do not blame the user/window: on Ximena's laptop
+            // (2026-12-26) WGC delivered the first frames then
+            // stopped while the target window was wide open.
+            // A static window also legitimately produces no new
+            // WGC frames. Either way the capture thread switches
+            // to the BitBlt fallback; say that, not "minimized".
             return Some(format!(
-                "Tidak ada frame baru {age:.0} detik. Window mungkin diminimize/ditutup, atau game exclusive fullscreen — coba mode borderless/windowed."
+                "Frame terakhir {age:.0} detik lalu — capture macet atau isi window tidak berubah. Beralih ke metode cadangan…"
             ));
         }
     }
@@ -681,12 +702,14 @@ mod status_tests {
         )
         .unwrap();
         assert!(s.contains("hitam"));
-        // Stale.
+        // Stale: must not blame a minimized window (the target
+        // was open when WGC stalled on Ximena's laptop).
         let s = capture_status(
-            SourceKind::GameCapture, "Game", None, None, 120, Some(9.0), false,
+            SourceKind::GameCapture, "Game", None, None, 120, Some(42.0), false,
         )
         .unwrap();
-        assert!(s.contains("Tidak ada frame baru"));
+        assert!(s.contains("Frame terakhir 42 detik"));
+        assert!(!s.contains("diminimize"));
         // Healthy live: silent.
         assert!(capture_status(
             SourceKind::GameCapture, "Game", None, None, 120, Some(0.1), false
@@ -701,6 +724,19 @@ mod status_tests {
             .unwrap(),
             "Window not found: Game"
         );
+    }
+
+    #[test]
+    fn stale_fallback_only_after_frames_then_silence() {
+        // No frame ever: handled by the zero-frame path, not stale.
+        assert!(!stale_fallback_due(0, None));
+        assert!(!stale_fallback_due(0, Some(30.0)));
+        // Fresh frames: keep WGC.
+        assert!(!stale_fallback_due(120, Some(0.1)));
+        assert!(!stale_fallback_due(120, Some(STALE_FRAME_SECS - 0.1)));
+        // Delivered then stopped (42 s on Ximena's laptop): fall back.
+        assert!(stale_fallback_due(120, Some(42.0)));
+        assert!(stale_fallback_due(1, Some(STALE_FRAME_SECS)));
     }
 
     #[test]

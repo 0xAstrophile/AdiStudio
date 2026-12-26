@@ -9,10 +9,18 @@ use std::sync::{Arc, Mutex};
 
 pub const SAMPLE_RATE: u32 = 48000;
 
+/// Peak above this counts as real signal (-60 dB). Meter and
+/// the "no signal" hint must agree on it.
+pub const SIGNAL_THRESHOLD: f32 = 0.001;
+
 #[derive(Default)]
 pub struct Channel {
     pub ring: VecDeque<f32>, // interleaved stereo
     pub peak: f32,
+    /// When `peak` was measured, so the meter can decay instead
+    /// of holding a stale full-scale reading forever (WASAPI
+    /// loopback delivers nothing while the desktop is silent).
+    pub peak_at: Option<std::time::Instant>,
     pub device_name: String,
     pub error: Option<String>,
     pub running: bool,
@@ -40,6 +48,55 @@ pub struct AudioState {
 
 pub type SharedAudio = Arc<Mutex<AudioState>>;
 
+/// Meter value for a peak measured `age_secs` ago: full for a
+/// beat, then exponential decay to silence. A channel that
+/// stops delivering buffers (silent desktop, dead stream) must
+/// fall to zero instead of holding its last peak.
+pub fn display_peak(peak: f32, age_secs: f32, gain: f32) -> f32 {
+    if age_secs <= 0.25 {
+        peak * gain
+    } else {
+        peak * gain * (-(age_secs - 0.25) * 6.0).exp()
+    }
+}
+
+/// The "no signal" hint: only when the channel is running
+/// cleanly, has been up a while, and no real signal arrived
+/// recently. Same threshold the meter uses, so the two can
+/// never contradict each other.
+pub fn no_signal_hint(
+    running: bool,
+    has_error: bool,
+    started_age_secs: Option<f32>,
+    last_signal_age_secs: Option<f32>,
+) -> bool {
+    running
+        && !has_error
+        && started_age_secs.map(|a| a >= 4.0).unwrap_or(false)
+        && last_signal_age_secs.map(|a| a >= 4.0).unwrap_or(true)
+}
+
+/// Backoff before reopening a failed capture stream:
+/// 0.5 s doubling to a 5 s cap. One buffer underrun/overrun
+/// (Ximena's mic, 2026-12-26) must not kill the mic for good.
+pub fn recovery_backoff(attempt: u32) -> std::time::Duration {
+    let ms = 500u64.saturating_mul(1u64 << attempt.min(4)).min(5000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Buffer size for a reopen attempt: default first, then
+/// progressively larger fixed buffers (underrun/overrun is
+/// usually a too-small period on low-spec hardware), then
+/// back to default in case the device rejects fixed sizes.
+pub fn recovery_buffer_frames(attempt: u32) -> Option<u32> {
+    match attempt % 4 {
+        0 => None,
+        1 => Some(2048),
+        2 => Some(4096),
+        _ => Some(8192),
+    }
+}
+
 pub fn new_shared() -> SharedAudio {
     Arc::new(Mutex::new(AudioState::default()))
 }
@@ -50,7 +107,8 @@ fn push_samples(ch: &mut Channel, stereo: &[f32]) {
         peak = peak.max(s.abs());
     }
     ch.peak = peak;
-    if peak > 0.001 {
+    ch.peak_at = Some(std::time::Instant::now());
+    if peak > SIGNAL_THRESHOLD {
         ch.last_signal = Some(std::time::Instant::now());
     }
     ch.ring.extend(stereo.iter().copied());
@@ -466,8 +524,70 @@ impl AudioCapture {
     }
 }
 
+/// Capture thread with automatic stream recovery. A cpal
+/// stream error (buffer underrun/overrun on Ximena's mic,
+/// 2026-12-26; device busy/unplugged; privacy permission)
+/// used to kill the channel permanently. Now the stream is
+/// reopened with backoff and progressively larger buffers
+/// until `stop`, and the mixer shows the error + recovery
+/// state honestly instead of a dead meter.
 fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic: bool) {
+    let mut attempt: u32 = 0;
+    while !stop.load(Ordering::SeqCst) {
+        let ran_for = run_cpal_once(&state, &stop, want, is_mic, attempt);
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match ran_for {
+            // Unsupported sample format will never fix itself.
+            None => break,
+            Some(dur) => {
+                // A stream that ran healthily resets the backoff.
+                if dur >= std::time::Duration::from_secs(10) {
+                    attempt = 0;
+                }
+                attempt += 1;
+                let wait = recovery_backoff(attempt - 1);
+                {
+                    let mut st = state.lock().unwrap();
+                    let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+                    ch.running = true;
+                    ch.peak = 0.0;
+                    let base = ch
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Audio stream berhenti.".into());
+                    ch.error = Some(format!(
+                        "{base} Memulihkan otomatis (percobaan {attempt})…"
+                    ));
+                }
+                let deadline = std::time::Instant::now() + wait;
+                while !stop.load(Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    let mut st = state.lock().unwrap();
+    let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+    ch.running = false;
+    ch.peak = 0.0;
+}
+
+/// One stream lifetime. Returns how long it ran, or None for a
+/// permanent failure (unsupported format) that retrying
+/// cannot fix.
+fn run_cpal_once(
+    state: &SharedAudio,
+    stop: &Arc<AtomicBool>,
+    want: &str,
+    is_mic: bool,
+    attempt: u32,
+) -> Option<std::time::Duration> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let started = std::time::Instant::now();
     let host = cpal::default_host();
     let device = if want.is_empty() {
         if is_mic {
@@ -500,7 +620,7 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
             "No desktop monitor device found".into()
         });
         ch.running = false;
-        return;
+        return Some(started.elapsed());
     };
     let name = device
         .description()
@@ -512,13 +632,16 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
             let mut st = state.lock().unwrap();
             let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
             ch.error = Some(format!("Audio config error: {e}"));
-            return;
+            return Some(started.elapsed());
         }
     };
     let channels = config.channels() as usize;
     let rate = config.sample_rate();
     let sample_format = config.sample_format();
-    let stream_config: cpal::StreamConfig = config.config();
+    let mut stream_config: cpal::StreamConfig = config.config();
+    if let Some(frames) = recovery_buffer_frames(attempt) {
+        stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
+    }
     {
         let mut st = state.lock().unwrap();
         let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
@@ -529,16 +652,20 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
         ch.last_signal = None;
     }
     let resampler = Arc::new(Mutex::new(Resampler::new(rate)));
-    // Stream errors (privacy permission, device unplugged/busy)
-    // must reach the mixer UI, not just stderr.
+    // Stream errors (underrun/overrun, privacy permission,
+    // device unplugged/busy) must reach the mixer UI and
+    // trigger a reopen, not just stderr and a dead channel.
+    let failed = Arc::new(AtomicBool::new(false));
     let err_state = state.clone();
+    let err_failed = failed.clone();
     let err_fn = move |e| {
+        err_failed.store(true, Ordering::SeqCst);
         let mut st = err_state.lock().unwrap();
         let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
         ch.error = Some(format!(
             "Audio stream error: {e}. Cek izin mikrofon Windows (Settings > Privacy & security > Microphone) dan device tidak dipakai aplikasi lain."
         ));
-        ch.running = false;
+        ch.peak = 0.0;
     };
     macro_rules! build {
         ($t:ty, $conv:expr) => {{
@@ -568,7 +695,7 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
             let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
             ch.error = Some(format!("Unsupported audio format {other:?}"));
             ch.running = false;
-            return;
+            return None;
         }
     };
     match stream {
@@ -577,11 +704,10 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
                 let mut st = state.lock().unwrap();
                 let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
                 ch.error = Some(format!("Could not start audio: {e}"));
-                ch.running = false;
-                return;
+                return Some(started.elapsed());
             }
-            while !stop.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            while !stop.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             drop(stream);
         }
@@ -589,13 +715,9 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
             let mut st = state.lock().unwrap();
             let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
             ch.error = Some(format!("Could not open audio device: {e}"));
-            ch.running = false;
         }
     }
-    let mut st = state.lock().unwrap();
-    let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
-    ch.running = false;
-    ch.peak = 0.0;
+    Some(started.elapsed())
 }
 
 #[cfg(windows)]
@@ -635,6 +757,49 @@ mod tests {
             heard[1600]
         );
         assert!(heard[frames - 1] > 0.99);
+    }
+
+    #[test]
+    fn meter_decays_and_hint_agrees_with_signal() {
+        // Fresh peak shows; stale peak decays to silence.
+        assert!((display_peak(0.5, 0.1, 1.0) - 0.5).abs() < 0.001);
+        assert!(display_peak(0.5, 2.0, 1.0) < 0.001);
+        assert_eq!(display_peak(0.0, 0.0, 2.0), 0.0);
+        // Signal 1 s ago: no hint (meter may still show decay).
+        assert!(!no_signal_hint(true, false, Some(30.0), Some(1.0)));
+        // No signal ever, up 30 s: hint.
+        assert!(no_signal_hint(true, false, Some(30.0), None));
+        // Just started: no hint yet.
+        assert!(!no_signal_hint(true, false, Some(1.0), None));
+        // Error state shows the error, not the hint.
+        assert!(!no_signal_hint(true, true, Some(30.0), None));
+        // Desktop loopback path: push_samples-equivalent signal
+        // tracking means a loud buffer clears the hint.
+        let state = new_shared();
+        {
+            let mut st = state.lock().unwrap();
+            st.desktop.running = true;
+            st.desktop.started =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(30));
+            push_samples(&mut st.desktop, &[0.25, -0.25]);
+            assert!(st.desktop.last_signal.is_some());
+            assert!(st.desktop.peak_at.is_some());
+        }
+    }
+
+    #[test]
+    fn stream_recovery_backoff_and_buffers() {
+        assert_eq!(recovery_backoff(0).as_millis(), 500);
+        assert_eq!(recovery_backoff(1).as_millis(), 1000);
+        assert_eq!(recovery_backoff(2).as_millis(), 2000);
+        assert_eq!(recovery_backoff(10).as_millis(), 5000);
+        // Default, then larger buffers, cycling back to default
+        // in case the device rejects fixed sizes.
+        assert_eq!(recovery_buffer_frames(0), None);
+        assert_eq!(recovery_buffer_frames(1), Some(2048));
+        assert_eq!(recovery_buffer_frames(2), Some(4096));
+        assert_eq!(recovery_buffer_frames(3), Some(8192));
+        assert_eq!(recovery_buffer_frames(4), None);
     }
 
     #[test]
