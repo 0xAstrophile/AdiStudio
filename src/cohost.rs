@@ -82,14 +82,39 @@ const SENSITIVE: &[&str] = &[
     "ras ", "kafir", "sesat",
 ];
 
+
+/// Whole-word tokens (lowercase alphanumeric runs). Intent/filter
+/// matching must use these, never raw substrings: "lagi" is not "lag".
+pub fn words(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+pub fn has_word(text: &str, word: &str) -> bool {
+    words(text).iter().any(|w| w == word)
+}
+pub fn has_any_word(text: &str, list: &[&str]) -> bool {
+    let ws = words(text);
+    list.iter().any(|w| ws.iter().any(|x| x == w))
+}
+pub fn has_phrase(text: &str, phrase: &str) -> bool {
+    let ws = words(text);
+    let ps = words(phrase);
+    !ps.is_empty()
+        && ws
+            .windows(ps.len())
+            .any(|win| win.iter().zip(&ps).all(|(a, b)| a == b))
+}
+
 pub fn contains_bad(text: &str, extra_banned: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    PROFANITY.iter().any(|w| t.contains(w))
+    PROFANITY.iter().any(|w| has_phrase(text, w))
         || extra_banned
             .split(',')
-            .map(|w| w.trim().to_ascii_lowercase())
-            .filter(|w| w.len() >= 3)
-            .any(|w| t.contains(&w))
+            .map(|w| w.trim())
+            .filter(|w| w.chars().count() >= 3)
+            .any(|w| has_phrase(text, w))
 }
 
 /// Risky display names (profanity, links, phone-like, all symbols)
@@ -258,7 +283,7 @@ impl Brain {
         if text.is_empty() || contains_bad(text, &self.banned) {
             return None;
         }
-        if SENSITIVE.iter().any(|w| lower.contains(w)) {
+        if SENSITIVE.iter().any(|w| has_phrase(&lower, w)) {
             return Some(format!(
                 "{who}, yang itu kita skip dulu ya, di sini kita fokus seru-seruan saja."
             ));
@@ -285,27 +310,51 @@ impl Brain {
             };
             return Some(core);
         }
-        let core = if lower.contains("halo") || lower.contains("hai") || lower.contains("hello") || lower == "hi" {
-            format!("Halo juga {who}! Gimana kabarmu, lagi santai nonton ya?")
-        } else if lower.contains("assalamualaikum") {
+        let greeting = has_any_word(&lower, &["halo", "hallo", "hai", "hello", "hi", "hey"]);
+        let activity = has_phrase(&lower, "lagi main apa")
+            || has_phrase(&lower, "main apa")
+            || has_any_word(&lower, &["ngapain", "mabar", "game", "gaming"])
+            || (has_word(&lower, "lagi")
+                && has_any_word(&lower, &["apa", "main", "ngapain", "live"]));
+        let core = if lower.contains("assalamualaikum") {
             format!("Waalaikumsalam {who}, selamat datang. Semoga sehat selalu ya.")
-        } else if lower.contains("nama") && (lower.contains("siapa") || lower.contains("kamu")) {
+        } else if activity {
+            let topic = if self.topic.is_empty() {
+                "LIVE-nya".to_string()
+            } else {
+                self.topic.clone()
+            };
+            format!("Halo {who}! Host lagi jalanin {topic}, aku nemenin ngobrol di sini. Kamu baru gabung atau sudah dari tadi?")
+        } else if has_word(&lower, "nama")
+            && has_any_word(&lower, &["siapa", "kamu", "lu", "anda"])
+        {
             format!("Aku {}, co-host AI yang nemenin host di LIVE ini, {who}.", self.name)
-        } else if lower.contains("game") || lower.contains("main apa") || lower.contains("mabar") {
-            format!("{who}, host lagi fokus main, kamu tim nonton santai atau tim ikut mabar nih?")
-        } else if lower.contains("dari mana") || lower.contains("asal") || lower.contains("tinggal") {
+        } else if greeting {
+            format!("Halo juga {who}! Gimana kabarmu, lagi santai nonton ya?")
+        } else if has_phrase(&lower, "dari mana")
+            || has_any_word(&lower, &["asal", "tinggal"])
+        {
             format!("{who} nanya asal ya, host lagi LIVE dari markasnya. Kamu sendiri nonton dari mana?")
-        } else if lower.contains("harga") || lower.contains("berapa") {
+        } else if has_any_word(&lower, &["harga", "berapa"]) {
             format!("Soal harga, {who}, cek info resmi dari host ya biar tidak salah. Aku tidak mau asal sebut angka.")
-        } else if lower.contains("jadwal") || lower.contains("live jam") || lower.contains("kapan live") {
+        } else if has_word(&lower, "jadwal")
+            || has_phrase(&lower, "live jam")
+            || has_phrase(&lower, "kapan live")
+        {
             format!("{who}, jadwal LIVE biasanya diumumkan host. Follow dulu biar dapat notif pas mulai.")
-        } else if lower.contains("makasih") || lower.contains("terima kasih") || lower.contains("thanks") {
+        } else if has_any_word(&lower, &["makasih", "thanks"])
+            || has_phrase(&lower, "terima kasih")
+        {
             format!("Sama-sama {who}, senang bisa nemenin. Tetap di sini ya, masih seru.")
-        } else if lower.contains("follow") || lower.contains("sudah follow") {
+        } else if has_word(&lower, "follow") {
             format!("Mantap {who}, makasih sudah follow. Kamu resmi bagian dari keluarga LIVE ini.")
-        } else if lower.contains("lag") || lower.contains("ngelag") || lower.contains("patah") {
+        } else if has_any_word(&lower, &["lag", "ngelag", "patah", "buffering", "lemot"]) {
             format!("{who}, kalau gambar patah-patah coba turunkan kualitas video atau cek sinyalmu ya.")
-        } else if lower.contains("suara") || lower.contains("tidak dengar") || lower.contains("ga dengar") {
+        } else if has_word(&lower, "suara")
+            || has_phrase(&lower, "tidak dengar")
+            || has_phrase(&lower, "ga dengar")
+            || has_phrase(&lower, "gak dengar")
+        {
             format!("{who}, suaraku harusnya masuk. Coba naikkan volume, kalau masih hilang kabari host ya.")
         } else if lower.contains('?') {
             pick(
@@ -394,6 +443,26 @@ impl Queue {
             self.items.pop_back();
         }
         true
+    }
+    /// Manual test comments always get through (repeat clicks too);
+    /// only empty/profanity are refused, with the exact reason.
+    pub fn push_manual(&mut self, ev: Event, banned: &str) -> Result<(), &'static str> {
+        let t = ev.text.trim();
+        if t.is_empty() {
+            return Err("empty");
+        }
+        if contains_bad(t, banned) {
+            return Err("profanity");
+        }
+        let key = seed_of(&ev.user.to_ascii_lowercase()) ^ seed_of(&ev.text.to_ascii_lowercase());
+        self.seen.remove(&key);
+        let pos = self
+            .items
+            .iter()
+            .position(|e| e.priority < ev.priority)
+            .unwrap_or(self.items.len());
+        self.items.insert(pos, ev);
+        Ok(())
     }
     pub fn pop(&mut self) -> Option<Event> {
         self.items.pop_front()
@@ -564,9 +633,113 @@ mod tests {
         assert!(!q.push(ev("c", "anjing", Priority::Comment), ""));
     }
     #[test]
+    fn manual_test_sentences_answered_on_topic_not_lag() {
+        let mut b = Brain::new(Persona::Jarvis, "Jarvis", "game bola", "");
+        for text in ["halo bang, lagi main apa?", "hallo bro lagi ngapain nih"] {
+            let r = b.reply(&ev("Rina", text, Priority::Comment)).unwrap();
+            assert!(r.contains("Rina"), "{r}");
+            assert!(!r.contains("patah-patah"), "lagi must not match lag: {r}");
+            assert!(
+                r.contains("game bola") || r.contains("LIVE"),
+                "activity answer expected: {r}"
+            );
+        }
+        // Real lag complaint still gets the lag answer.
+        let r = b
+            .reply(&ev("Rina", "bang ini lag banget", Priority::Comment))
+            .unwrap();
+        assert!(r.contains("patah-patah"), "{r}");
+        // Manual queue: same comment twice both accepted.
+        let mut q = Queue::new();
+        assert!(q
+            .push_manual(ev("Rina", "halo bang, lagi main apa?", Priority::Comment), "")
+            .is_ok());
+        assert!(q
+            .push_manual(ev("Rina", "halo bang, lagi main apa?", Priority::Comment), "")
+            .is_ok());
+        assert_eq!(
+            q.push_manual(ev("Rina", "anjing", Priority::Comment), ""),
+            Err("profanity")
+        );
+    }
+    #[test]
+    fn dom_fixture_comments_parse() {
+        let payload = r#"{"url":"https://www.tiktok.com/@syauqiarjiu/live","nodes":12,"items":[
+          {"user":"Rina","text":"halo bang, lagi main apa?"},
+          {"user":"Budi","text":"mengirim Mawar"},
+          {"user":"Sari","text":"joined the LIVE"}]}"#;
+        let (events, stage) = parse_dom_payload(payload);
+        assert_eq!(events.len(), 3, "{stage}");
+        assert_eq!(events[0].priority, Priority::Comment);
+        assert_eq!(events[1].priority, Priority::Gift);
+        assert_eq!(events[2].priority, Priority::NewViewer);
+        assert!(stage.contains("terhubung"), "{stage}");
+        let (_, stage2) = parse_dom_payload(
+            r#"{"url":"https://www.tiktok.com/@x","nodes":0,"items":[]}"#,
+        );
+        assert!(stage2.contains("bukan LIVE"), "{stage2}");
+    }
+    #[test]
     fn peramal_commands_after_gift_persona() {
         let mut b = Brain::new(Persona::Peramal, "Jarvis", "", "");
         let r = b.reply(&ev("Sari", "!khodam", Priority::Comment)).unwrap();
         assert!(r.contains("Sari") && r.contains("hiburan"));
     }
+}
+
+/// JS evaluated in the isolated LIVE page. Robust extraction:
+/// chat rows are found via profile anchors (/@user) and chat-ish
+/// containers; each row's innerText lines become {user, text}.
+/// Returns JSON {url, nodes, items:[{user,text}]} for diagnostics.
+pub const DOM_JS: &str = r#"(()=>{const items=[];const seen=new Set();let nodes=0;
+ const push=(user,text)=>{user=(user||'').trim().replace(/^@/,'');text=(text||'').trim();
+   if(!user||!text||user.length>40||text.length>220)return;
+   const k=user+'|'+text;if(seen.has(k))return;seen.add(k);items.push({user,text});};
+ const parseBlock=(t)=>{const lines=t.split('\n').map(s=>s.trim()).filter(Boolean);
+   if(lines.length>=2){push(lines[0],lines.slice(1).join(' '));return;}
+   const m=t.match(/^([^:]{2,30}):\s*(.+)$/);if(m)push(m[1],m[2]);};
+ document.querySelectorAll('a[href*="/@"]').forEach(a=>{nodes++;
+   let el=a;for(let i=0;i<5&&el;i++){const t=(el.innerText||'').trim();
+     if(t&&t.length<260&&t.includes('\n')){parseBlock(t);break;}el=el.parentElement;}});
+ document.querySelectorAll('[data-e2e*="chat"],[data-e2e*="comment"],[class*="Chat"],[class*="chat"]').forEach(n=>{nodes++;
+   const t=(n.innerText||'').trim();if(t&&t.length<260)parseBlock(t);});
+ return JSON.stringify({url:location.href,nodes,items:items.slice(-40)});})()"#;
+
+/// Parse DOM_JS payload into events + diagnostic stage string.
+pub fn parse_dom_payload(payload: &str) -> (Vec<Event>, String) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return (Vec::new(), "payload DOM tidak terbaca".into());
+    };
+    let url = v["url"].as_str().unwrap_or("");
+    let nodes = v["nodes"].as_u64().unwrap_or(0);
+    let mut events = Vec::new();
+    if let Some(items) = v["items"].as_array() {
+        for item in items {
+            let user = item["user"].as_str().unwrap_or("").trim().to_string();
+            let text = item["text"].as_str().unwrap_or("").trim().to_string();
+            if user.is_empty() || text.is_empty() {
+                continue;
+            }
+            let lower = text.to_ascii_lowercase();
+            let (priority, gift_name) =
+                if has_any_word(&lower, &["sent", "mengirim", "gift"]) {
+                    (Priority::Gift, text.clone())
+                } else if has_any_word(&lower, &["joined", "bergabung"]) {
+                    (Priority::NewViewer, String::new())
+                } else {
+                    (Priority::Comment, String::new())
+                };
+            events.push(Event { user, text, priority, gift_name });
+        }
+    }
+    let stage = if !url.contains("/live") {
+        format!("halaman bukan LIVE ({url}) - menunggu room live terbuka")
+    } else if nodes == 0 {
+        "halaman LIVE terbuka, tapi elemen chat tidak ditemukan di DOM".into()
+    } else if events.is_empty() {
+        format!("halaman LIVE terbuka, {nodes} elemen chat, belum ada komentar terbaca")
+    } else {
+        format!("terhubung: {} komentar terbaca dari halaman LIVE", events.len())
+    };
+    (events, stage)
 }

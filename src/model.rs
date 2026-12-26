@@ -467,6 +467,8 @@ impl Source {
             SourceKind::Text => (0.08, 0.80, 0.84, 0.10),
             SourceKind::Image => (0.15, 0.15, 0.7, 0.45),
             SourceKind::Camera => (0.66, 0.68, 0.30, 0.28),
+            // HUD is an overlay, never full-screen by default.
+            SourceKind::AiCohost => (0.68, 0.03, 0.29, 0.34),
             _ => (0.0, 0.0, 1.0, 1.0),
         };
         Self {
@@ -736,10 +738,13 @@ pub struct Profile {
     pub cohost_approve: bool,
     #[serde(default)]
     pub cohost_muted: bool,
+    #[serde(default = "default_cohost_volume")]
+    pub cohost_volume: f32,
 }
 pub fn default_cohost_name() -> String { "Jarvis".into() }
 pub fn default_cohost_persona() -> String { "jarvis".into() }
 pub fn default_cohost_cooldown() -> u32 { 8 }
+pub fn default_cohost_volume() -> f32 { 1.0 }
 pub fn default_live_feed_filter() -> String { "all".into() }
 pub fn default_live_feed_font_px() -> f32 { 11.5 }
 pub fn default_popout_opacity() -> f32 { 1.0 }
@@ -840,6 +845,7 @@ impl Default for Profile {
             cohost_cooldown_secs: default_cohost_cooldown(),
             cohost_approve: false,
             cohost_muted: false,
+            cohost_volume: 1.0,
         };
         let mut main = Scene {
             name: "Main".into(),

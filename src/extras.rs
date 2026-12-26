@@ -1580,34 +1580,71 @@ impl VstHostProcess {
 pub struct TtsQueue {
     tx: std::sync::mpsc::Sender<String>,
     pub spoken: Arc<Mutex<u64>>,
+    /// Exact last voice result for the UI: never fail silently.
+    pub status: Arc<Mutex<String>>,
+    pub monitor: Arc<std::sync::atomic::AtomicBool>,
+    pub volume: Arc<Mutex<f32>>,
 }
 impl TtsQueue {
-    /// Speak into the mix: synthesize to WAV (Windows SAPI via
-    /// PowerShell System.Speech; Linux espeak-ng/espeak when present),
+    /// Speak into the LIVE mix AND monitor locally on the speaker,
+    /// so a manual test is audible even while Offline. Synthesize
+    /// to WAV (Windows SAPI via PowerShell System.Speech; Linux
+    /// espeak-ng/espeak when present; built-in fallback otherwise),
     /// decode and queue into the TTS audio channel.
     pub fn start(audio: crate::audio::SharedAudio) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let spoken = Arc::new(Mutex::new(0u64));
+        let status = Arc::new(Mutex::new("Suara Jarvis siap.".to_string()));
+        let monitor = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let volume = Arc::new(Mutex::new(1.0f32));
         {
             let spoken = spoken.clone();
+            let status = status.clone();
+            let monitor = monitor.clone();
+            let volume = volume.clone();
             std::thread::spawn(move || {
                 while let Ok(text) = rx.recv() {
+                    *status.lock().unwrap() = "Suara Jarvis: menyintesis...".into();
                     match synthesize_tts_wav(&text) {
-                        Ok(wav) => {
-                            if let Ok(samples) = crate::audio::parse_wav(&wav) {
+                        Ok(wav) => match crate::audio::parse_wav(&wav) {
+                            Ok(mut samples) => {
+                                let vol = volume.lock().unwrap().clamp(0.0, 1.5);
+                                for s in samples.iter_mut() {
+                                    *s = (*s * vol).clamp(-1.0, 1.0);
+                                }
                                 crate::audio::push_tts_audio(&audio, &samples);
                                 *spoken.lock().unwrap() += 1;
+                                if monitor.load(std::sync::atomic::Ordering::Relaxed) {
+                                    match play_wav_local(&wav) {
+                                        Ok(()) => {
+                                            *status.lock().unwrap() =
+                                                "Suara Jarvis: terdengar di speaker + masuk mix LIVE.".into();
+                                        }
+                                        Err(e) => {
+                                            *status.lock().unwrap() = format!(
+                                                "Suara Jarvis masuk mix LIVE, tapi monitor speaker gagal: {e}"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    *status.lock().unwrap() =
+                                        "Suara Jarvis: masuk mix LIVE (monitor speaker mati).".into();
+                                }
                             }
-                        }
-                        Err(_) => {
-                            // honest failure: no fake voice; UI shows
-                            // TTS unavailable when synth returns Err
+                            Err(e) => {
+                                *status.lock().unwrap() =
+                                    format!("Suara Jarvis gagal: WAV TTS tidak terbaca ({e}).");
+                            }
+                        },
+                        Err(e) => {
+                            *status.lock().unwrap() =
+                                format!("Suara Jarvis gagal disintesis: {e}");
                         }
                     }
                 }
             });
         }
-        Self { tx, spoken }
+        Self { tx, spoken, status, monitor, volume }
     }
     pub fn speak(&self, text: &str) {
         let clean: String = text.chars().take(220).collect();
@@ -1615,6 +1652,77 @@ impl TtsQueue {
             let _ = self.tx.send(clean);
         }
     }
+    pub fn status(&self) -> String {
+        self.status.lock().unwrap().clone()
+    }
+}
+
+/// Play WAV bytes on the local speaker (monitor). Windows: winmm
+/// PlaySoundW synchronous in the TTS thread. Linux: aplay/paplay.
+pub fn play_wav_local(wav: &[u8]) -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!(
+        "adistudio-tts-monitor-{}.wav",
+        std::process::id()
+    ));
+    std::fs::write(&path, wav).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let result = {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SND_FILENAME | SND_SYNC
+        let ok = unsafe { PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), 0x0002_0000) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            // Fallback: PowerShell SoundPlayer (built into Windows).
+            let script = format!(
+                "(New-Object Media.SoundPlayer '{}').PlaySync()",
+                path.display()
+            );
+            match std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+            {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => Err(format!(
+                    "PlaySoundW + SoundPlayer gagal (exit {})",
+                    out.status
+                )),
+                Err(e) => Err(format!("PlaySoundW gagal, SoundPlayer tidak jalan: {e}")),
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let result = {
+        let mut last = "tidak ada aplay/paplay".to_string();
+        let mut done = Err(last.clone());
+        for bin in ["aplay", "paplay"] {
+            match std::process::Command::new(bin)
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                Ok(st) if st.success() => {
+                    done = Ok(());
+                    break;
+                }
+                Ok(st) => last = format!("{bin} exit {st}"),
+                Err(e) => last = format!("{bin}: {e}"),
+            }
+            done = Err(last.clone());
+        }
+        done
+    };
+    let _ = std::fs::remove_file(&path);
+    result
 }
 
 /// Built-in fallback voice: own formant synthesizer (no engine, no
@@ -1771,8 +1879,12 @@ pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
             return Ok(synthesize_tts_fallback_wav(text));
         }
     }
-    let wav = std::fs::read(&tmp).map_err(|e| format!("TTS output missing: {e}"))?;
+    // Missing/empty engine output must fall back, never go silent.
+    let wav = std::fs::read(&tmp).unwrap_or_default();
     let _ = std::fs::remove_file(&tmp);
+    if wav.len() < 44 {
+        return Ok(synthesize_tts_fallback_wav(text));
+    }
     Ok(wav)
 }
 

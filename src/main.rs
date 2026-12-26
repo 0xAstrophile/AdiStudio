@@ -338,6 +338,8 @@ struct AdiStudio {
     cohost_gemini_input: String,
     cohost_reader_rx: Option<mpsc::Receiver<cohost::Event>>,
     cohost_reader_stop: Arc<AtomicBool>,
+    cohost_reader_last_try: Instant,
+    cohost_reader_status: Arc<std::sync::Mutex<String>>,
     cohost_gemini_rx: Option<mpsc::Receiver<Result<String, String>>>,
     cohost_gemini_event: Option<cohost::Event>,
     cohost_last_speak: Instant,
@@ -516,6 +518,8 @@ impl AdiStudio {
             cohost_gemini_input: String::new(),
             cohost_reader_rx: None,
             cohost_reader_stop: Arc::new(AtomicBool::new(true)),
+            cohost_reader_last_try: Instant::now() - Duration::from_secs(60),
+            cohost_reader_status: Arc::new(std::sync::Mutex::new(String::new())),
             cohost_gemini_rx: None,
             cohost_gemini_event: None,
             cohost_last_speak: Instant::now() - Duration::from_secs(60),
@@ -602,6 +606,28 @@ impl AdiStudio {
         let _ = self.cohost_brain();
     }
     fn cohost_ensure_hud(&mut self) {
+        // Repair a HUD that covers (nearly) the whole canvas: it is an
+        // overlay in the corner, not the scene itself. A HUD the user
+        // deliberately sized smaller is left alone.
+        let mut repaired = false;
+        for src in self.active_scene_mut().sources.iter_mut() {
+            if src.kind == SourceKind::AiCohost && src.w > 0.6 && src.h > 0.6 {
+                src.x = 0.68;
+                src.y = 0.03;
+                src.w = 0.29;
+                src.h = 0.34;
+                repaired = true;
+            }
+        }
+        if repaired {
+            self.notice = Some(
+                self.tr2(
+                    "Jarvis HUD moved to the corner so it no longer covers your scene. Drag it anywhere you like.",
+                    "HUD Jarvis dipindah ke pojok supaya tidak menutupi scene. Geser saja ke posisi yang kamu mau.",
+                )
+                .into(),
+            );
+        }
         let exists = self
             .active_scene()
             .sources
@@ -610,16 +636,19 @@ impl AdiStudio {
         if !exists {
             let mut src = self.profile.new_source(SourceKind::AiCohost);
             src.name = format!("{} HUD", self.profile.cohost_name);
-            src.x = 0.72;
-            src.y = 0.04;
-            src.w = 0.26;
-            src.h = 0.52;
+            // Corner overlay sized for portrait and landscape alike.
+            src.x = 0.68;
+            src.y = 0.03;
+            src.w = 0.29;
+            src.h = 0.34;
             let id = src.id;
             self.active_scene_mut().sources.push(src);
             self.selected_source = Some(id);
         }
     }
     fn cohost_speak(&mut self, ev: &cohost::Event, reply: String) {
+        // Caption must land on the HUD, not only in the panel text.
+        self.cohost_ensure_hud();
         let dur = cohost::speak_duration(&reply);
         cohost::set_hud(cohost::HudState {
             enabled: true,
@@ -639,6 +668,7 @@ impl AdiStudio {
                 self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
             }
             if let Some(tts) = &self.tts {
+                *tts.volume.lock().unwrap() = self.profile.cohost_volume;
                 tts.speak(&reply);
             }
         }
@@ -683,48 +713,29 @@ impl AdiStudio {
         let stop = Arc::new(AtomicBool::new(false));
         self.cohost_reader_stop = stop.clone();
         self.cohost_reader_rx = Some(rx);
+        let reader_status = self.cohost_reader_status.clone();
+        *reader_status.lock().unwrap() =
+            "Pembaca komentar: membuka halaman LIVE di jendela terisolasi...".into();
         std::thread::spawn(move || {
-            // DOM scrape of the own LIVE page chat. Heuristic selectors;
-            // dedupe/filter happen in the queue. Honest failure: no
-            // events, panel status explains manual test.
-            let js = r#"(()=>{const out=[];const seen=new Set();
-              const nodes=document.querySelectorAll('[data-e2e*="chat"],[data-e2e*="comment"],[class*="ChatMessage"],[class*="chat-message"]');
-              nodes.forEach(n=>{const t=(n.innerText||'').trim();if(!t||t.length>220||seen.has(t))return;seen.add(t);
-                const lines=t.split('\n').map(s=>s.trim()).filter(Boolean);
-                if(lines.length>=2)out.push({user:lines[0],text:lines.slice(1).join(' ')});
-                else{const m=t.match(/^([^:]{2,30}):\s*(.+)$/);if(m)out.push({user:m[1],text:m[2]});}});
-              return JSON.stringify(out.slice(-40));})()"#;
             while !stop.load(Ordering::Relaxed) {
-                if let Ok(v) = browser_login::isolated_evaluate(js) {
-                    if let Some(text) = v.as_str() {
-                        if let Ok(items) =
-                            serde_json::from_str::<Vec<serde_json::Value>>(text)
-                        {
-                            for item in items {
-                                let user = item["user"].as_str().unwrap_or("").to_string();
-                                let text = item["text"].as_str().unwrap_or("").to_string();
-                                if user.is_empty() || text.is_empty() {
-                                    continue;
-                                }
-                                let lower = text.to_ascii_lowercase();
-                                let (priority, gift_name) =
-                                    if lower.contains("sent ") || lower.contains("mengirim") {
-                                        (cohost::Priority::Gift, text.clone())
-                                    } else if lower.contains("joined")
-                                        || lower.contains("bergabung")
-                                    {
-                                        (cohost::Priority::NewViewer, String::new())
-                                    } else {
-                                        (cohost::Priority::Comment, String::new())
-                                    };
-                                let _ = tx.send(cohost::Event {
-                                    user,
-                                    text,
-                                    priority,
-                                    gift_name,
-                                });
+                match browser_login::isolated_evaluate(cohost::DOM_JS) {
+                    Ok(v) => {
+                        if let Some(text) = v.as_str() {
+                            let (events, stage) = cohost::parse_dom_payload(text);
+                            *reader_status.lock().unwrap() =
+                                format!("Pembaca komentar: {stage}.");
+                            for ev in events {
+                                let _ = tx.send(ev);
                             }
+                        } else {
+                            *reader_status.lock().unwrap() =
+                                "Pembaca komentar: CDP terhubung, hasil DOM kosong.".into();
                         }
+                    }
+                    Err(e) => {
+                        *reader_status.lock().unwrap() = format!(
+                            "Pembaca komentar gagal menempel (CDP): {e}. Pastikan jendela LIVE terisolasi terbuka."
+                        );
                     }
                 }
                 std::thread::sleep(Duration::from_secs(3));
@@ -766,6 +777,16 @@ impl AdiStudio {
     fn cohost_tick(&mut self) {
         if !self.profile.cohost_enabled {
             return;
+        }
+        // DOM comment reader is Jarvis's main chat path (the signed
+        // im/fetch feed may be refused): auto-connect/retry while
+        // Jarvis is on and signed in, e.g. right after Start Streaming.
+        if self.cohost_reader_rx.is_none()
+            && self.session.as_ref().map(|s| s.is_logged_in()).unwrap_or(false)
+            && self.cohost_reader_last_try.elapsed() > Duration::from_secs(15)
+        {
+            self.cohost_reader_last_try = Instant::now();
+            self.cohost_start_reader();
         }
         if let Some(rx) = &self.cohost_reader_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -852,7 +873,10 @@ impl AdiStudio {
         egui::Window::new(self.tr2("AI Co-host — Jarvis", "AI Co-host — Jarvis"))
             .open(&mut open)
             .collapsible(false)
-            .default_width(440.0)
+            .resizable(true)
+            .default_width(460.0)
+            .default_height(700.0)
+            .default_pos(egui::pos2(24.0, 64.0))
             .show(ctx, |ui| {
                 ui.label(self.tr2(
                     "Free, no API key needed. One button: Jarvis replies to viewers by name, thanks gifts, greets new viewers, and talks when quiet. Voice goes into your LIVE mix; HUD is on your scene.",
@@ -885,9 +909,116 @@ impl AdiStudio {
                     let lbl_appr = self.tr2("Approve first", "Setujui dulu");
                     ui.checkbox(&mut self.profile.cohost_approve, lbl_appr);
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(self.tr2("Test voice", "Tes suara"))
+                        .clicked()
+                    {
+                        if self.tts.is_none() {
+                            self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                        }
+                        if let Some(tts) = &self.tts {
+                            *tts.volume.lock().unwrap() = self.profile.cohost_volume;
+                            tts.speak("Halo, aku Jarvis. Suaraku harusnya terdengar sekarang.");
+                        }
+                    }
+                    let lbl_vol = self.tr2("Jarvis volume", "Volume Jarvis");
+                    ui.add(
+                        egui::Slider::new(&mut self.profile.cohost_volume, 0.0..=1.5)
+                            .text(lbl_vol),
+                    );
+                });
+                if let Some(tts) = &self.tts {
+                    ui.label(
+                        egui::RichText::new(tts.status())
+                            .color(DIM)
+                            .size(11.5),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(self.tr2(
+                            "Voice: press Test voice - Jarvis speaks on your speaker and into the LIVE mix.",
+                            "Suara: tekan Tes suara - Jarvis bicara di speaker kamu dan masuk mix LIVE.",
+                        ))
+                        .color(DIM)
+                        .size(11.5),
+                    );
+                }
                 if !self.cohost_status.is_empty() {
                     ui.label(egui::RichText::new(&self.cohost_status).color(DIM).size(11.5));
                 }
+                // Clear next steps so the HUD appearing is never a dead end.
+                ui.separator();
+                ui.label(egui::RichText::new(self.tr2("Next steps", "Langkah berikutnya")).strong());
+                let has_capture = self.active_scene().sources.iter().any(|s| {
+                    matches!(
+                        s.kind,
+                        SourceKind::DisplayCapture
+                            | SourceKind::WindowCapture
+                            | SourceKind::GameCapture
+                            | SourceKind::Camera
+                    )
+                });
+                ui.label(self.tr2(
+                    "1. Try the manual test below - Jarvis should speak and the HUD caption should change.",
+                    "1. Coba tes manual di bawah - Jarvis harus bersuara dan caption HUD berubah.",
+                ));
+                ui.horizontal(|ui| {
+                    ui.label(if has_capture {
+                        self.tr2("2. Capture/game source: added.", "2. Source capture/game: sudah ada.")
+                    } else {
+                        self.tr2(
+                            "2. Scene is still empty - add a capture/game source:",
+                            "2. Scene masih kosong - tambah source capture/game:",
+                        )
+                    });
+                    if ui
+                        .button(self.tr2("Add source", "Tambah source"))
+                        .clicked()
+                    {
+                        self.show_add_source = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2(
+                        "3. Set title/category:",
+                        "3. Atur judul/kategori:",
+                    ));
+                    if ui
+                        .button(self.tr2("Manage Broadcast", "Atur Siaran"))
+                        .clicked()
+                    {
+                        self.show_manage_broadcast = true;
+                    }
+                });
+                ui.label(self.tr2(
+                    "4. Press Start Streaming (red button, bottom right). Jarvis then reads comments from your LIVE page.",
+                    "4. Tekan Start Streaming (tombol merah kanan bawah). Jarvis lalu membaca komentar dari halaman LIVE kamu.",
+                ));
+                let reader_stage = self.cohost_reader_status.lock().unwrap().clone();
+                if !reader_stage.is_empty() {
+                    ui.label(egui::RichText::new(reader_stage).color(DIM).size(11.5));
+                }
+                ui.label(
+                    egui::RichText::new(if self.cohost_reader_rx.is_some() {
+                        self.tr2(
+                            "Comment reader: running (isolated LIVE window).",
+                            "Pembaca komentar: jalan (jendela LIVE terisolasi).",
+                        )
+                    } else if self.session.is_none() {
+                        self.tr2(
+                            "Comment reader: sign in first, then turn Jarvis on.",
+                            "Pembaca komentar: masuk dulu, lalu nyalakan Jarvis.",
+                        )
+                    } else {
+                        self.tr2(
+                            "Comment reader: starts when Jarvis is on and you go LIVE.",
+                            "Pembaca komentar: mulai saat Jarvis nyala dan kamu LIVE.",
+                        )
+                    })
+                    .color(DIM)
+                    .size(11.5),
+                );
                 if let Some((ev, reply)) = self.cohost_pending.clone() {
                     ui.separator();
                     ui.label(format!("{}: {reply}", cohost::safe_name(&ev.user)));
@@ -926,14 +1057,27 @@ impl AdiStudio {
                         gift_name: String::new(),
                     };
                     let banned = self.profile.cohost_banned.clone();
-                    if self.cohost_queue.push(ev, &banned) {
-                        self.cohost_last_speak = Instant::now() - Duration::from_secs(60);
-                        self.cohost_speaking_until = Instant::now();
-                    } else {
-                        self.cohost_status = self.tr2(
-                            "Test comment filtered (spam/profanity/duplicate).",
-                            "Komentar tes tersaring (spam/kata kasar/duplikat).",
-                        ).into();
+                    match self.cohost_queue.push_manual(ev, &banned) {
+                        Ok(()) => {
+                            self.cohost_last_speak = Instant::now() - Duration::from_secs(60);
+                            self.cohost_speaking_until = Instant::now();
+                            self.cohost_status = self.tr2(
+                                "Test comment sent - Jarvis is answering (voice + HUD caption).",
+                                "Komentar tes terkirim - Jarvis menjawab (suara + caption HUD).",
+                            ).into();
+                        }
+                        Err("empty") => {
+                            self.cohost_status = self.tr2(
+                                "Test comment is empty - type a comment first.",
+                                "Komentar tes kosong - ketik komentar dulu.",
+                            ).into();
+                        }
+                        Err(_) => {
+                            self.cohost_status = self.tr2(
+                                "Test comment contains a banned/profane word, so Jarvis skipped it.",
+                                "Komentar tes mengandung kata terlarang/kasar, jadi Jarvis melewatinya.",
+                            ).into();
+                        }
                     }
                 }
                 ui.separator();
@@ -1130,6 +1274,11 @@ impl AdiStudio {
                 {
                     self.live.connect(sess.clone(), sess.username.clone());
                 }
+            }
+            // Jarvis DOM reader attaches to the LIVE page automatically.
+            if self.profile.cohost_enabled {
+                self.cohost_reader_last_try = Instant::now() - Duration::from_secs(60);
+                self.cohost_start_reader();
             }
         }
     }
@@ -2106,6 +2255,7 @@ impl eframe::App for AdiStudio {
             });
         }
 
+        let narrow_window = root_ui.available_width() < 1180.0;
         // ---------- menu bar ----------
         egui::Panel::top("menubar")
             .frame(
@@ -2358,6 +2508,20 @@ impl eframe::App for AdiStudio {
                             }
                         });
                     });
+                    // Narrow windows hide the quick bar; keep AI Co-host
+                    // reachable from the menu bar there too.
+                    if narrow_window {
+                        let cohost_on = self.profile.cohost_enabled;
+                        let cohost_btn = egui::Button::new(
+                            egui::RichText::new("AI Co-host")
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(if cohost_on { GREEN } else { BLUE });
+                        if ui.add(cohost_btn).clicked() {
+                            self.show_cohost = true;
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let name = self.profile.scenes[self.program_scene].name.clone();
                         ui.label(egui::RichText::new(name).color(DIM).size(12.0));
@@ -2384,6 +2548,22 @@ impl eframe::App for AdiStudio {
             )
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
+                    // AI Co-host first and highlighted: it must be findable
+                    // at laptop widths, never buried in a menu.
+                    let cohost_on = self.profile.cohost_enabled;
+                    let cohost_btn = egui::Button::new(
+                        egui::RichText::new(if cohost_on {
+                            self.tr2("AI Co-host: ON", "AI Co-host: NYALA")
+                        } else {
+                            "AI Co-host"
+                        })
+                        .color(egui::Color32::WHITE)
+                        .strong(),
+                    )
+                    .fill(if cohost_on { GREEN } else { BLUE });
+                    if ui.add(cohost_btn).clicked() {
+                        self.show_cohost = true;
+                    }
                     if ui.button(self.tr("camera_devices")).clicked() {
                         self.show_camera_devices = true;
                     }

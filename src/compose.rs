@@ -712,9 +712,18 @@ fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
         }
     }
     let cx = dx + dw / 2.0;
-    let cy = dy + dh * 0.36;
+    // Gentle idle bob so the face feels alive, never frozen/sad.
+    let t_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f32)
+        .unwrap_or(0.0);
+    let bob = (t_ms / 900.0).sin() * (dh * 0.008).clamp(1.0, 5.0);
+    let cy = dy + dh * 0.36 + bob;
     let r = dw.min(dh) * 0.26;
     let level = hud.level();
+    let speaking = level > 0.02;
+    // Blink briefly every ~4 s while idle.
+    let blinking = !speaking && (t_ms % 4200.0) < 140.0;
     let gift = hud.gift_active();
     // rings (gift = gold burst ring)
     for ring in 0..3 {
@@ -728,26 +737,59 @@ fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
             }
         }
     }
-    // eyes
+    // eyes: round friendly dots (not flat dashes), blink while idle
     for sgn in [-1.0f32, 1.0] {
         let ex = cx + sgn * r * 0.38;
         let ey = cy - r * 0.18;
-        for yy in -2..=2 { for xx in -4..=4 {
-            put(dst, (ex + xx as f32) as i32, (ey + yy as f32) as i32, [140, 230, 255, 255]);
-        }}
+        let er = (r * 0.075).clamp(2.0, 7.0);
+        if blinking {
+            for xx in (-er as i32)..=(er as i32) {
+                put(dst, (ex + xx as f32) as i32, ey as i32, [140, 230, 255, 255]);
+                put(dst, (ex + xx as f32) as i32, ey as i32 + 1, [140, 230, 255, 255]);
+            }
+        } else {
+            for yy in (-er as i32)..=(er as i32) {
+                for xx in (-er as i32)..=(er as i32) {
+                    if (xx * xx + yy * yy) as f32 <= er * er {
+                        put(dst, (ex + xx as f32) as i32, (ey + yy as f32) as i32, [140, 230, 255, 255]);
+                    }
+                }
+            }
+        }
     }
-    // mouth: bar height follows speech level
-    let mh = 1.0 + level * (r * 0.10).max(3.0);
-    for yy in (-mh as i32)..=(mh as i32) {
-        for xx in (-(r * 0.34) as i32)..=((r * 0.34) as i32) {
-            put(dst, (cx + xx as f32) as i32, (cy + r * 0.34 + yy as f32) as i32, [64, 200, 235, 255]);
+    // mouth: friendly smile arc while idle; open ellipse that follows
+    // speech level while talking.
+    if speaking {
+        let mw = r * 0.30;
+        let mh = (2.0 + level * r * 0.22).clamp(2.0, r * 0.30);
+        let my = cy + r * 0.36;
+        for yy in (-mh as i32)..=(mh as i32) {
+            for xx in (-mw as i32)..=(mw as i32) {
+                let q = (xx as f32 / mw).powi(2) + (yy as f32 / mh).powi(2);
+                if q <= 1.0 {
+                    put(dst, (cx + xx as f32) as i32, (my + yy as f32) as i32, [64, 200, 235, 255]);
+                }
+            }
+        }
+    } else {
+        // Smile: lower arc, corners lifted.
+        let mw = r * 0.34;
+        let my = cy + r * 0.26;
+        let steps = 48;
+        for i in 0..=steps {
+            let a = std::f32::consts::PI * (0.15 + 0.70 * i as f32 / steps as f32);
+            let px = cx + mw * a.cos();
+            let py = my + r * 0.20 * a.sin();
+            for t in 0..3 {
+                put(dst, px as i32, py as i32 + t, [64, 200, 235, 255]);
+            }
         }
     }
     // name + AI badge + caption
     let name = if hud.name.is_empty() { "Jarvis".to_string() } else { hud.name.clone() };
     let mut title = Source::new(0, SourceKind::Text, 0);
     title.text = format!("{name}  [AI]");
-    title.font_size = 30.0;
+    title.font_size = (dh * 0.09).clamp(14.0, 30.0);
     title.text_color = [140, 230, 255];
     title.opacity = src.opacity;
     draw_text(dst, &title, (dx, dy + dh * 0.64, dw, dh * 0.12), dst.height as f32);
@@ -772,7 +814,7 @@ fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
         }
         if lines.len() < 3 && !cur.is_empty() { lines.push(cur); }
         cap.text = lines.join("\n");
-        cap.font_size = 18.0;
+        cap.font_size = (dh * 0.062).clamp(11.0, 18.0);
         cap.text_color = [235, 245, 250];
         cap.opacity = src.opacity;
         draw_text(dst, &cap, (dx + dw * 0.05, dy + dh * 0.76, dw * 0.9, dh * 0.22), dst.height as f32);
