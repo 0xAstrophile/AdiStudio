@@ -152,6 +152,18 @@ pub const STRINGS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Shown when a key is missing from `STRINGS`. A fixed placeholder
+/// keeps the gap visible in the UI (never a silent empty label)
+/// without leaking memory: the old fallback `Box::leak`ed a fresh
+/// copy of the key on every call, so a typo'd key in a per-frame UI
+/// path leaked unboundedly for the life of the process.
+pub const MISSING_EN: &str = "[missing text]";
+pub const MISSING_ID: &str = "[teks hilang]";
+
+pub fn has_key(key: &str) -> bool {
+    STRINGS.iter().any(|(k, _, _)| *k == key)
+}
+
 pub fn t(lang: Lang, key: &str) -> &'static str {
     for (k, en, id) in STRINGS {
         if *k == key {
@@ -161,9 +173,10 @@ pub fn t(lang: Lang, key: &str) -> &'static str {
             };
         }
     }
-    // Unknown key: return the key itself so the gap is visible in UI
-    // and caught by review, never a silent empty label.
-    Box::leak(key.to_owned().into_boxed_str())
+    match lang {
+        Lang::En => MISSING_EN,
+        Lang::Id => MISSING_ID,
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +206,22 @@ mod tests {
         ] {
             assert_ne!(t(Lang::En, k), t(Lang::Id, k), "{k} not translated");
         }
+    }
+
+    #[test]
+    fn unknown_key_static_fallback_no_leak() {
+        assert_eq!(t(Lang::En, "no_such_key_xyz"), MISSING_EN);
+        assert_eq!(t(Lang::Id, "no_such_key_xyz"), MISSING_ID);
+        assert!(!has_key("no_such_key_xyz"));
+        assert!(has_key("settings"));
+        // Same static allocation on every call: proof nothing is
+        // allocated (and leaked) per lookup.
+        assert!(std::ptr::eq(
+            t(Lang::En, "another_missing_key"),
+            t(Lang::En, "no_such_key_xyz")
+        ));
+        // Known keys unaffected.
+        assert_eq!(t(Lang::En, "settings"), "Settings");
     }
 
     #[test]

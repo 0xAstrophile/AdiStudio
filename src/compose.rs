@@ -474,6 +474,7 @@ pub fn render_scene(
     height: u32,
     capture_frames: &HashMap<u64, Arc<Frame>>,
     images: &mut ImageCache,
+    chatbox_message_limit: u32,
 ) -> Frame {
     render_scene_in(
         scene,
@@ -482,6 +483,7 @@ pub fn render_scene(
         height,
         capture_frames,
         images,
+        chatbox_message_limit,
     )
 }
 
@@ -496,9 +498,18 @@ pub fn render_scene_output(
     orientation: Orientation,
     capture_frames: &HashMap<u64, Arc<Frame>>,
     images: &mut ImageCache,
+    chatbox_message_limit: u32,
 ) -> Frame {
     let (width, height) = preset.canvas_size(orientation);
-    render_scene_in(scene, all_scenes, width, height, capture_frames, images)
+    render_scene_in(
+        scene,
+        all_scenes,
+        width,
+        height,
+        capture_frames,
+        images,
+        chatbox_message_limit,
+    )
 }
 
 /// Render with the full scene list available for nested-scene sources.
@@ -509,6 +520,7 @@ pub fn render_scene_in(
     height: u32,
     capture_frames: &HashMap<u64, Arc<Frame>>,
     images: &mut ImageCache,
+    chatbox_message_limit: u32,
 ) -> Frame {
     let mut dst = Frame::solid(width, height, [8, 9, 14, 255]);
     render_sources(
@@ -518,6 +530,7 @@ pub fn render_scene_in(
         capture_frames,
         images,
         0,
+        chatbox_message_limit,
     );
     dst
 }
@@ -529,6 +542,7 @@ fn render_sources(
     capture_frames: &HashMap<u64, Arc<Frame>>,
     images: &mut ImageCache,
     depth: usize,
+    chatbox_message_limit: u32,
 ) {
     if depth > 8 {
         return;
@@ -582,7 +596,7 @@ fn render_sources(
                     }
                 }
             }
-            SourceKind::Chatbox => draw_chatbox(dst, src, rect),
+            SourceKind::Chatbox => draw_chatbox(dst, src, rect, chatbox_message_limit),
             SourceKind::Counter => draw_counter(dst, src, rect),
             SourceKind::Group => {
                 // render children into a transparent temp at group size, then
@@ -597,6 +611,7 @@ fn render_sources(
                     capture_frames,
                     images,
                     depth + 1,
+                    chatbox_message_limit,
                 );
                 blit(dst, &temp, rect, src);
             }
@@ -612,6 +627,7 @@ fn render_sources(
                         capture_frames,
                         images,
                         depth + 1,
+                        chatbox_message_limit,
                     );
                     blit(dst, &temp, rect, src);
                 }
@@ -794,7 +810,7 @@ mod tests {
     fn renders_color_and_text() {
         let p = Profile::default();
         let mut cache = ImageCache::new();
-        let f = render_scene(&p.scenes[0], 640, 360, &HashMap::new(), &mut cache);
+        let f = render_scene(&p.scenes[0], 640, 360, &HashMap::new(), &mut cache, 30);
         assert_eq!(f.rgba.len(), 640 * 360 * 4);
         // background color source covers canvas
         assert_eq!(&f.rgba[0..3], &[11, 14, 20]);
@@ -818,6 +834,7 @@ mod tests {
                 orient,
                 &HashMap::new(),
                 &mut cache,
+                30,
             );
             assert_eq!((f.width, f.height), want, "{preset:?} {orient:?}");
             assert_eq!(f.rgba.len(), (want.0 * want.1 * 4) as usize);
@@ -854,7 +871,7 @@ mod tests {
         let mut frames = HashMap::new();
         frames.insert(id, Arc::new(Frame::solid(32, 32, [0, 200, 0, 255])));
         let mut cache = ImageCache::new();
-        let f = render_scene(&p.scenes[0], 320, 240, &frames, &mut cache);
+        let f = render_scene(&p.scenes[0], 320, 240, &frames, &mut cache, 30);
         let center = ((120 * 320 + 160) * 4) as usize;
         assert_eq!(f.rgba[center + 1], 200);
     }
@@ -886,7 +903,7 @@ mod tests {
         let mut frames = HashMap::new();
         frames.insert(id, Arc::new(Frame::solid(16, 16, [0, 255, 0, 255])));
         let mut cache = ImageCache::new();
-        let f = render_scene(&scene, 64, 64, &frames, &mut cache);
+        let f = render_scene(&scene, 64, 64, &frames, &mut cache, 30);
         assert_eq!(
             &f.rgba[0..3],
             &[200, 0, 0],
@@ -942,7 +959,7 @@ mod tests {
         main.sources.push(nested);
         let scenes = vec![main.clone(), inner];
         let mut cache = ImageCache::new();
-        let f = render_scene_in(&main, &scenes, 100, 100, &HashMap::new(), &mut cache);
+        let f = render_scene_in(&main, &scenes, 100, 100, &HashMap::new(), &mut cache, 30);
         let left = ((50 * 100 + 25) * 4) as usize;
         let right = ((50 * 100 + 75) * 4) as usize;
         assert_eq!(&f.rgba[left..left + 3], &[220, 0, 0], "group child");
@@ -950,14 +967,49 @@ mod tests {
     }
 }
 
+/// Chatbox rows that actually fit: the profile limit
+/// (`Profile::chatbox_message_limit`, UI range 1..=200) is the
+/// maximum, but rows also need a readable height (~26 px on a
+/// 720p canvas, scaled with canvas height so preview and
+/// output agree). Without the fit cap, the default limit of
+/// 30 in a typical chatbox rect squeezed rows to ~10 px with
+/// overlapping 18 px-minimum text and 30 text draws/frame.
+/// Returns (rows, start_index_into_chat); a pinned message
+/// occupies one row, and the newest chat is always included
+/// (the old fixed-6 code dropped it when a pin was present).
+fn chatbox_layout(
+    limit: u32,
+    rect_h: f32,
+    canvas_h: f32,
+    pinned: bool,
+    chat_len: usize,
+) -> (usize, usize) {
+    let min_row_h = (canvas_h.max(1.0) * 26.0 / 720.0).max(1.0);
+    let fit = ((rect_h / min_row_h).floor() as usize).max(1);
+    let rows = (limit.clamp(1, 200) as usize).min(fit).max(1);
+    let chat_rows = rows.saturating_sub(pinned as usize);
+    let start = chat_len.saturating_sub(chat_rows);
+    (rows, start)
+}
+
 /// Chatbox overlay source: latest real Live Feed chat with CSS preset.
-fn draw_chatbox(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+fn draw_chatbox(
+    dst: &mut Frame,
+    src: &Source,
+    rect: (f32, f32, f32, f32),
+    chatbox_message_limit: u32,
+) {
     let snap = crate::extras::live_snapshot();
     let (bg, name_c, text_c, accent) = src.css_preset.colors();
     let (dx, dy, dw, dh) = rect;
-    let rows = 6usize;
+    let (rows, start) = chatbox_layout(
+        chatbox_message_limit,
+        dh,
+        dst.height as f32,
+        snap.pinned.is_some(),
+        snap.chat.len(),
+    );
     let row_h = dh / rows as f32;
-    let start = snap.chat.len().saturating_sub(rows);
     let mut lines: Vec<(String, String, bool)> = Vec::new();
     if let Some((u, t)) = &snap.pinned {
         lines.push((format!("PIN {u}"), t.clone(), true));
@@ -1058,5 +1110,47 @@ mod auto_trim_tests {
     fn no_trim_for_full_or_black_frame() {
         assert!(auto_trim_crop(&Frame::solid(64, 64, [200, 10, 10, 255])).is_none());
         assert!(auto_trim_crop(&Frame::solid(64, 64, [0, 0, 0, 255])).is_none());
+    }
+}
+
+#[cfg(test)]
+mod chatbox_tests {
+    use super::chatbox_layout;
+
+    #[test]
+    fn limit_controls_rows_when_box_is_tall() {
+        // Full-height 720p chatbox fits 27 readable rows;
+        // a limit of 6 (the old hardcoded value) shows 6,
+        // a limit of 3 shows the latest 3.
+        assert_eq!(chatbox_layout(6, 720.0, 720.0, false, 100), (6, 94));
+        assert_eq!(chatbox_layout(3, 720.0, 720.0, false, 100), (3, 97));
+        // Default profile limit 30 is capped by fit, not squeezed.
+        assert_eq!(chatbox_layout(30, 720.0, 720.0, false, 100), (27, 73));
+    }
+
+    #[test]
+    fn small_box_caps_rows_and_preview_matches_output() {
+        // 288 px box on 720p output: 11 rows fit.
+        assert_eq!(chatbox_layout(30, 288.0, 720.0, false, 100).0, 11);
+        // Same relative box in a 360p preview: same row count.
+        assert_eq!(chatbox_layout(30, 144.0, 360.0, false, 100).0, 11);
+        // Tiny box still shows at least one row.
+        assert_eq!(chatbox_layout(30, 10.0, 720.0, false, 100), (1, 99));
+    }
+
+    #[test]
+    fn pinned_occupies_a_row_and_newest_is_kept() {
+        // Limit 6 with a pin: pin + latest 5 chat, newest included.
+        assert_eq!(chatbox_layout(6, 720.0, 720.0, true, 100), (6, 95));
+        // Fewer messages than rows: start at the beginning.
+        assert_eq!(chatbox_layout(30, 720.0, 720.0, true, 2), (27, 0));
+        assert_eq!(chatbox_layout(30, 720.0, 720.0, false, 0), (27, 0));
+    }
+
+    #[test]
+    fn limit_is_clamped_to_ui_range() {
+        assert_eq!(chatbox_layout(0, 720.0, 720.0, false, 100).0, 1);
+        // 200 in a huge box: fit cap still applies.
+        assert_eq!(chatbox_layout(200, 720.0, 720.0, false, 100).0, 27);
     }
 }

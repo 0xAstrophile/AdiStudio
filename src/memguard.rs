@@ -47,7 +47,85 @@ pub fn level_for(available_bytes: u64, available_ratio: f32, process_rss_bytes: 
     }
 }
 
+/// Consecutive better snapshots required before the guard relaxes.
+/// The UI snapshots roughly every 2 s, so recovery takes ~6 s of
+/// sustained headroom. Worsening is always immediate (protect first);
+/// only recovery is debounced, so a machine hovering on a threshold
+/// cannot flap the preview scale/fps every snapshot.
+pub const RECOVERY_SNAPSHOTS: u32 = 3;
+
+/// Stateful guard with hysteresis, for the UI to hold across frames:
+///
+/// ```ignore
+/// // once, in app state:
+/// guard: memguard::GuardState::new(),
+/// // on each memory snapshot (and only when the guard is enabled):
+/// let level = self.guard.update(&self.mem_snapshot);
+/// let scale = level.preview_scale();      // 1.0 / 0.66 / 0.4
+/// let fps_cap = level.preview_fps_cap();  // 60 / 10 / 0 (= paused)
+/// ```
+///
+/// Output (record/stream) must never use these values; they only
+/// degrade the preview the user looks at.
+#[derive(Clone, Copy, Debug)]
+pub struct GuardState {
+    level: GuardLevel,
+    better_streak: u32,
+}
+
+impl Default for GuardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuardState {
+    pub fn new() -> Self {
+        Self {
+            level: GuardLevel::Normal,
+            better_streak: 0,
+        }
+    }
+    pub fn level(&self) -> GuardLevel {
+        self.level
+    }
+    pub fn preview_scale(&self) -> f32 {
+        self.level.preview_scale()
+    }
+    pub fn preview_fps_cap(&self) -> u32 {
+        self.level.preview_fps_cap()
+    }
+    /// Feed one snapshot; returns the (possibly unchanged) level.
+    pub fn update(&mut self, snapshot: &MemSnapshot) -> GuardLevel {
+        self.update_level(snapshot.level())
+    }
+    /// Hysteresis core, split out so it is unit-testable without
+    /// fabricating memory numbers.
+    pub fn update_level(&mut self, raw: GuardLevel) -> GuardLevel {
+        if raw.severity() >= self.level.severity() {
+            // Same or worse: apply at once, cancel any recovery.
+            self.level = raw;
+            self.better_streak = 0;
+        } else {
+            self.better_streak += 1;
+            if self.better_streak >= RECOVERY_SNAPSHOTS {
+                self.level = raw;
+                self.better_streak = 0;
+            }
+        }
+        self.level
+    }
+}
+
 impl GuardLevel {
+    /// Ordering for hysteresis: higher = more degraded.
+    pub fn severity(self) -> u8 {
+        match self {
+            GuardLevel::Normal => 0,
+            GuardLevel::Reduced => 1,
+            GuardLevel::Eco => 2,
+        }
+    }
     /// Preview render scale relative to full canvas.
     pub fn preview_scale(self) -> f32 {
         match self {
@@ -57,6 +135,8 @@ impl GuardLevel {
         }
     }
     /// Preview refresh cap (fps). Output fps is unaffected.
+    /// `0` at Eco means "preview paused" — callers must treat it as
+    /// skip-the-preview, never as a divisor or a frame duration.
     pub fn preview_fps_cap(self) -> u32 {
         match self {
             GuardLevel::Normal => 60,
@@ -77,6 +157,20 @@ impl GuardLevel {
             GuardLevel::Normal => "Normal",
             GuardLevel::Reduced => "Reduced preview",
             GuardLevel::Eco => "Eco preview",
+        }
+    }
+    pub fn label_id(self) -> &'static str {
+        match self {
+            GuardLevel::Normal => "Normal",
+            GuardLevel::Reduced => "Pratinjau dikurangi",
+            GuardLevel::Eco => "Pratinjau hemat",
+        }
+    }
+    pub fn label_for(self, language_id: bool) -> &'static str {
+        if language_id {
+            self.label_id()
+        } else {
+            self.label()
         }
     }
 }
@@ -194,6 +288,59 @@ mod tests {
         assert_eq!(level_for(8192 * MB, 0.9, 2000 * MB), GuardLevel::Eco);
         assert!(GuardLevel::Eco.preview_scale() < GuardLevel::Reduced.preview_scale());
         assert!(GuardLevel::Eco.preview_fps_cap() < GuardLevel::Normal.preview_fps_cap());
+    }
+    #[test]
+    fn hysteresis_worsens_immediately_recovers_slowly() {
+        let mut g = GuardState::new();
+        assert_eq!(g.level(), GuardLevel::Normal);
+        // Worsening applies on the very first bad snapshot.
+        assert_eq!(g.update_level(GuardLevel::Eco), GuardLevel::Eco);
+        assert_eq!(g.preview_fps_cap(), 0);
+        // One or two good snapshots are not enough to relax.
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Eco);
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Eco);
+        // Third consecutive good snapshot recovers.
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Normal);
+        assert_eq!(g.preview_scale(), 1.0);
+    }
+    #[test]
+    fn hysteresis_no_oscillation_on_threshold() {
+        let mut g = GuardState::new();
+        assert_eq!(g.update_level(GuardLevel::Reduced), GuardLevel::Reduced);
+        // Hovering on the threshold: raw level flaps every snapshot.
+        // The applied level must stay Reduced the whole time.
+        for _ in 0..20 {
+            assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Reduced);
+            assert_eq!(g.update_level(GuardLevel::Reduced), GuardLevel::Reduced);
+        }
+        // A bad snapshot mid-recovery resets the streak.
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Reduced);
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Reduced);
+        assert_eq!(g.update_level(GuardLevel::Eco), GuardLevel::Eco);
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Eco);
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Eco);
+        assert_eq!(g.update_level(GuardLevel::Normal), GuardLevel::Normal);
+        // Partial recovery (Eco -> Reduced) uses the same streak.
+        assert_eq!(g.update_level(GuardLevel::Eco), GuardLevel::Eco);
+        for _ in 0..RECOVERY_SNAPSHOTS - 1 {
+            assert_eq!(g.update_level(GuardLevel::Reduced), GuardLevel::Eco);
+        }
+        assert_eq!(g.update_level(GuardLevel::Reduced), GuardLevel::Reduced);
+    }
+    #[test]
+    fn guard_state_from_snapshots_and_labels() {
+        let mut g = GuardState::default();
+        let tight = MemSnapshot {
+            total_bytes: 4096 * MB,
+            available_bytes: 256 * MB,
+            process_rss_bytes: 200 * MB,
+        };
+        assert_eq!(g.update(&tight), GuardLevel::Eco);
+        assert!(g.preview_scale() < GuardLevel::Reduced.preview_scale());
+        assert_eq!(GuardLevel::Eco.label_for(true), "Pratinjau hemat");
+        assert_eq!(GuardLevel::Eco.label_for(false), "Eco preview");
+        assert!(GuardLevel::Eco.severity() > GuardLevel::Reduced.severity());
+        assert!(GuardLevel::Reduced.severity() > GuardLevel::Normal.severity());
     }
     #[test]
     fn meminfo_parse() {

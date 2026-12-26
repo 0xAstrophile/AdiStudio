@@ -3693,6 +3693,92 @@ pub const HOTKEY_ACTIONS: &[(&str, &str)] = &[
     ("timer_toggle", ""),
     ("soundboard_stop_all", ""),
 ];
+/// Bilingual display labels for every hotkey action: (action, EN, ID).
+/// The Settings UI should render these via `hotkey_label` instead of
+/// its own match, so label and behaviour cannot drift apart again.
+///
+/// Two labels were corrected in 1.0.17 because they described a
+/// different action than the handler performs:
+/// - `toggle_preview` toggles the Live Feed panel
+///   (`show_live_feed`), not the program preview;
+/// - `toggle_live_feed_popout_lock` opens/closes the Live Feed
+///   pop-out window (`live_feed_popout`); it locks nothing.
+///
+/// The action IDs themselves are persisted in `profile.hotkeys`, so
+/// they must NOT be renamed even where the ID is now a misnomer —
+/// renaming would silently unbind every saved profile.
+pub const HOTKEY_LABELS: &[(&str, &str, &str)] = &[
+    ("toggle_stream", "Toggle stream", "Mulai/akhiri streaming"),
+    ("toggle_record", "Toggle recording", "Mulai/akhiri rekaman"),
+    (
+        "toggle_replay_buffer",
+        "Toggle replay buffer",
+        "Aktif/nonaktif replay buffer",
+    ),
+    ("save_replay_clip", "Save replay clip", "Simpan klip replay"),
+    (
+        "toggle_studio_mode",
+        "Toggle studio mode",
+        "Aktif/nonaktif mode studio",
+    ),
+    ("studio_transition", "Studio transition", "Transisi studio"),
+    (
+        "toggle_eco_mode",
+        "Toggle eco mode",
+        "Aktif/nonaktif mode eco",
+    ),
+    (
+        "toggle_preview",
+        "Show/hide Live Feed panel",
+        "Tampilkan/sembunyikan panel Live Feed",
+    ),
+    ("toggle_mute_mic", "Toggle mic mute", "Bisukan/aktifkan mikrofon"),
+    (
+        "toggle_mute_desktop",
+        "Toggle desktop mute",
+        "Bisukan/aktifkan audio desktop",
+    ),
+    ("fill_source", "Fill source", "Sumber memenuhi layar"),
+    (
+        "toggle_source_visible",
+        "Toggle source visibility",
+        "Tampilkan/sembunyikan sumber",
+    ),
+    (
+        "toggle_source_lock",
+        "Toggle source lock",
+        "Kunci/buka kunci sumber",
+    ),
+    ("duplicate_source", "Duplicate source", "Duplikat sumber"),
+    ("remove_source", "Remove source", "Hapus sumber"),
+    ("rename_scene", "Rename scene", "Ganti nama scene"),
+    ("undo", "Undo", "Urungkan"),
+    ("redo", "Redo", "Ulangi"),
+    (
+        "toggle_live_feed_popout_lock",
+        "Open/close Live Feed pop-out window",
+        "Buka/tutup jendela pop-out Live Feed",
+    ),
+    ("counter_increment", "Counter +1", "Penghitung +1"),
+    ("counter_decrement", "Counter -1", "Penghitung -1"),
+    ("counter_reset", "Counter reset", "Reset penghitung"),
+    ("timer_toggle", "Timer start/stop", "Mulai/hentikan timer"),
+    (
+        "soundboard_stop_all",
+        "Soundboard stop all",
+        "Hentikan semua soundboard",
+    ),
+];
+
+/// Display label for a hotkey action in the UI language.
+/// `None` for an unknown action (caller falls back to the raw ID).
+pub fn hotkey_label(action: &str, language_id: bool) -> Option<&'static str> {
+    HOTKEY_LABELS
+        .iter()
+        .find(|(a, _, _)| *a == action)
+        .map(|(_, en, id)| if language_id { *id } else { *en })
+}
+
 pub fn default_hotkey_map() -> std::collections::HashMap<String, String> {
     HOTKEY_ACTIONS
         .iter()
@@ -3737,6 +3823,38 @@ mod hotkey_tests {
             Some((false, false, false, "DELETE".into()))
         );
         assert_eq!(parse_hotkey(""), None);
+    }
+    #[test]
+    fn every_action_has_bilingual_label() {
+        assert_eq!(HOTKEY_LABELS.len(), HOTKEY_ACTIONS.len());
+        for (action, _) in HOTKEY_ACTIONS {
+            let en = hotkey_label(action, false).expect(action);
+            let id = hotkey_label(action, true).expect(action);
+            assert!(!en.trim().is_empty() && !id.trim().is_empty(), "{action}");
+        }
+        assert_eq!(hotkey_label("no_such_action", false), None);
+    }
+    #[test]
+    fn corrected_labels_match_real_actions() {
+        // toggle_preview shows/hides the Live Feed panel, not preview.
+        let en = hotkey_label("toggle_preview", false).unwrap();
+        assert!(en.contains("Live Feed"), "{en}");
+        assert!(!en.to_lowercase().contains("preview"), "{en}");
+        assert!(hotkey_label("toggle_preview", true)
+            .unwrap()
+            .contains("Live Feed"));
+        // toggle_live_feed_popout_lock opens/closes the pop-out;
+        // it does not lock anything.
+        let en = hotkey_label("toggle_live_feed_popout_lock", false).unwrap();
+        assert!(en.contains("pop-out"), "{en}");
+        assert!(!en.to_lowercase().contains("lock"), "{en}");
+        let id = hotkey_label("toggle_live_feed_popout_lock", true).unwrap();
+        assert!(id.contains("pop-out") && !id.contains("Kunci"), "{id}");
+        // Action IDs unchanged: saved profile bindings keep working.
+        assert!(HOTKEY_ACTIONS.iter().any(|(a, _)| *a == "toggle_preview"));
+        assert!(HOTKEY_ACTIONS
+            .iter()
+            .any(|(a, _)| *a == "toggle_live_feed_popout_lock"));
     }
 }
 

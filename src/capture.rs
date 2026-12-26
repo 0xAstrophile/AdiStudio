@@ -294,6 +294,96 @@ fn decode_camera_buffer(
     }
 }
 
+/// Output is 30 fps: capture paths forward at most one frame
+/// per this interval. Dropping earlier (before buffer copy /
+/// decode) saves the copy+convert cost on a low-spec laptop.
+/// A 60 Hz source forwards every other frame (~30 fps, well
+/// inside the 4 s stale-fallback window); a static window
+/// sends no WGC frames at all, which is the pre-existing
+/// behaviour the stale fallback already handles.
+pub(crate) const MIN_FRAME_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(33);
+
+/// True when a frame arriving at `now` may be forwarded given
+/// the last forwarded frame at `last` (None = first frame).
+pub(crate) fn frame_due(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last.map(|t| now.duration_since(t) >= MIN_FRAME_INTERVAL)
+        .unwrap_or(true)
+}
+
+/// BGRA -> RGBA in place: swap R/B and force opaque alpha,
+/// reusing the same allocation (no second Vec, no per-pixel
+/// extend_from_slice). Trailing bytes past a whole pixel are
+/// left untouched; callers validate the length first.
+pub(crate) fn bgra_to_rgba_in_place(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+}
+
+/// Pick a camera format that does not exceed output needs:
+/// at most 30 fps and at most 1080p area when such a mode
+/// exists (the old AbsoluteHighestFrameRate could pick
+/// 1080p60/4K and burn CPU decoding frames the 30 fps
+/// output never shows). Preference order: fps tier
+/// (24..=30, then <24, then >30 lowest), resolution within
+/// the 1080p cap (largest effective area, fps-weighted),
+/// fps closest to 30, then cheapest-to-decode format.
+/// None when no decodable color format is offered.
+fn pick_camera_format(
+    formats: &[nokhwa::utils::CameraFormat],
+) -> Option<nokhwa::utils::CameraFormat> {
+    use nokhwa::utils::FrameFormat;
+    const MAX_AREA: u64 = 1920 * 1080;
+    let format_rank = |f: FrameFormat| match f {
+        FrameFormat::NV12 => 0,
+        FrameFormat::YUYV => 1,
+        FrameFormat::RAWRGB | FrameFormat::RAWBGR => 2,
+        FrameFormat::MJPEG => 3,
+        FrameFormat::GRAY => 4,
+    };
+    formats
+        .iter()
+        .filter(|f| f.format() != FrameFormat::GRAY)
+        .min_by_key(|f| {
+            let fps = f.frame_rate();
+            let tier = if (24..=30).contains(&fps) {
+                0
+            } else if fps < 24 {
+                1
+            } else {
+                2
+            };
+            let area = f.width() as u64 * f.height() as u64;
+            let over_cap = area > MAX_AREA;
+            // Under cap: larger fps-weighted area wins (negated
+            // for ascending sort). Over cap: smallest area wins.
+            let area_key = if over_cap {
+                area as i64
+            } else {
+                -((area * fps.min(30) as u64 / 30) as i64)
+            };
+            let fps_key = if tier == 2 { fps - 30 } else { 30 - fps.min(30) };
+            // Above 30 fps, lowest fps wins before resolution:
+            // 720p60 must beat 1080p120 (decode cost), while in
+            // the <=30 tiers resolution wins before fps.
+            let fps_first = if tier == 2 { fps } else { 0 };
+            (
+                tier,
+                fps_first,
+                over_cap,
+                area_key,
+                fps_key,
+                format_rank(f.format()),
+            )
+        })
+        .copied()
+}
+
 fn run_camera(state: SharedProvider, stop: Arc<AtomicBool>, device_id: &str) {
     use nokhwa::pixel_format::RgbFormat;
     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
@@ -301,8 +391,10 @@ fn run_camera(state: SharedProvider, stop: Arc<AtomicBool>, device_id: &str) {
         .parse::<u32>()
         .map(CameraIndex::Index)
         .unwrap_or(CameraIndex::Index(0));
-    let requested =
-        RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+    // Start from any decodable format, then switch to the
+    // capped pick below before opening the stream. Never
+    // AbsoluteHighestFrameRate (see pick_camera_format).
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
     let mut camera = match nokhwa::Camera::new(index, requested) {
         Ok(c) => c,
         Err(e) => {
@@ -312,6 +404,22 @@ fn run_camera(state: SharedProvider, stop: Arc<AtomicBool>, device_id: &str) {
             return;
         }
     };
+    if let Ok(formats) = camera.compatible_camera_formats() {
+        if let Some(fmt) = pick_camera_format(&formats) {
+            if fmt != camera.camera_format() {
+                let decoders = [fmt.format()];
+                let exact = RequestedFormat::with_formats(
+                    RequestedFormatType::Exact(fmt),
+                    &decoders,
+                );
+                // Best effort: if the driver rejects the capped
+                // mode, keep the initial format rather than
+                // failing the camera outright.
+                let _ = camera.set_camera_requset(exact);
+            }
+        }
+    }
+    let chosen = camera.camera_format();
     if let Err(e) = camera.open_stream() {
         let mut st = state.lock().unwrap();
         st.error = Some(format!("Could not open camera: {e}"));
@@ -322,40 +430,66 @@ fn run_camera(state: SharedProvider, stop: Arc<AtomicBool>, device_id: &str) {
         let mut st = state.lock().unwrap();
         st.running = true;
         st.error = None;
+        st.method = format!(
+            "Camera {}x{}@{}fps",
+            chosen.width(),
+            chosen.height(),
+            chosen.frame_rate()
+        );
+        st.status = Some("Menunggu frame kamera pertama…".into());
+        st.width = chosen.width();
+        st.height = chosen.height();
     }
+    // Only throttle when the negotiated mode is faster than
+    // output; at a native 30 fps, jitter around 33 ms would
+    // otherwise drop frames down to ~15 fps.
+    let throttle = chosen.frame_rate() > 30;
+    let mut last_published: Option<std::time::Instant> = None;
     let mut frames = 0u32;
     let mut last = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         match camera.frame() {
-            Ok(buffer) => match decode_camera_buffer(&buffer) {
-                Ok(img) => {
-                    let (w, h) = (img.width(), img.height());
-                    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                    for px in img.pixels() {
-                        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            Ok(buffer) => {
+                if throttle && !frame_due(last_published, std::time::Instant::now()) {
+                    continue;
+                }
+                match decode_camera_buffer(&buffer) {
+                    Ok(img) => {
+                        let (w, h) = (img.width(), img.height());
+                        let mut rgba = vec![255u8; (w * h * 4) as usize];
+                        for (dst, px) in rgba
+                            .chunks_exact_mut(4)
+                            .zip(img.as_raw().chunks_exact(3))
+                        {
+                            dst[..3].copy_from_slice(px);
+                        }
+                        frames += 1;
+                        last_published = Some(std::time::Instant::now());
+                        let mut st = state.lock().unwrap();
+                        st.frames_received += 1;
+                        st.last_frame = last_published;
+                        st.status = None;
+                        st.frame = Some(Arc::new(Frame {
+                            width: w,
+                            height: h,
+                            rgba,
+                        }));
+                        st.width = w;
+                        st.height = h;
+                        st.error = None;
+                        if last.elapsed() >= std::time::Duration::from_secs(1) {
+                            st.fps = frames as f32 / last.elapsed().as_secs_f32();
+                            frames = 0;
+                            last = std::time::Instant::now();
+                        }
                     }
-                    frames += 1;
-                    let mut st = state.lock().unwrap();
-                    st.frame = Some(Arc::new(Frame {
-                        width: w,
-                        height: h,
-                        rgba,
-                    }));
-                    st.width = w;
-                    st.height = h;
-                    st.error = None;
-                    if last.elapsed() >= std::time::Duration::from_secs(1) {
-                        st.fps = frames as f32 / last.elapsed().as_secs_f32();
-                        frames = 0;
-                        last = std::time::Instant::now();
+                    Err(e) => {
+                        let mut st = state.lock().unwrap();
+                        st.error = Some(format!("Camera frame decode failed: {e}"));
+                        std::thread::sleep(std::time::Duration::from_millis(200));
                     }
                 }
-                Err(e) => {
-                    let mut st = state.lock().unwrap();
-                    st.error = Some(format!("Camera frame decode failed: {e}"));
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            },
+            }
             Err(e) => {
                 let mut st = state.lock().unwrap();
                 st.error = Some(format!("Camera stopped: {e}"));
@@ -678,6 +812,78 @@ pub fn capture_status(
         );
     }
     None
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use nokhwa::utils::{CameraFormat, FrameFormat};
+
+    #[test]
+    fn throttle_drops_frames_under_33ms() {
+        let t0 = std::time::Instant::now();
+        // First frame always forwarded.
+        assert!(frame_due(None, t0));
+        // 60 Hz cadence: 16 ms frame dropped, 33 ms forwarded,
+        // so an active window still delivers ~30 fps and the
+        // 4 s stale fallback is never triggered by throttling.
+        assert!(!frame_due(Some(t0), t0 + std::time::Duration::from_millis(16)));
+        assert!(!frame_due(Some(t0), t0 + std::time::Duration::from_millis(32)));
+        assert!(frame_due(Some(t0), t0 + std::time::Duration::from_millis(33)));
+        assert!(frame_due(Some(t0), t0 + std::time::Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn bgra_swap_in_place() {
+        // BGRA pixels -> RGBA, alpha forced opaque.
+        let mut buf = vec![10, 20, 30, 0, 200, 150, 100, 128];
+        bgra_to_rgba_in_place(&mut buf);
+        assert_eq!(buf, vec![30, 20, 10, 255, 100, 150, 200, 255]);
+        // Empty / partial trailing bytes do not panic.
+        let mut empty: Vec<u8> = Vec::new();
+        bgra_to_rgba_in_place(&mut empty);
+        let mut partial = vec![1, 2, 3];
+        bgra_to_rgba_in_place(&mut partial);
+        assert_eq!(partial, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn camera_format_capped_at_30fps_1080p() {
+        let fmt = |w, h, f, fps| CameraFormat::new_from(w, h, f, fps);
+        // 4K60 / 1080p60 must not win over 1080p30.
+        let formats = vec![
+            fmt(3840, 2160, FrameFormat::MJPEG, 60),
+            fmt(1920, 1080, FrameFormat::MJPEG, 60),
+            fmt(1920, 1080, FrameFormat::MJPEG, 30),
+            fmt(1280, 720, FrameFormat::YUYV, 30),
+            fmt(640, 480, FrameFormat::YUYV, 30),
+        ];
+        let pick = pick_camera_format(&formats).unwrap();
+        assert_eq!((pick.width(), pick.height(), pick.frame_rate()), (1920, 1080, 30));
+        // Only >30 fps modes: take the lowest fps, capped res.
+        let formats = vec![
+            fmt(1920, 1080, FrameFormat::MJPEG, 120),
+            fmt(1280, 720, FrameFormat::MJPEG, 60),
+        ];
+        let pick = pick_camera_format(&formats).unwrap();
+        assert_eq!(pick.frame_rate(), 60);
+        // Only oversized modes: smallest area above the cap.
+        let formats = vec![
+            fmt(3840, 2160, FrameFormat::MJPEG, 30),
+            fmt(2560, 1440, FrameFormat::MJPEG, 30),
+        ];
+        let pick = pick_camera_format(&formats).unwrap();
+        assert_eq!((pick.width(), pick.height()), (2560, 1440));
+        // Same res/fps: cheaper decode (YUYV) beats MJPEG.
+        let formats = vec![
+            fmt(1280, 720, FrameFormat::MJPEG, 30),
+            fmt(1280, 720, FrameFormat::YUYV, 30),
+        ];
+        assert_eq!(pick_camera_format(&formats).unwrap().format(), FrameFormat::YUYV);
+        // Nothing decodable / empty.
+        assert!(pick_camera_format(&[]).is_none());
+        assert!(pick_camera_format(&[fmt(640, 480, FrameFormat::GRAY, 30)]).is_none());
+    }
 }
 
 #[cfg(test)]

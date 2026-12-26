@@ -269,6 +269,39 @@ impl SourceKind {
             SourceKind::IphoneUsb => "iPhone USB",
         }
     }
+    /// Bahasa Indonesia label, plain words for non-technical users.
+    /// `label()` stays English (source names, logs, reference parity);
+    /// UI pickers should use `label_for(profile.language_id)`.
+    pub fn label_id(&self) -> &'static str {
+        match self {
+            SourceKind::Color => "Warna",
+            SourceKind::Text => "Teks",
+            SourceKind::Image => "Gambar",
+            SourceKind::DisplayCapture => "Tangkap Layar",
+            SourceKind::WindowCapture => "Tangkap Jendela",
+            SourceKind::Camera => "Kamera",
+            SourceKind::GameCapture => "Tangkap Game",
+            SourceKind::ImageSlideshow => "Slideshow Gambar",
+            SourceKind::Media => "Video / Media",
+            SourceKind::MobileCast => "Cast HP",
+            SourceKind::Group => "Grup",
+            SourceKind::NestedScene => "Scene",
+            SourceKind::Browser => "Browser",
+            SourceKind::Chatbox => "Overlay Chatbox",
+            SourceKind::Counter => "Penghitung & Timer",
+            SourceKind::Guest => "Tamu (Multi-Guest)",
+            SourceKind::PluginOverlay => "Overlay Plugin",
+            SourceKind::IphoneUsb => "iPhone USB",
+        }
+    }
+    /// Label in the UI language (`language_id` = Bahasa Indonesia).
+    pub fn label_for(&self, language_id: bool) -> &'static str {
+        if language_id {
+            self.label_id()
+        } else {
+            self.label()
+        }
+    }
     pub fn all() -> [SourceKind; 18] {
         [
             SourceKind::DisplayCapture,
@@ -291,6 +324,12 @@ impl SourceKind {
             SourceKind::Color,
         ]
     }
+    /// Kinds backed by a live capture provider thread. `sync_providers`
+    /// spawns one provider per such source, so a kind missing here is a
+    /// dead feature: its backend exists but never runs. That was the
+    /// iPhone USB bug — `capture` spawns `iphone::run_iphone_usb` for
+    /// `IphoneUsb`, but the kind was absent here, so no provider was
+    /// ever created for it.
     pub fn is_capture(&self) -> bool {
         matches!(
             self,
@@ -303,6 +342,7 @@ impl SourceKind {
                 | SourceKind::Browser
                 | SourceKind::Guest
                 | SourceKind::PluginOverlay
+                | SourceKind::IphoneUsb
         )
     }
 }
@@ -975,5 +1015,56 @@ mod tests {
         // legacy wrapper unchanged
         assert_eq!(Orientation::Landscape.canvas_size(), (1280, 720));
         assert_eq!(Orientation::Portrait.canvas_size(), (720, 1280));
+    }
+
+    #[test]
+    fn iphone_usb_is_a_capture_source() {
+        // Regression: without this, sync_providers never spawns
+        // iphone::run_iphone_usb and the source stays black forever.
+        assert!(SourceKind::IphoneUsb.is_capture());
+        for kind in [
+            SourceKind::DisplayCapture,
+            SourceKind::WindowCapture,
+            SourceKind::GameCapture,
+            SourceKind::Camera,
+            SourceKind::Media,
+            SourceKind::MobileCast,
+            SourceKind::Browser,
+            SourceKind::Guest,
+            SourceKind::PluginOverlay,
+        ] {
+            assert!(kind.is_capture(), "{kind:?}");
+        }
+        for kind in [
+            SourceKind::Color,
+            SourceKind::Text,
+            SourceKind::Image,
+            SourceKind::ImageSlideshow,
+            SourceKind::Group,
+            SourceKind::NestedScene,
+            SourceKind::Chatbox,
+            SourceKind::Counter,
+        ] {
+            assert!(!kind.is_capture(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn source_kind_labels_bilingual_all_18() {
+        assert_eq!(SourceKind::all().len(), 18);
+        for kind in SourceKind::all() {
+            assert!(!kind.label().trim().is_empty(), "{kind:?} EN label");
+            assert!(!kind.label_id().trim().is_empty(), "{kind:?} ID label");
+            assert_eq!(kind.label_for(false), kind.label());
+            assert_eq!(kind.label_for(true), kind.label_id());
+        }
+        // Plain Indonesian for the capture kinds users pick most.
+        assert_eq!(SourceKind::DisplayCapture.label_id(), "Tangkap Layar");
+        assert_eq!(SourceKind::WindowCapture.label_id(), "Tangkap Jendela");
+        assert_eq!(SourceKind::GameCapture.label_id(), "Tangkap Game");
+        assert_eq!(SourceKind::Camera.label_id(), "Kamera");
+        // English labels unchanged (saved source names rely on them).
+        assert_eq!(SourceKind::Camera.label(), "Video Capture Device");
+        assert_eq!(SourceKind::DisplayCapture.label(), "Display Capture");
     }
 }

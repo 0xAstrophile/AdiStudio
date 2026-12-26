@@ -47,6 +47,66 @@ pub struct EngineStats {
     pub output_fps: u32,
     pub encoder_name: String,
     pub replay_buffered_secs: f32,
+    /// Non-fatal warning the UI should surface (e.g. as a notice):
+    /// output is running, but not exactly as configured. Set when a
+    /// recording starts in a degraded mode, cleared on stop / next
+    /// start. The same text is also pushed to `events`.
+    pub warning: Option<String>,
+}
+
+/// Encoder preference from `Profile::encoder_pref`
+/// ("auto" | "hardware" | "software").
+///
+/// The three modes are genuinely different:
+/// - `Auto`: Media Foundation hardware when available, otherwise
+///   OpenH264 software, silently (the fallback still shows in
+///   `EngineStats::encoder_name`).
+/// - `Hardware`: Media Foundation is mandatory. If no hardware
+///   encoder can be opened — or it fails mid-output — output fails
+///   with an honest error instead of quietly using software.
+/// - `Software`: OpenH264 only, hardware never probed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EncoderPref {
+    Auto,
+    Hardware,
+    Software,
+}
+
+impl EncoderPref {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hardware" | "hw" | "mf" => EncoderPref::Hardware,
+            "software" | "sw" | "openh264" => EncoderPref::Software,
+            // "auto" and anything unrecognised (legacy/hand-edited
+            // profiles) keep the forgiving behaviour.
+            _ => EncoderPref::Auto,
+        }
+    }
+}
+
+/// Multi-track audio (mix + mic + desktop + extras) is only muxed
+/// into MKV; MP4/FLV recordings carry the mix track only. Returns
+/// the honest warning to show when the user asked for multi-track
+/// but the chosen container cannot hold it, `None` otherwise.
+pub fn multitrack_warning(
+    multitrack: bool,
+    format: RecordFormat,
+    language_id: bool,
+) -> Option<String> {
+    if !multitrack || format == RecordFormat::Mkv {
+        return None;
+    }
+    Some(if language_id {
+        format!(
+            "Rekaman multi-track hanya bisa di MKV. Format {} hanya menyimpan satu track audio (mix), jadi track mikrofon/desktop terpisah tidak ikut terekam. Ganti format ke MKV di Pengaturan > Output kalau butuh multi-track.",
+            format.label()
+        )
+    } else {
+        format!(
+            "Multi-track recording only works with MKV. {} keeps a single audio track (the mix), so the separate mic/desktop tracks will not be recorded. Switch the record format to MKV in Settings > Output for multi-track.",
+            format.label()
+        )
+    })
 }
 
 pub type SharedStats = Arc<Mutex<EngineStats>>;
@@ -141,6 +201,17 @@ struct Output {
     track_encoders: Vec<crate::encode::AacTrackEncoder>,
     hw_encoder: Option<crate::mfenc::MfH264Encoder>,
     encoder_name: String,
+    encoder_pref: EncoderPref,
+    /// One-time note for the event log (Auto software fallback).
+    encoder_note: Option<String>,
+    /// True only while the open muxer really has extra audio tracks
+    /// (multi-track MKV). Gates the extra AAC encoders so MP4/FLV
+    /// does not burn CPU encoding tracks that would be dropped.
+    multitrack_active: bool,
+    multitrack_warned: bool,
+    /// Hardware encoder failed mid-output in Hardware mode: this
+    /// output must be torn down, never continued on software.
+    dead: bool,
     record_path: Option<PathBuf>,
     rtmp: Option<RtmpClient>,
     headers_sent: bool,
@@ -164,22 +235,43 @@ impl Output {
             profile.video_bitrate_kbps,
             profile.audio_bitrate_kbps,
         )?;
-        let (hw_encoder, encoder_name) = if profile.encoder_pref != "software" {
-            match crate::mfenc::MfH264Encoder::new(
-                width,
-                height,
-                preset.fps,
-                profile.video_bitrate_kbps,
-                None,
-            ) {
-                Ok(hw) => {
-                    let name = format!("{} (Media Foundation hardware)", hw.name());
-                    (Some(hw), name)
+        let encoder_pref = EncoderPref::parse(&profile.encoder_pref);
+        let (hw_encoder, encoder_name, encoder_note) = match encoder_pref {
+            EncoderPref::Software => (None, "OpenH264 (software)".into(), None),
+            EncoderPref::Auto | EncoderPref::Hardware => {
+                match crate::mfenc::MfH264Encoder::new(
+                    width,
+                    height,
+                    preset.fps,
+                    profile.video_bitrate_kbps,
+                    None,
+                ) {
+                    Ok(hw) => {
+                        let name = format!("{} (Media Foundation hardware)", hw.name());
+                        (Some(hw), name, None)
+                    }
+                    Err(e) if encoder_pref == EncoderPref::Hardware => {
+                        // Hardware means hardware: fail honestly
+                        // instead of silently encoding on software.
+                        return Err(if profile.language_id {
+                            format!(
+                                "Encoder hardware (Media Foundation) tidak tersedia di PC ini, dan Encoder diatur ke Hardware, jadi output tidak dimulai. Pilih Auto atau Software di Pengaturan > Output. Detail: {e}"
+                            )
+                        } else {
+                            format!(
+                                "Hardware encoder (Media Foundation) is not available on this PC, and Encoder is set to Hardware, so output was not started. Choose Auto or Software in Settings > Output. Details: {e}"
+                            )
+                        });
+                    }
+                    Err(e) => (
+                        None,
+                        "OpenH264 (software fallback)".into(),
+                        Some(format!(
+                            "Auto encoder: no Media Foundation hardware encoder available ({e}); using OpenH264 software."
+                        )),
+                    ),
                 }
-                Err(_) => (None, "OpenH264 (software fallback)".into()),
             }
-        } else {
-            (None, "OpenH264 (software)".into())
         };
         Ok(Self {
             orientation,
@@ -198,6 +290,11 @@ impl Output {
             track_encoders: Vec::new(),
             hw_encoder,
             encoder_name,
+            encoder_pref,
+            encoder_note,
+            multitrack_active: false,
+            multitrack_warned: false,
+            dead: false,
             record_path: None,
             rtmp: None,
             headers_sent: false,
@@ -254,7 +351,9 @@ fn ensure_output(
     stats: &SharedStats,
 ) -> bool {
     if let Some(existing) = outputs.iter().find(|o| o.orientation == orientation) {
-        if existing.preset == profile.output_preset() {
+        if existing.preset == profile.output_preset()
+            && existing.encoder_pref == EncoderPref::parse(&profile.encoder_pref)
+        {
             return true;
         }
         // Preset changed since this output was created: retire the stale
@@ -271,7 +370,10 @@ fn ensure_output(
         finish_outputs(&mut stale, stats);
     }
     match Output::new_orientation(profile, orientation) {
-        Ok(o) => {
+        Ok(mut o) => {
+            if let Some(note) = o.encoder_note.take() {
+                log_event(stats, note);
+            }
             outputs.push(o);
             true
         }
@@ -294,8 +396,12 @@ fn run_engine(
     let mut images = ImageCache::new();
     let mut transition: Option<(Scene, Instant, u32)> = None;
     let mut last_program_scene: Option<usize> = None;
-    // (orientation, dual, preset) the running outputs were built for
-    let mut last_output_cfg: Option<(Orientation, bool, OutputPreset)> = None;
+    // (orientation, dual, preset, encoder pref) outputs were built for
+    let mut last_output_cfg: Option<(Orientation, bool, OutputPreset, EncoderPref)> = None;
+    // Backoff for replay-only output creation: if creation fails
+    // (e.g. Encoder = Hardware with no MF encoder), retrying every
+    // 50 ms would spin and spam last_error. Retry at most every 5 s.
+    let mut next_replay_retry = Instant::now();
     let mut pro_chain = crate::extras::ProChain::new(crate::extras::ProAudio::default());
 
     while running.load(Ordering::SeqCst) {
@@ -307,7 +413,21 @@ fn run_engine(
                 }
                 Ok(EngineCmd::StartRecord(path)) => {
                     let profile = config.lock().unwrap().profile.clone();
-                    ensure_output(&mut outputs, &profile, profile.orientation, &stats);
+                    let primary_ok =
+                        ensure_output(&mut outputs, &profile, profile.orientation, &stats);
+                    if !primary_ok {
+                        // e.g. Encoder = Hardware but no Media
+                        // Foundation encoder exists: ensure_output
+                        // already set last_error. Do not claim to be
+                        // recording when nothing is.
+                        let mut st = stats.lock().unwrap();
+                        st.recording = false;
+                        st.dual_recording = false;
+                        st.warning = None;
+                        drop(st);
+                        log_event(&stats, "Recording not started: output unavailable".into());
+                        continue;
+                    }
                     if profile.dual_output {
                         ensure_output(
                             &mut outputs,
@@ -333,9 +453,20 @@ fn run_engine(
                         .and_then(|o| o.record_path.clone())
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    // Multi-track only muxes into MKV; warn honestly
+                    // (UI notice via stats.warning + session event)
+                    // instead of silently recording the mix only.
+                    let record_format =
+                        RecordFormat::from_path(&path).unwrap_or(RecordFormat::Mp4);
+                    let warning = multitrack_warning(
+                        profile.multitrack,
+                        record_format,
+                        profile.language_id,
+                    );
                     {
                         let mut st = stats.lock().unwrap();
                         st.recording = true;
+                        st.warning = warning.clone();
                         st.record_secs = 0;
                         st.record_path = if profile.dual_output {
                             dual_record_path(&path, profile.orientation)
@@ -359,6 +490,9 @@ fn run_engine(
                             format!("Recording started: {}", path.display())
                         },
                     );
+                    if let Some(warning) = warning {
+                        log_event(&stats, warning);
+                    }
                 }
                 Ok(EngineCmd::StopRecord) => {
                     for out in outputs.iter_mut() {
@@ -367,6 +501,7 @@ fn run_engine(
                     outputs.retain(|o| o.rtmp.is_some());
                     let mut st = stats.lock().unwrap();
                     st.dual_recording = false;
+                    st.warning = None;
                 }
                 Ok(EngineCmd::StartStream { url, key, youtube }) => {
                     let profile = config.lock().unwrap().profile.clone();
@@ -525,8 +660,10 @@ fn run_engine(
 
         if outputs.is_empty() {
             let profile = config.lock().unwrap().profile.clone();
-            if profile.replay_secs > 0 {
-                ensure_output(&mut outputs, &profile, profile.orientation, &stats);
+            if profile.replay_secs > 0 && Instant::now() >= next_replay_retry {
+                if !ensure_output(&mut outputs, &profile, profile.orientation, &stats) {
+                    next_replay_retry = Instant::now() + Duration::from_secs(5);
+                }
             }
             if outputs.is_empty() {
                 std::thread::sleep(Duration::from_millis(50));
@@ -540,6 +677,7 @@ fn run_engine(
             profile.orientation,
             profile.dual_output,
             profile.output_preset(),
+            EncoderPref::parse(&profile.encoder_pref),
         );
         if last_output_cfg.is_some() && last_output_cfg != Some(output_cfg) {
             finish_outputs(&mut outputs, &stats);
@@ -636,6 +774,7 @@ fn run_engine(
                     out.orientation,
                     &HashMap::new(),
                     &mut images,
+                    profile.chatbox_message_limit,
                 )
             } else {
                 compose::render_scene_output(
@@ -645,6 +784,7 @@ fn run_engine(
                     out.orientation,
                     &capture_frames,
                     &mut images,
+                    profile.chatbox_message_limit,
                 )
             };
             if let (Some((from_scene, _, _)), Some(t)) = (&transition, transition_t) {
@@ -656,6 +796,7 @@ fn run_engine(
                         out.orientation,
                         &capture_frames,
                         &mut images,
+                        profile.chatbox_message_limit,
                     );
                     frame = compose::transition_frame(profile.transition, &from_frame, &frame, t);
                 }
@@ -673,12 +814,34 @@ fn run_engine(
                     Ok(list) if !list.is_empty() => Ok(list),
                     Ok(_) => Ok(Vec::new()),
                     Err(e) => {
-                        // hardware path failed mid-stream: fall back
                         out.hw_encoder = None;
-                        out.encoder_name = "OpenH264 (software fallback)".into();
-                        stats.lock().unwrap().last_error =
-                            Some(format!("Hardware encoder failed ({e}); using software"));
-                        out.encoders.encode_video(&frame, pts_ms, true)
+                        if out.encoder_pref == EncoderPref::Hardware {
+                            // Hardware means hardware, also mid-output:
+                            // stop this output with an honest error
+                            // instead of silently switching to
+                            // software. Teardown happens after the
+                            // per-output loop (see `dead`).
+                            out.dead = true;
+                            let msg = if profile.language_id {
+                                format!(
+                                    "Encoder hardware gagal di tengah output ({e}) dan Encoder diatur ke Hardware, jadi output dihentikan. Pilih Auto di Pengaturan > Output kalau mau cadangan software otomatis."
+                                )
+                            } else {
+                                format!(
+                                    "Hardware encoder failed mid-output ({e}) and Encoder is set to Hardware, so output was stopped. Choose Auto in Settings > Output for automatic software fallback."
+                                )
+                            };
+                            stats.lock().unwrap().last_error = Some(msg.clone());
+                            log_event(&stats, msg);
+                            Ok(Vec::new())
+                        } else {
+                            // Auto: fall back to software, visibly.
+                            out.encoder_name = "OpenH264 (software fallback)".into();
+                            stats.lock().unwrap().last_error = Some(format!(
+                                "Hardware encoder failed ({e}); using software"
+                            ));
+                            out.encoders.encode_video(&frame, pts_ms, true)
+                        }
                     }
                 }
             } else {
@@ -696,6 +859,23 @@ fn run_engine(
                                 } else {
                                     0
                                 };
+                                out.multitrack_active = extra > 0;
+                                if !out.multitrack_warned {
+                                    out.multitrack_warned = true;
+                                    // Safety net for record paths that
+                                    // did not come through StartRecord's
+                                    // warning (e.g. dual second file).
+                                    if let Some(warning) = multitrack_warning(
+                                        profile.multitrack,
+                                        format,
+                                        profile.language_id,
+                                    ) {
+                                        // StartRecord already logged
+                                        // this; only (re)assert the UI
+                                        // warning here, no duplicate event.
+                                        stats.lock().unwrap().warning = Some(warning);
+                                    }
+                                }
                                 match TrackMuxer::new(
                                     path.clone(),
                                     format,
@@ -826,7 +1006,12 @@ fn run_engine(
                     stats.lock().unwrap().last_error = Some(format!("Audio encoder error: {e}"));
                 }
             }
-            if profile.multitrack && out.muxer.is_some() {
+            // Only encode the extra tracks when the muxer can really
+            // store them (multi-track MKV). Before, MP4/FLV encoded
+            // three AAC tracks per frame and the muxer dropped them:
+            // wasted CPU on exactly the low-spec laptops that can
+            // least afford it, for a file that never contained them.
+            if out.multitrack_active && out.muxer.is_some() {
                 while out.track_encoders.len() < 3 {
                     match crate::encode::AacTrackEncoder::new(profile.audio_bitrate_kbps) {
                         Ok(e) => out.track_encoders.push(e),
@@ -854,6 +1039,38 @@ fn run_engine(
                 }
             }
             out.frame_index += 1;
+        }
+        if outputs.iter().any(|o| o.dead) {
+            // Hardware encoder failed in Hardware mode: finalize the
+            // recording file properly, disconnect, and remove the
+            // output instead of continuing on software.
+            for out in outputs.iter_mut().filter(|o| o.dead) {
+                finish_recording(out, &stats);
+                out.rtmp = None;
+                out.youtube = None;
+                out.youtube_headers_sent = false;
+                out.headers_sent = false;
+            }
+            outputs.retain(|o| !o.dead);
+            next_replay_retry = Instant::now() + Duration::from_secs(5);
+            let mut st = stats.lock().unwrap();
+            if !outputs.iter().any(|o| o.rtmp.is_some()) {
+                st.streaming = false;
+                st.dual_streaming = false;
+                st.stream_bitrate_kbps = 0;
+            }
+            if !outputs
+                .iter()
+                .any(|o| o.muxer.is_some() || o.record_path.is_some())
+            {
+                st.recording = false;
+                st.dual_recording = false;
+                st.warning = None;
+            }
+            drop(st);
+            if outputs.is_empty() {
+                continue;
+            }
         }
         {
             let mut st = stats.lock().unwrap();
@@ -907,6 +1124,7 @@ fn finish_outputs(outputs: &mut Vec<Output>, stats: &SharedStats) {
     st.streaming = false;
     st.dual_streaming = false;
     st.dual_recording = false;
+    st.warning = None;
 }
 
 fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
@@ -921,6 +1139,8 @@ fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
 }
 
 fn finish_recording(out: &mut Output, stats: &SharedStats) {
+    out.multitrack_active = false;
+    out.multitrack_warned = false;
     if let Some(muxer) = out.muxer.take() {
         if let Some(path) = out.record_path.take() {
             match muxer.finalize() {
@@ -980,5 +1200,67 @@ mod tests {
         assert_eq!(port.preset, OutputPreset::P1080_60);
         assert_eq!(land.encoders.width(), 1920);
         assert_eq!(port.encoders.height(), 1920);
+    }
+
+    #[test]
+    fn encoder_pref_parse() {
+        assert_eq!(EncoderPref::parse("auto"), EncoderPref::Auto);
+        assert_eq!(EncoderPref::parse("hardware"), EncoderPref::Hardware);
+        assert_eq!(EncoderPref::parse(" Hardware "), EncoderPref::Hardware);
+        assert_eq!(EncoderPref::parse("software"), EncoderPref::Software);
+        // legacy / hand-edited values stay forgiving
+        assert_eq!(EncoderPref::parse(""), EncoderPref::Auto);
+        assert_eq!(EncoderPref::parse("nvenc-please"), EncoderPref::Auto);
+    }
+
+    #[test]
+    fn multitrack_warning_only_for_non_mkv() {
+        assert_eq!(multitrack_warning(false, RecordFormat::Mp4, false), None);
+        assert_eq!(multitrack_warning(false, RecordFormat::Flv, true), None);
+        assert_eq!(multitrack_warning(true, RecordFormat::Mkv, false), None);
+        assert_eq!(multitrack_warning(true, RecordFormat::Mkv, true), None);
+        let en = multitrack_warning(true, RecordFormat::Mp4, false).unwrap();
+        assert!(en.contains("MP4") && en.contains("MKV"), "{en}");
+        let id = multitrack_warning(true, RecordFormat::Flv, true).unwrap();
+        assert!(id.contains("FLV") && id.contains("MKV"), "{id}");
+        assert!(id.contains("multi-track"), "{id}");
+    }
+
+    #[test]
+    fn hardware_pref_fails_honestly_without_mf_auto_falls_back() {
+        // On a machine with a real MF hardware encoder all three
+        // modes succeed; the distinction is only observable where
+        // hardware is absent (always true on non-Windows).
+        if !crate::mfenc::probe_hardware_encoders().is_empty() {
+            return;
+        }
+        let mut profile = Profile::default();
+
+        profile.encoder_pref = "hardware".into();
+        let err = Output::new_orientation(&profile, Orientation::Landscape)
+            .err()
+            .expect("Hardware mode must not silently use software");
+        assert!(err.contains("Hardware"), "{err}");
+        assert!(err.contains("Auto"), "{err}");
+
+        profile.language_id = true;
+        let err_id = Output::new_orientation(&profile, Orientation::Landscape)
+            .err()
+            .expect("Hardware mode must fail in Indonesian too");
+        assert!(err_id.contains("tidak tersedia"), "{err_id}");
+        profile.language_id = false;
+
+        profile.encoder_pref = "auto".into();
+        let out = Output::new_orientation(&profile, Orientation::Landscape).unwrap();
+        assert!(out.hw_encoder.is_none());
+        assert_eq!(out.encoder_name, "OpenH264 (software fallback)");
+        assert!(out.encoder_note.is_some());
+        drop(out);
+
+        profile.encoder_pref = "software".into();
+        let out = Output::new_orientation(&profile, Orientation::Landscape).unwrap();
+        assert!(out.hw_encoder.is_none());
+        assert_eq!(out.encoder_name, "OpenH264 (software)");
+        assert!(out.encoder_note.is_none());
     }
 }

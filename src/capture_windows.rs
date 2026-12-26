@@ -58,6 +58,14 @@ pub fn list_windows() -> Vec<DeviceInfo> {
 struct CapHandler {
     tx: mpsc::SyncSender<(u32, u32, Vec<u8>)>,
     scratch: Vec<u8>,
+    /// Last frame actually forwarded to the receiver. Output
+    /// is 30 fps, so frames arriving <33 ms after it are
+    /// dropped before any buffer copy (a 60/144 Hz display
+    /// otherwise copies+converts 2-5x the frames shown).
+    /// An active window still forwards ~30 fps, far inside
+    /// the 4 s stale-fallback window; a static window sends
+    /// no WGC frames at all, as before.
+    last_forwarded: Option<std::time::Instant>,
 }
 impl GraphicsCaptureApiHandler for CapHandler {
     type Flags = mpsc::SyncSender<(u32, u32, Vec<u8>)>;
@@ -66,6 +74,7 @@ impl GraphicsCaptureApiHandler for CapHandler {
         Ok(Self {
             tx: ctx.flags,
             scratch: Vec::new(),
+            last_forwarded: None,
         })
     }
     fn on_frame_arrived(
@@ -73,10 +82,19 @@ impl GraphicsCaptureApiHandler for CapHandler {
         frame: &mut WcFrame,
         _ctl: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let now = std::time::Instant::now();
+        if !crate::capture::frame_due(self.last_forwarded, now) {
+            return Ok(());
+        }
         let (w, h) = (frame.width(), frame.height());
         let mut buf = frame.buffer()?;
         let px = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
-        let _ = self.tx.try_send((w, h, px));
+        // Only count frames the receiver actually got: if the
+        // channel is full, the next frame must not be throttled
+        // away as well.
+        if self.tx.try_send((w, h, px)).is_ok() {
+            self.last_forwarded = Some(now);
+        }
         Ok(())
     }
 }
@@ -175,10 +193,8 @@ pub fn run_capture(
                 if bgra.len() != (w * h * 4) as usize {
                     continue;
                 }
-                let mut rgba = Vec::with_capacity(bgra.len());
-                for px in bgra.chunks_exact(4) {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                }
+                let mut rgba = bgra;
+                crate::capture::bgra_to_rgba_in_place(&mut rgba);
                 frames += 1;
                 let mut st = state.lock().unwrap();
                 st.frames_received += 1;
@@ -273,6 +289,16 @@ pub fn run_capture(
 /// never delivers a frame (old GPU/driver). Display = virtual
 /// desktop; Window/Game = PrintWindow, else screen BitBlt of
 /// the window rect. ~30 fps, BGRA -> RGBA like the WGC path.
+///
+/// Perf: the target HWND and the GDI surface (screen DC, memory
+/// DC, bitmap) are cached across frames instead of running
+/// EnumWindows + CreateCompatibleDC/Bitmap every frame. The
+/// HWND is re-resolved only when it stops being a window, its
+/// title no longer matches (HWND reuse / retitle), or a capture
+/// attempt fails; a failed lookup retries at most every 500 ms.
+/// The surface is recreated only when the capture size changes
+/// or a GDI call fails, so a display-mode change self-heals on
+/// the next frame instead of wedging the fallback.
 fn bitblt_fallback(
     state: SharedProvider,
     stop: Arc<AtomicBool>,
@@ -321,57 +347,141 @@ fn bitblt_fallback(
         }
         ctx.found
     };
+    let title_matches = |hwnd: HWND| -> bool {
+        let want: Vec<u16> = device_id.encode_utf16().collect();
+        let mut buf = [0u16; 512];
+        let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        n > 0 && buf[..n as usize] == want[..]
+    };
+    let window_kind = matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture);
+
+    // Cached capture target + GDI surface (see fn doc).
+    let mut cached_hwnd: Option<HWND> = None;
+    let mut last_resolve: Option<std::time::Instant> = None;
+    let mut last_title_check = std::time::Instant::now();
+    let mut screen_dc = HDC::default();
+    let mut mem_dc = HDC::default();
+    let mut bitmap = HBITMAP::default();
+    let mut old_obj = HGDIOBJ::default();
+    let mut surface_size = (0i32, 0i32);
+    // Release the cached surface; next frame recreates it.
+    // Callers must be inside an unsafe block (GDI calls).
+    macro_rules! drop_surface {
+        () => {{
+            if !mem_dc.is_invalid() {
+                if !old_obj.is_invalid() {
+                    SelectObject(mem_dc, old_obj);
+                    old_obj = HGDIOBJ::default();
+                }
+                if !bitmap.is_invalid() {
+                    let _ = DeleteObject(bitmap.into());
+                    bitmap = HBITMAP::default();
+                }
+                let _ = DeleteDC(mem_dc);
+                mem_dc = HDC::default();
+            }
+            if !screen_dc.is_invalid() {
+                ReleaseDC(None, screen_dc);
+                screen_dc = HDC::default();
+            }
+            surface_size = (0, 0);
+            // The reset values are read on the next frame; this
+            // keeps the compiler from flagging the assignments
+            // on paths that immediately recreate the surface.
+            let _ = (screen_dc, mem_dc, bitmap, old_obj, surface_size);
+        }};
+    }
 
     let mut frames = 0u32;
     let mut last = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let tick = std::time::Instant::now();
         let shot: Option<(u32, u32, Vec<u8>)> = unsafe {
-            let screen = GetDC(None);
-            if screen.is_invalid() {
+            // Resolve / validate the target window.
+            let hwnd = if window_kind {
+                if let Some(h) = cached_hwnd {
+                    // Cheap per-frame validity; title re-check
+                    // once a second catches HWND reuse/retitle
+                    // without EnumWindows per frame.
+                    let title_stale =
+                        last_title_check.elapsed() >= std::time::Duration::from_secs(1);
+                    if !IsWindow(Some(h)).as_bool()
+                        || (title_stale && !title_matches(h))
+                    {
+                        cached_hwnd = None;
+                    } else if title_stale {
+                        last_title_check = std::time::Instant::now();
+                    }
+                }
+                if cached_hwnd.is_none()
+                    && last_resolve
+                        .map(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+                        .unwrap_or(true)
+                {
+                    last_resolve = Some(std::time::Instant::now());
+                    cached_hwnd = find_hwnd(device_id);
+                    last_title_check = std::time::Instant::now();
+                }
+                cached_hwnd
+            } else {
+                None
+            };
+            let (x, y, w, h) = if window_kind {
+                match hwnd {
+                    Some(hwnd) => {
+                        let mut r = RECT::default();
+                        if GetWindowRect(hwnd, &mut r).is_ok() {
+                            (
+                                r.left,
+                                r.top,
+                                (r.right - r.left).max(0),
+                                (r.bottom - r.top).max(0),
+                            )
+                        } else {
+                            cached_hwnd = None;
+                            (0, 0, 0, 0)
+                        }
+                    }
+                    None => (0, 0, 0, 0),
+                }
+            } else {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            if w <= 0 || h <= 0 || (window_kind && hwnd.is_none()) {
                 None
             } else {
-                let (x, y, w, h, hwnd) =
-                    if matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture) {
-                        match find_hwnd(device_id) {
-                            Some(hwnd) => {
-                                let mut r = RECT::default();
-                                if GetWindowRect(hwnd, &mut r).is_ok() {
-                                    (
-                                        r.left,
-                                        r.top,
-                                        (r.right - r.left).max(0),
-                                        (r.bottom - r.top).max(0),
-                                        Some(hwnd),
-                                    )
-                                } else {
-                                    (0, 0, 0, 0, None)
-                                }
-                            }
-                            None => (0, 0, 0, 0, None),
+                // (Re)create the GDI surface only on size change.
+                if surface_size != (w, h) || mem_dc.is_invalid() {
+                    drop_surface!();
+                    screen_dc = GetDC(None);
+                    if !screen_dc.is_invalid() {
+                        mem_dc = CreateCompatibleDC(Some(screen_dc));
+                        bitmap = CreateCompatibleBitmap(screen_dc, w, h);
+                        if !mem_dc.is_invalid() && !bitmap.is_invalid() {
+                            old_obj = SelectObject(mem_dc, bitmap.into());
+                            surface_size = (w, h);
                         }
-                    } else {
-                        (
-                            GetSystemMetrics(SM_XVIRTUALSCREEN),
-                            GetSystemMetrics(SM_YVIRTUALSCREEN),
-                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                            None,
-                        )
-                    };
-                let result = if w <= 0 || h <= 0 {
+                    }
+                }
+                if mem_dc.is_invalid() || bitmap.is_invalid() || screen_dc.is_invalid() {
+                    drop_surface!();
                     None
                 } else {
-                    let mem = CreateCompatibleDC(Some(screen));
-                    let bmp = CreateCompatibleBitmap(screen, w, h);
-                    let old = SelectObject(mem, bmp.into());
                     let ok = match hwnd {
                         Some(hwnd) => {
-                            PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
+                            PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
                                 .as_bool()
-                                || BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok()
+                                || BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, SRCCOPY)
+                                    .is_ok()
                         }
-                        None => BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok(),
+                        None => {
+                            BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, SRCCOPY).is_ok()
+                        }
                     };
                     let result = if ok {
                         let mut bmi = BITMAPINFO::default();
@@ -383,8 +493,8 @@ fn bitblt_fallback(
                         bmi.bmiHeader.biCompression = BI_RGB.0;
                         let mut bgra = vec![0u8; (w * h * 4) as usize];
                         let lines = GetDIBits(
-                            mem,
-                            bmp,
+                            mem_dc,
+                            bitmap,
                             0,
                             h as u32,
                             Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
@@ -399,21 +509,22 @@ fn bitblt_fallback(
                     } else {
                         None
                     };
-                    SelectObject(mem, old);
-                    let _ = DeleteObject(bmp.into());
-                    let _ = DeleteDC(mem);
+                    if result.is_none() {
+                        // Surface or target went bad (display
+                        // change, window destroyed mid-capture):
+                        // drop both caches so the next frame
+                        // re-resolves from scratch.
+                        drop_surface!();
+                        cached_hwnd = None;
+                    }
                     result
-                };
-                ReleaseDC(None, screen);
-                result
+                }
             }
         };
         match shot {
             Some((w, h, bgra)) => {
-                let mut rgba = Vec::with_capacity(bgra.len());
-                for px in bgra.chunks_exact(4) {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                }
+                let mut rgba = bgra;
+                crate::capture::bgra_to_rgba_in_place(&mut rgba);
                 frames += 1;
                 let mut st = state.lock().unwrap();
                 st.frames_received += 1;
@@ -450,6 +561,7 @@ fn bitblt_fallback(
             std::thread::sleep(std::time::Duration::from_millis(33) - elapsed);
         }
     }
+    unsafe { drop_surface!() };
     let mut st = state.lock().unwrap();
     st.running = false;
 }
