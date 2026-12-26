@@ -339,13 +339,7 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
         g,
         "TTS voice",
         Status::Pass,
-        if cfg!(windows) {
-            "Windows SAPI built in; built-in fallback voice if SAPI fails".into()
-        } else if crate::extras::tts_available() {
-            "espeak-ng/espeak found; built-in fallback voice otherwise".into()
-        } else {
-            "built-in fallback voice (robotic) - no system engine found".into()
-        },
+        "Natural neural voice only (Ardi/Gadis, locked); retry + circuit breaker, no robot fallback".into(),
     ));
 
     // Account facts (booleans only).

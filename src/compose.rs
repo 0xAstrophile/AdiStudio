@@ -1325,6 +1325,51 @@ fn draw_avatar(dst: &mut Frame, cx: f32, cy: f32, r: f32, user: &str) {
     draw_text_center_px(dst, &initial, cx, cy + r * 0.38, r * 1.05, [20, 20, 28], 1.0);
 }
 
+/// Proper filled heart (implicit curve), gift-menu icon.
+fn draw_heart_icon(dst: &mut Frame, cx: f32, cy: f32, r: f32) {
+    for yy in (cy - r) as i32..=(cy + r) as i32 {
+        for xx in (cx - r) as i32..=(cx + r) as i32 {
+            let x = (xx as f32 + 0.5 - cx) / r * 1.25;
+            let y = -(yy as f32 + 0.5 - cy) / r * 1.25 + 0.18;
+            let q = x * x + y * y - 1.0;
+            if q * q * q - x * x * y * y * y <= 0.0 {
+                put_px(dst, xx, yy, [244, 114, 182, 255]);
+            }
+        }
+    }
+}
+
+/// Lightning bolt polygon, gift-menu icon.
+fn draw_bolt_icon(dst: &mut Frame, cx: f32, cy: f32, r: f32) {
+    let p = [
+        (cx + r * 0.35, cy - r),
+        (cx - r * 0.55, cy + r * 0.18),
+        (cx - r * 0.05, cy + r * 0.18),
+        (cx - r * 0.35, cy + r),
+        (cx + r * 0.55, cy - r * 0.18),
+        (cx + r * 0.05, cy - r * 0.18),
+    ];
+    fill_tri(dst, [p[0], p[1], p[2]], [170, 110, 255, 255]);
+    fill_tri(dst, [p[2], p[3], p[4]], [170, 110, 255, 255]);
+    fill_tri(dst, [p[2], p[4], p[5]], [170, 110, 255, 255]);
+    fill_tri(dst, [p[0], p[2], p[5]], [196, 150, 255, 255]);
+}
+
+/// Gold crown, gift-menu icon.
+fn draw_crown_icon(dst: &mut Frame, cx: f32, cy: f32, r: f32) {
+    let w = r * 1.7;
+    let x0 = cx - w / 2.0;
+    let base_y = cy + r * 0.62;
+    for i in 0..3 {
+        let tx = x0 + w * i as f32 / 3.0;
+        let peak = if i == 1 { r * 1.25 } else { r * 0.95 };
+        fill_tri(dst, [(tx, base_y), (tx + w / 6.0, base_y - peak), (tx + w / 3.0, base_y)],
+                 [255, 196, 64, 255]);
+        fill_ellipse(dst, tx + w / 6.0, base_y - peak, r * 0.14, r * 0.14, [255, 230, 140, 255]);
+    }
+    fill_rounded_rect(dst, (x0, base_y - r * 0.18, w, r * 0.34), r * 0.10, [240, 170, 40, 255]);
+}
+
 /// Viewer profile-photo cache: URL -> decoded frame (None = failed,
 /// fall back to initial). Downloads run on a side thread, capped,
 /// https avatar CDN only; compositor never blocks on network.
@@ -1436,9 +1481,18 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
                             hud.level(), t_ms, opacity);
     }
     // ---- gift effects over the head ----
-    let hx = dx + dw / 2.0 + sway;
-    let hy = dy + dh * 0.42;
-    let hr = dw * 0.30;
+    // Effect geometry follows the head actually on stage: Ximena's
+    // page frame (head centre ~46.6% height, half-width ~22% width,
+    // eyes ~42.2%) vs the bigger native fallback mesh. Using the
+    // fallback geometry over her head left the glasses/headset
+    // floating off her face and covering the gift menu labels.
+    let (hx, hy, hr, eye_y, eye_dx, head_top, mouth_y) = if frame.is_some() {
+        (dx + dw * 0.494 + sway, dy + dh * 0.490, dw * 0.235,
+         dy + dh * 0.472, dw * 0.083, dy + dh * 0.318, dy + dh * 0.578)
+    } else {
+        (dx + dw / 2.0 + sway, dy + dh * 0.42, dw * 0.30,
+         dy + dh * 0.39, dw * 0.115, dy + dh * 0.17, dy + dh * 0.535)
+    };
     match effect {
         "rose" => {
             // Neon pink pulse rings.
@@ -1457,29 +1511,48 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
             }
         }
         "heart" => {
-            // Cyber-blue glasses + headset over the head.
-            let cy = hy + dh * 0.055;
+            // Cyber-blue glasses + headset, drawn as clean continuous
+            // lines (no dotted blobs, no solid blocks).
+            let cy = eye_y;
+            let lens_rx = eye_dx * 0.78;
+            let lens_ry = eye_dx * 0.46;
             for sgn in [-1.0f32, 1.0] {
-                let ex = hx + sgn * dw * 0.115;
-                for i in 0..=40 {
-                    let a = i as f32 / 40.0 * std::f32::consts::TAU;
-                    let pt = (ex + dw * 0.085 * a.cos(), cy + dh * 0.030 * a.sin());
-                    fill_ellipse(dst, pt.0, pt.1, 3.0, 3.0, [64, 200, 255, 255]);
+                let ex = hx + sgn * eye_dx;
+                // Lens outline.
+                let mut prev = (ex + lens_rx, cy);
+                for i in 1..=48 {
+                    let a = i as f32 / 48.0 * std::f32::consts::TAU;
+                    let pt = (ex + lens_rx * a.cos(), cy + lens_ry * a.sin());
+                    draw_line(dst, prev, pt, [64, 200, 255, 255], 3);
+                    prev = pt;
                 }
-                // Headset ear cup + band.
-                fill_rounded_rect(dst, (hx + sgn * dw * 0.30 - dw * 0.035, hy - dh * 0.055, dw * 0.07, dh * 0.11),
-                                  dw * 0.03, [30, 90, 160, 255]);
-                // Headset band arc over the crown.
-                for i in 0..=24 {
-                    let a = std::f32::consts::PI * (0.08 + 0.84 * i as f32 / 24.0);
-                    let pt = (hx + dw * 0.315 * a.cos(), hy - dh * 0.02 - dh * 0.235 * a.sin());
-                    fill_ellipse(dst, pt.0, pt.1, 3.0, 3.0, [64, 200, 255, 255]);
-                }
+                // Temple arm from lens to ear.
+                draw_line(dst, (ex + sgn * lens_rx, cy - lens_ry * 0.3),
+                          (hx + sgn * hr * 0.98, cy - dh * 0.012), [64, 200, 255, 255], 3);
+                // Ear cup: slim rounded cup with inner cushion + accent.
+                let cup_w = dw * 0.040;
+                let cup_h = dh * 0.066;
+                let cup_x = hx + sgn * hr * 0.94 - cup_w / 2.0;
+                let cup_y = cy - cup_h * 0.42;
+                fill_rounded_rect(dst, (cup_x, cup_y, cup_w, cup_h), cup_w * 0.42, [18, 52, 92, 255]);
+                fill_rounded_rect(dst, (cup_x + cup_w * 0.22, cup_y + cup_h * 0.14, cup_w * 0.56, cup_h * 0.72),
+                                  cup_w * 0.28, [10, 30, 58, 255]);
+                fill_ellipse(dst, cup_x + cup_w / 2.0, cup_y + cup_h / 2.0, cup_w * 0.13, cup_w * 0.13, [255, 170, 60, 255]);
             }
-            draw_line(dst, (hx - dw * 0.03, cy), (hx + dw * 0.03, cy), [64, 200, 255, 255], 4);
-            // Mic boom to the mouth.
-            draw_line(dst, (hx + dw * 0.30, hy + dh * 0.05), (hx + dw * 0.10, hy + dh * 0.115), [64, 200, 255, 255], 3);
-            fill_ellipse(dst, hx + dw * 0.09, hy + dh * 0.118, dw * 0.018, dw * 0.018, [255, 170, 60, 255]);
+            // Bridge.
+            draw_line(dst, (hx - eye_dx + lens_rx, cy - lens_ry * 0.25),
+                      (hx + eye_dx - lens_rx, cy - lens_ry * 0.25), [64, 200, 255, 255], 3);
+            // Headband: one smooth arc hugging the crown.
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..=40 {
+                let a = std::f32::consts::PI * (0.10 + 0.80 * i as f32 / 40.0);
+                let pt = (hx + hr * 0.98 * a.cos(), head_top + dh * 0.125 - dh * 0.135 * a.sin());
+                if let Some(pr) = prev { draw_line(dst, pr, pt, [64, 200, 255, 255], 4); }
+                prev = Some(pt);
+            }
+            // Mic boom to the mouth corner.
+            draw_line(dst, (hx + hr * 1.0, cy + dh * 0.028), (hx + dw * 0.062, mouth_y), [64, 200, 255, 255], 3);
+            fill_ellipse(dst, hx + dw * 0.058, mouth_y, dw * 0.011, dw * 0.011, [255, 170, 60, 255]);
         }
         "donut" => {
             // Solar flare rays.
@@ -1506,10 +1579,10 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
                 }
             }
             if effect == "crown" {
-                // Gold crown above the head.
-                let cw = dw * 0.34;
+                // Gold crown sitting on the head.
+                let cw = hr * 1.2;
                 let cx0 = hx - cw / 2.0;
-                let cy0 = hy - dh * 0.285;
+                let cy0 = head_top - dh * 0.07;
                 let ch = dh * 0.075;
                 for i in 0..5 {
                     let x0 = cx0 + cw * i as f32 / 5.0;
@@ -1523,66 +1596,112 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         }
         _ => {}
     }
-    // ---- gift goal bar (real coins only) ----
+    // ---- gift goal bar (real coins only), centred like the reference ----
     if hud.gift_goal_target > 0 && hud.reader_live {
-        let bw = dw * 0.62;
+        let bw = dw * 0.56;
         let bx = dx + (dw - bw) / 2.0;
-        let by = dy + dh * 0.022;
+        let by = dy + dh * 0.020;
         let label = format!("Gift goal {}/{}", hud.gift_goal_current, hud.gift_goal_target);
-        draw_text_center_px(dst, &label, dx + dw / 2.0, by, (dh * 0.016).clamp(10.0, 20.0), [210, 220, 235], opacity);
-        fill_rounded_rect(dst, (bx, by + dh * 0.008, bw, dh * 0.016), dh * 0.008, [40, 46, 58, 235]);
+        draw_text_center_px(dst, &label, dx + dw / 2.0, by + dh * 0.014, (dh * 0.0155).clamp(10.0, 20.0), [226, 232, 240], opacity);
+        let bar_y = by + dh * 0.021;
+        let bar_h = dh * 0.013;
+        fill_rounded_rect(dst, (bx, bar_y, bw, bar_h), bar_h / 2.0, [38, 44, 56, 235]);
         let frac = (hud.gift_goal_current as f32 / hud.gift_goal_target as f32).clamp(0.0, 1.0);
         if frac > 0.0 {
-            fill_rounded_rect(dst, (bx, by + dh * 0.008, bw * frac, dh * 0.016), dh * 0.008, [64, 220, 230, 255]);
+            fill_rounded_rect(dst, (bx, bar_y, (bw * frac).max(bar_h), bar_h), bar_h / 2.0, [64, 220, 230, 255]);
+        }
+        let pct = format!("{}%", (frac * 100.0).round() as i32);
+        draw_text_center_px(dst, &pct, dx + dw / 2.0, bar_y + bar_h * 0.82, bar_h * 0.78, [240, 248, 250], opacity);
+    }
+    // ---- gift menu (right panel): every row is a real effect ----
+    if hud.reader_live {
+        let rows: [(&str, &str, &str); 5] = [
+            ("rose", "NEON PINK", "& PULSE"),
+            ("heart", "CYBER BLUE", "KACAMATA+HEADSET"),
+            ("donut", "SOLAR FLARE", "+ JOGET"),
+            ("plasma", "VOID PLASMA", "+ PETIR"),
+            ("crown", "MAHKOTA 3D", "+ SEMUA!"),
+        ];
+        let panel_w = dw * 0.252;
+        let panel_x = dx + dw - panel_w - dw * 0.018;
+        let row_h = dh * 0.056;
+        let panel_y = dy + dh * 0.272;
+        let panel_h = row_h * 5.0 + dh * 0.016;
+        fill_rounded_rect(dst, (panel_x, panel_y, panel_w, panel_h), dw * 0.022, [8, 10, 16, 158]);
+        let px = (dh * 0.0132).clamp(9.0, 17.0);
+        for (i, (kind, line1, line2)) in rows.iter().enumerate() {
+            let row_y = panel_y + dh * 0.008 + i as f32 * row_h;
+            let cy = row_y + row_h / 2.0;
+            let active = effect == *kind;
+            if active {
+                fill_rounded_rect(dst, (panel_x + dw * 0.008, row_y + row_h * 0.06, panel_w - dw * 0.016, row_h * 0.88),
+                                  row_h * 0.20, [255, 170, 60, 46]);
+            }
+            let ix = panel_x + dw * 0.034;
+            match *kind {
+                "rose" => draw_rose(dst, ix, cy - dh * 0.004, dw * 0.019),
+                "heart" => draw_heart_icon(dst, ix, cy, dw * 0.019),
+                "donut" => draw_donut(dst, ix, cy, dw * 0.020),
+                "plasma" => draw_bolt_icon(dst, ix, cy, dw * 0.019),
+                _ => draw_crown_icon(dst, ix, cy, dw * 0.019),
+            }
+            let tx = panel_x + dw * 0.064;
+            let col = if active { [255, 214, 130] } else { [238, 241, 246] };
+            // Shrink the long second line to fit the panel neatly.
+            let mut px2 = px;
+            while text_width_px(px2, line2) > panel_w - dw * 0.072 && px2 > 8.0 { px2 -= 0.5; }
+            draw_text_px(dst, line1, tx, cy - px * 0.12, px, col, opacity);
+            draw_text_px(dst, line2, tx, cy + px * 1.05, px2, col, opacity);
         }
     }
-    // ---- gift menu (right): every row is a real effect ----
-    if hud.reader_live {
-        let rows: [(&str, &str); 5] = [
-            ("rose", "NEON PINK & PULSE"),
-            ("heart", "CYBER BLUE + KACAMATA"),
-            ("donut", "SOLAR FLARE + JOGET"),
-            ("plasma", "VOID PLASMA + PETIR"),
-            ("crown", "MAHKOTA + SEMUA!"),
-        ];
-        let px = (dw * 0.018).clamp(9.0, 17.0);
-        let gx = dx + dw * 0.965;
-        for (i, (kind, label)) in rows.iter().enumerate() {
-            let y = dy + dh * (0.30 + i as f32 * 0.062);
-            let active = effect == *kind;
-            match *kind {
-                "rose" => draw_rose(dst, gx - dw * 0.035, y - px * 0.35, dw * 0.026),
-                "donut" => draw_donut(dst, gx - dw * 0.035, y - px * 0.35, dw * 0.028),
-                "heart" => {
-                    fill_ellipse(dst, gx - dw * 0.045, y - px * 0.55, dw * 0.016, dw * 0.016, [244, 114, 182, 255]);
-                    fill_ellipse(dst, gx - dw * 0.025, y - px * 0.55, dw * 0.016, dw * 0.016, [244, 114, 182, 255]);
-                    fill_tri(dst, [(gx - dw * 0.060, y - px * 0.42), (gx - dw * 0.010, y - px * 0.42), (gx - dw * 0.035, y + px * 0.15)], [244, 114, 182, 255]);
-                }
-                "plasma" => {
-                    draw_line(dst, (gx - dw * 0.030, y - px * 0.9), (gx - dw * 0.045, y - px * 0.2), [170, 110, 255, 255], 3);
-                    draw_line(dst, (gx - dw * 0.045, y - px * 0.2), (gx - dw * 0.025, y + px * 0.3), [170, 110, 255, 255], 3);
-                }
-                _ => {
-                    fill_tri(dst, [(gx - dw * 0.060, y), (gx - dw * 0.035, y - px * 0.9), (gx - dw * 0.010, y)], [255, 196, 64, 255]);
-                }
-            }
-            let w = text_width_px(px, label);
-            draw_text_px(dst, label, gx - dw * 0.075 - w, y, px,
-                         if active { [255, 220, 120] } else { [235, 238, 244] }, opacity);
+    // ---- host name + speaking waveform under the head ----
+    {
+        let title_px = (dh * 0.028).clamp(16.0, 38.0);
+        let ty = dy + dh * 0.678;
+        draw_text_center_px(dst, &hud.name.to_uppercase(), dx + dw / 2.0, ty, title_px, [245, 247, 250], opacity);
+        let speaking = hud.speaking();
+        let wy = ty + dh * 0.030;
+        // Thin rules either side of the SPEAKING label.
+        let label = if speaking { "SPEAKING" } else { "ADI AI LIVE" };
+        let label_px = (dh * 0.0125).clamp(9.0, 16.0);
+        let lw = text_width_px(label_px, label);
+        let rule_y = wy - label_px * 0.32;
+        draw_line(dst, (dx + dw * 0.30, rule_y), (dx + dw / 2.0 - lw / 2.0 - dw * 0.02, rule_y), [255, 140, 60, 200], 2);
+        draw_line(dst, (dx + dw / 2.0 + lw / 2.0 + dw * 0.02, rule_y), (dx + dw * 0.70, rule_y), [255, 140, 60, 200], 2);
+        draw_text_center_px(dst, label, dx + dw / 2.0, wy, label_px, [255, 150, 70], opacity);
+        // Centred waveform, alive while speaking, flat when idle.
+        let lvl = if speaking { hud.level().max(0.15) } else { 0.0 };
+        let bars = 36;
+        let wave_w = dw * 0.40;
+        let wave_y = wy + dh * 0.020;
+        for i in 0..bars {
+            let x = dx + (dw - wave_w) / 2.0 + i as f32 * wave_w / bars as f32;
+            let env = 1.0 - ((i as f32 / bars as f32) - 0.5).abs() * 1.1;
+            let h = (dh * 0.0035 + lvl * env.max(0.15) * dh * 0.016
+                     * (0.35 + 0.65 * ((i as f32 * 1.63 + t_ms / 85.0).sin().abs())));
+            let a = if speaking { 255 } else { 90 };
+            draw_line(dst, (x, wave_y - h / 2.0), (x, wave_y + h / 2.0), [255, 140, 60, a], 3);
         }
     }
     // ---- recent chat (fades away once answered) ----
-    let row_h = dh * 0.032;
-    let chat_px = (dh * 0.0175).clamp(11.0, 22.0);
+    let row_h = dh * 0.030;
+    let chat_px = (dh * 0.0165).clamp(11.0, 21.0);
     let visible: Vec<&crate::cohost::ChatRow> = hud.recent_chat.iter().filter(|r| r.alpha() > 0.02).collect();
     for (i, row) in visible.iter().rev().take(4).collect::<Vec<_>>().iter().rev().enumerate() {
-        let y = dy + dh * 0.700 + i as f32 * row_h;
+        let y = dy + dh * 0.752 + i as f32 * row_h;
         let a = row.alpha() * opacity;
-        draw_avatar_photo(dst, dx + dw * 0.045, y + row_h * 0.42, row_h * 0.36, &row.user, &row.avatar_url, a);
-        let name_w = draw_text_px(dst, &row.user, dx + dw * 0.085, y + row_h * 0.62, chat_px * 0.92, [150, 158, 172], a);
         let mut msg = row.text.clone();
-        while text_width_px(chat_px, &msg) > dw * 0.50 && msg.chars().count() > 4 { msg.pop(); }
-        draw_text_px(dst, &msg, dx + dw * 0.085 + name_w + dw * 0.015, y + row_h * 0.62, chat_px, [235, 238, 244], a);
+        while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 { msg.pop(); }
+        let name_w = text_width_px(chat_px * 0.92, &row.user);
+        let msg_w = text_width_px(chat_px, &msg);
+        // Subtle pill behind the row, sized to the text.
+        let pill_w = dw * 0.075 + name_w + dw * 0.014 + msg_w + dw * 0.030;
+        fill_rounded_rect(dst, (dx + dw * 0.028, y, pill_w.min(dw * 0.80), row_h * 0.92),
+                          row_h * 0.46, [8, 10, 16, (130.0 * a) as u8]);
+        draw_avatar_photo(dst, dx + dw * 0.028 + row_h * 0.46, y + row_h * 0.46, row_h * 0.34, &row.user, &row.avatar_url, a);
+        let tx = dx + dw * 0.028 + row_h * 0.95;
+        draw_text_px(dst, &row.user, tx, y + row_h * 0.64, chat_px * 0.92, [156, 164, 178], a);
+        draw_text_px(dst, &msg, tx + name_w + dw * 0.014, y + row_h * 0.64, chat_px, [240, 243, 248], a);
     }
     // ---- narration box: comment read aloud, then the answer ----
     let speaking = hud.speaking();
@@ -1598,33 +1717,22 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     if !box_text.is_empty() {
         let bw = dw * 0.92;
         let bx = dx + dw * 0.04;
-        let bh = dh * 0.118;
-        let by = dy + dh - bh - dh * 0.028;
-        fill_rounded_rect(dst, (bx, by, bw, bh), bh * 0.16, [10, 12, 18, 232]);
-        // Thin accent line on top of the box.
-        fill_rounded_rect(dst, (bx + bw * 0.04, by, bw * 0.92, 3.0), 1.5, [255, 140, 60, 255]);
-        let ar = bh * 0.20;
+        let text_px = (dh * 0.0205).clamp(13.0, 27.0);
+        let tx = bx + if reading { dh * 0.062 } else { bw * 0.045 };
+        let lines = wrap_px(&box_text, text_px, bx + bw - tx - bw * 0.045, 2);
+        // Box height follows the content: no big empty slab.
+        let bh = (dh * (0.038 + lines.len() as f32 * 0.023)).clamp(dh * 0.058, dh * 0.096);
+        let by = dy + dh - bh - dh * 0.024;
+        fill_rounded_rect(dst, (bx, by, bw, bh), bh * 0.14, [9, 11, 17, 236]);
+        // Slim accent bar on the left edge.
+        fill_rounded_rect(dst, (bx, by + bh * 0.14, 4.0, bh * 0.72), 2.0, [255, 140, 60, 255]);
         if reading {
-            draw_avatar_photo(dst, bx + bh * 0.34, by + bh * 0.34, ar, &box_label, &box_avatar, opacity);
+            draw_avatar_photo(dst, bx + dh * 0.034, by + bh / 2.0, bh * 0.24, &box_label, &box_avatar, opacity);
         }
-        let tx = bx + if reading { bh * 0.66 } else { bw * 0.045 };
-        let label_px = (dh * 0.0155).clamp(10.0, 19.0);
+        let label_px = (dh * 0.0142).clamp(10.0, 18.0);
         draw_text_px(dst, &box_label, tx, by + bh * 0.30, label_px, [255, 176, 102], opacity);
-        let text_px = (dh * 0.0235).clamp(14.0, 30.0);
-        let lines = wrap_px(&box_text, text_px, bx + bw - tx - bw * 0.04, 2);
         for (i, line) in lines.iter().enumerate() {
-            draw_text_px(dst, line, tx, by + bh * (0.58 + i as f32 * 0.27), text_px, [245, 247, 250], opacity);
-        }
-        if speaking {
-            // Small SPEAKING waveform, bottom-right of the box.
-            let wy = by + bh * 0.86;
-            let lvl = hud.level();
-            for i in 0..18 {
-                let x = bx + bw - bw * 0.30 + i as f32 * bw * 0.014;
-                let h = (0.25 + 0.75 * ((i as f32 * 1.7 + t_ms / 90.0).sin().abs())) * lvl.max(0.12) * bh * 0.16;
-                draw_line(dst, (x, wy - h / 2.0), (x, wy + h / 2.0), [255, 140, 60, 255], 2);
-            }
-            draw_text_px(dst, "SPEAKING", bx + bw * 0.045, wy + label_px * 0.35, label_px * 0.8, [255, 140, 60], opacity * 0.9);
+            draw_text_px(dst, line, tx, by + bh * 0.30 + text_px * (1.25 + i as f32 * 1.22), text_px, [246, 248, 251], opacity);
         }
     }
     // No watermark/badge on the streamed stage.

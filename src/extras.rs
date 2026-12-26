@@ -1617,81 +1617,249 @@ impl VstHostProcess {
 // ================= TTS =================
 
 pub struct TtsQueue {
-    tx: std::sync::mpsc::Sender<String>,
+    tx: std::sync::mpsc::Sender<(String, String)>,
     pub spoken: Arc<Mutex<u64>>,
     /// Exact last voice result for the UI: never fail silently.
     pub status: Arc<Mutex<String>>,
     pub monitor: Arc<std::sync::atomic::AtomicBool>,
     pub volume: Arc<Mutex<f32>>,
-    /// "ardi" | "gadis" natural neural voice choice.
+    /// "ardi" | "gadis" natural neural voice choice. Captured at
+    /// enqueue time, so queued sentences never change voice midway.
     pub voice: Arc<Mutex<String>>,
 }
+
+type VoiceCache = Arc<Mutex<std::collections::HashMap<(String, String), Vec<u8>>>>;
+
+fn voice_label(choice: &str) -> &'static str {
+    if choice == "gadis" { "Gadis (neural)" } else { "Ardi (neural)" }
+}
+
+/// Synthesize one utterance with the locked voice only. There is NO
+/// local/robot fallback (Ximena, 1.0.26): retry with backoff on a
+/// reused connection, circuit-breaker on 429/repeated failure, and
+/// if it still fails the utterance is skipped with a clear status.
+#[allow(clippy::too_many_arguments)]
+fn synth_locked_voice(
+    text: &str,
+    voice_choice: &str,
+    conn: &mut Option<EdgeVoiceConn>,
+    breaker: &mut VoiceBreaker,
+    cache: &VoiceCache,
+    status: &Arc<Mutex<String>>,
+) -> Result<Vec<u8>, String> {
+    let key = (voice_choice.to_string(), text.to_string());
+    if let Some(wav) = cache.lock().unwrap().get(&key) {
+        return Ok(wav.clone());
+    }
+    let now = voice_now_ms();
+    if breaker.is_open(now) {
+        let wait_s = (breaker.open_until_ms - now) / 1000 + 1;
+        return Err(format!(
+            "endpoint suara istirahat (circuit breaker) ~{wait_s} dtk lagi"
+        ));
+    }
+    // Long text: sentence chunks, same locked voice, joined audio.
+    let chunks = split_sentences(text, 180);
+    let mut wavs: Vec<Vec<u8>> = Vec::new();
+    for chunk in &chunks {
+        let chunk_key = (voice_choice.to_string(), chunk.clone());
+        if let Some(wav) = cache.lock().unwrap().get(&chunk_key) {
+            wavs.push(wav.clone());
+            continue;
+        }
+        let seed = chunk.bytes().fold(0u64, |a, b| a.wrapping_mul(31) ^ b as u64);
+        let status_retry = status.clone();
+        let label = voice_label(voice_choice);
+        let result = synthesize_with_retry(
+            3,
+            seed,
+            || {
+                if conn.is_none() {
+                    *conn = Some(EdgeVoiceConn::connect()?);
+                }
+                match conn.as_mut().unwrap().synth(chunk, voice_choice) {
+                    Ok(wav) => Ok(wav),
+                    Err(e) => {
+                        *conn = None; // dead connection: reconnect on retry
+                        Err(e)
+                    }
+                }
+            },
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            |attempt, err| {
+                *status_retry.lock().unwrap() = format!(
+                    "Suara {label} terkunci: percobaan {} gagal ({err}), coba lagi...",
+                    attempt + 1
+                );
+            },
+        );
+        match result {
+            Ok(wav) => {
+                breaker.record_success();
+                let mut c = cache.lock().unwrap();
+                if c.len() > 96 {
+                    c.clear();
+                }
+                c.insert(chunk_key, wav.clone());
+                wavs.push(wav);
+            }
+            Err(e) => {
+                let opened = breaker.record_failure(voice_now_ms(), &e);
+                if opened {
+                    *status.lock().unwrap() = format!(
+                        "Suara {label}: endpoint menolak berulang/429, istirahat sebentar (circuit breaker). Adi AI diam dulu, tidak pakai suara robot."
+                    );
+                }
+                return Err(e);
+            }
+        }
+    }
+    // Join chunk WAVs (same format/rate from the same voice).
+    let joined = if wavs.len() == 1 {
+        wavs.into_iter().next().unwrap()
+    } else {
+        let mut samples: Vec<f32> = Vec::new();
+        for wav in &wavs {
+            // parse_wav gives 48 kHz stereo; keep left channel.
+            let s = crate::audio::parse_wav(wav)?;
+            samples.extend(s.iter().step_by(2).copied());
+            samples.extend(std::iter::repeat(0.0).take(48_000 / 5)); // 200 ms breath
+        }
+        pcm_wav_48k(&samples)
+    };
+    let mut c = cache.lock().unwrap();
+    if c.len() > 96 {
+        c.clear();
+    }
+    c.insert(key, joined.clone());
+    Ok(joined)
+}
+
+/// 48 kHz mono 16-bit WAV from f32 samples.
+fn pcm_wav_48k(samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    wav
+}
+
 impl TtsQueue {
-    /// Speak into the LIVE mix AND monitor locally on the speaker,
-    /// so a manual test is audible even while Offline. Synthesize
-    /// to WAV (Windows SAPI via PowerShell System.Speech; Linux
-    /// espeak-ng/espeak when present; built-in fallback otherwise),
-    /// decode and queue into the TTS audio channel.
+    /// Speak into the LIVE mix AND monitor locally on the speaker.
+    /// Two-stage pipeline: the synth thread prefetches the next
+    /// sentence while the playback thread is still speaking the
+    /// current one, so replies do not gap. Voice is locked per
+    /// utterance at enqueue time; no local fallback voice exists.
     pub fn start(audio: crate::audio::SharedAudio) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        let (play_tx, play_rx) = std::sync::mpsc::channel::<(Vec<u8>, &'static str)>();
         let spoken = Arc::new(Mutex::new(0u64));
-        let status = Arc::new(Mutex::new("Suara Adi AI siap.".to_string()));
+        let status = Arc::new(Mutex::new("Suara Adi AI siap (Ardi, terkunci).".to_string()));
         let monitor = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let volume = Arc::new(Mutex::new(1.0f32));
         let voice = Arc::new(Mutex::new("ardi".to_string()));
+        let cache: VoiceCache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        // Playback thread (mix + speaker monitor, synchronous).
         {
             let spoken = spoken.clone();
-            let voice = voice.clone();
             let status = status.clone();
             let monitor = monitor.clone();
             let volume = volume.clone();
             std::thread::spawn(move || {
-                while let Ok(text) = rx.recv() {
-                    *status.lock().unwrap() = "Suara Adi AI: menyintesis...".into();
-                    let voice_choice = voice.lock().unwrap().clone();
-                    let (synth, voice_label) =
-                        match synthesize_edge_tts_wav(&text, &voice_choice) {
-                            Ok(wav) => (Ok(wav), if voice_choice == "gadis" { "Gadis (neural)" } else { "Ardi (neural)" }),
-                            Err(e) => {
-                                *status.lock().unwrap() =
-                                    format!("Suara neural gagal ({e}), pakai suara lokal...");
-                                (synthesize_tts_wav(&text), "lokal (cadangan)")
+                while let Ok((wav, label)) = play_rx.recv() {
+                    match crate::audio::parse_wav(&wav) {
+                        Ok(mut samples) => {
+                            let vol = volume.lock().unwrap().clamp(0.0, 1.5);
+                            for s in samples.iter_mut() {
+                                *s = (*s * vol).clamp(-1.0, 1.0);
                             }
-                        };
-                    match synth {
-                        Ok(wav) => match crate::audio::parse_wav(&wav) {
-                            Ok(mut samples) => {
-                                let vol = volume.lock().unwrap().clamp(0.0, 1.5);
-                                for s in samples.iter_mut() {
-                                    *s = (*s * vol).clamp(-1.0, 1.0);
-                                }
-                                crate::audio::push_tts_audio(&audio, &samples);
-                                *spoken.lock().unwrap() += 1;
-                                if monitor.load(std::sync::atomic::Ordering::Relaxed) {
-                                    match play_wav_local(&wav) {
-                                        Ok(()) => {
-                                            *status.lock().unwrap() =
-                                                format!("Suara Adi AI {voice_label}: terdengar di speaker + masuk mix LIVE.");
-                                        }
-                                        Err(e) => {
-                                            *status.lock().unwrap() = format!(
-                                                "Suara Adi AI masuk mix LIVE, tapi monitor speaker gagal: {e}"
-                                            );
-                                        }
+                            crate::audio::push_tts_audio(&audio, &samples);
+                            *spoken.lock().unwrap() += 1;
+                            if monitor.load(std::sync::atomic::Ordering::Relaxed) {
+                                match play_wav_local(&wav) {
+                                    Ok(()) => {
+                                        *status.lock().unwrap() = format!(
+                                            "Suara Adi AI {label} terkunci: terdengar di speaker + masuk mix LIVE."
+                                        );
                                     }
-                                } else {
-                                    *status.lock().unwrap() =
-                                        "Suara Adi AI: masuk mix LIVE (monitor speaker mati).".into();
+                                    Err(e) => {
+                                        *status.lock().unwrap() = format!(
+                                            "Suara Adi AI masuk mix LIVE, tapi monitor speaker gagal: {e}"
+                                        );
+                                    }
                                 }
-                            }
-                            Err(e) => {
+                            } else {
                                 *status.lock().unwrap() =
-                                    format!("Suara Adi AI gagal: WAV TTS tidak terbaca ({e}).");
+                                    "Suara Adi AI: masuk mix LIVE (monitor speaker mati).".into();
                             }
-                        },
+                        }
                         Err(e) => {
                             *status.lock().unwrap() =
-                                format!("Suara Adi AI gagal disintesis: {e}");
+                                format!("Suara Adi AI gagal: WAV tidak terbaca ({e}).");
+                        }
+                    }
+                }
+            });
+        }
+        // Synth thread (locked voice, retry, breaker, cache, prefetch
+        // happens naturally: it runs ahead of the playback thread).
+        {
+            let status = status.clone();
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let mut conn: Option<EdgeVoiceConn> = None;
+                let mut breaker = VoiceBreaker::default();
+                let mut prewarmed_for: Option<String> = None;
+                while let Ok((text, voice_choice)) = rx.recv() {
+                    // Prewarm common phrases once per locked voice, in
+                    // the background, sharing the cache.
+                    if prewarmed_for.as_deref() != Some(voice_choice.as_str()) {
+                        prewarmed_for = Some(voice_choice.clone());
+                        let cache_pw = cache.clone();
+                        let voice_pw = voice_choice.clone();
+                        std::thread::spawn(move || {
+                            let mut conn: Option<EdgeVoiceConn> = None;
+                            let mut breaker = VoiceBreaker::default();
+                            let quiet = Arc::new(Mutex::new(String::new()));
+                            for phrase in VOICE_PREWARM {
+                                let _ = synth_locked_voice(
+                                    phrase, &voice_pw, &mut conn, &mut breaker, &cache_pw, &quiet,
+                                );
+                            }
+                        });
+                    }
+                    *status.lock().unwrap() = format!(
+                        "Suara {} terkunci: menyintesis...",
+                        voice_label(&voice_choice)
+                    );
+                    match synth_locked_voice(
+                        &text, &voice_choice, &mut conn, &mut breaker, &cache, &status,
+                    ) {
+                        Ok(wav) => {
+                            let _ = play_tx.send((wav, voice_label(&voice_choice)));
+                        }
+                        Err(e) => {
+                            // No robot fallback: stay silent briefly,
+                            // say exactly why in the panel.
+                            if !status.lock().unwrap().contains("circuit breaker") {
+                                *status.lock().unwrap() = format!(
+                                    "Suara {} gagal total setelah retry ({e}). Adi AI diam sebentar, tidak pakai suara robot.",
+                                    voice_label(&voice_choice)
+                                );
+                            }
                         }
                     }
                 }
@@ -1700,9 +1868,12 @@ impl TtsQueue {
         Self { tx, spoken, status, monitor, volume, voice }
     }
     pub fn speak(&self, text: &str) {
-        let clean: String = text.chars().take(220).collect();
+        let clean: String = text.chars().take(420).collect();
         if !clean.trim().is_empty() {
-            let _ = self.tx.send(clean);
+            // Lock the voice NOW: queued sentences keep this voice
+            // even if the panel choice changes while they wait.
+            let voice = self.voice.lock().unwrap().clone();
+            let _ = self.tx.send((clean, voice));
         }
     }
     pub fn status(&self) -> String {
@@ -1778,125 +1949,14 @@ pub fn play_wav_local(wav: &[u8]) -> Result<(), String> {
     result
 }
 
-/// Built-in fallback voice: own formant synthesizer (no engine, no
-/// download, no license issue). Robotic but intelligible enough for
-/// alert read-aloud when Windows SAPI / espeak-ng is unavailable.
-/// Each character becomes a short voiced segment: vowels use their
-/// first two formants over a 110 Hz sawtooth-ish source, fricatives
-/// are filtered noise, stops are a burst, spaces pause.
-pub fn synthesize_tts_fallback_wav(text: &str) -> Vec<u8> {
-    const RATE: u32 = 22050;
-    let mut samples: Vec<f32> = Vec::new();
-    let mut noise_state: u32 = 0x1234_5678;
-    let mut noise = move || {
-        noise_state ^= noise_state << 13;
-        noise_state ^= noise_state >> 17;
-        noise_state ^= noise_state << 5;
-        (noise_state as f32 / u32::MAX as f32) * 2.0 - 1.0
-    };
-    let formants = |c: char| -> Option<(f32, f32)> {
-        Some(match c {
-            'a' => (730.0, 1090.0),
-            'e' => (530.0, 1840.0),
-            'i' => (270.0, 2290.0),
-            'o' => (570.0, 840.0),
-            'u' => (300.0, 870.0),
-            'y' => (235.0, 2100.0),
-            _ => return None,
-        })
-    };
-    for raw in text.chars().take(220) {
-        let c = raw.to_ascii_lowercase();
-        let (dur_ms, kind) = if c == ' ' {
-            (70, 0)
-        } else if formants(c).is_some() {
-            (95, 1)
-        } else if "szfvh".contains(c) {
-            (80, 2)
-        } else if "ptkbdg".contains(c) {
-            (55, 3)
-        } else if c.is_ascii_alphanumeric() {
-            (70, 1)
-        } else {
-            (40, 0)
-        };
-        let n = (RATE as usize * dur_ms) / 1000;
-        let (f1, f2) = formants(c).unwrap_or((500.0, 1500.0));
-        // crude pitch fall across the utterance segment
-        let f0 = 115.0;
-        let mut lp1 = 0.0f32;
-        let mut lp2 = 0.0f32;
-        for i in 0..n {
-            let t = i as f32 / RATE as f32;
-            let env = (i as f32 / n as f32 * std::f32::consts::PI).sin().max(0.0);
-            let v = match kind {
-                0 => 0.0,
-                2 => {
-                    let w = noise();
-                    lp1 += 0.35 * (w - lp1);
-                    (w - lp1) * 0.5
-                }
-                3 => {
-                    if i < n / 3 {
-                        noise() * 0.35
-                    } else {
-                        let src = (2.0 * std::f32::consts::PI * f0 * t).sin();
-                        src * 0.25
-                    }
-                }
-                _ => {
-                    // harmonic source shaped by two formant resonances
-                    let mut src = 0.0;
-                    for h in 1..=12 {
-                        let fh = f0 * h as f32;
-                        let g = (-((fh - f1) / 180.0).powi(2)).exp()
-                            + 0.7 * (-((fh - f2) / 260.0).powi(2)).exp()
-                            + 0.08;
-                        src += g / h as f32 * (2.0 * std::f32::consts::PI * fh * t).sin();
-                    }
-                    lp2 += 0.5 * (src - lp2);
-                    lp2 * 0.55
-                }
-            };
-            samples.push((v * env * 0.8).clamp(-0.95, 0.95));
-        }
-    }
-    if samples.is_empty() {
-        samples = vec![0.0; RATE as usize / 10];
-    }
-    // 16-bit mono WAV
-    let data_len = (samples.len() * 2) as u32;
-    let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());
-    wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
-        wav.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
-    }
-    wav
-}
-
-pub fn tts_available() -> bool {
-    true // SAPI/espeak when present, built-in fallback voice otherwise
-}
-
-
 // ================= Edge neural TTS (natural Indonesian) =================
 // Own Rust client for the publicly documented Edge Read Aloud
 // websocket protocol (same technique as the MIT teddytravolta
 // project's msedge-tts dependency). Free, no API key, but it is an
-// unofficial Microsoft service endpoint: it can change or refuse,
-// so the local TTS below is always the fallback and the UI status
-// says which voice actually spoke. Voices: id-ID-ArdiNeural (male)
+// unofficial Microsoft service endpoint: it can change or refuse.
+// There is NO local/robot fallback voice (removed 1.0.26 at the
+// maintainer's request): retry + circuit breaker, then silence
+// with a clear panel status. Voices: id-ID-ArdiNeural (male)
 // and id-ID-GadisNeural (female), natural Indonesian neural voices.
 
 pub const EDGE_VOICE_ARDI: &str = "id-ID-ArdiNeural";
@@ -2172,22 +2232,25 @@ pub fn mp3_to_wav(mp3: &[u8]) -> Result<Vec<u8>, String> {
 /// variation so repeats never sound identical.
 /// Returns (rate %, pitch %, volume %).
 pub fn ssml_prosody(text: &str) -> (i32, i32, i32) {
+    // Locked character (1.0.26): one voice, small prosody moves
+    // only. Sentence kind stays audible, but rate/pitch never jump
+    // far enough to sound like a different person.
     let lower = text.to_ascii_lowercase();
     let seed = text.bytes().fold(0i32, |a, b| a.wrapping_add(b as i32));
-    let vary = (seed.rem_euclid(5)) - 2; // -2..=+2
+    let vary = (seed.rem_euclid(3)) - 1; // -1..=+1, tiny
     let (rate, pitch, volume) =
         if lower.contains("makasih") && (lower.contains("gift") || lower.contains("hype") || lower.contains("donat")) {
-            (14, 16, 12) // gift thanks: semangat
+            (7, 5, 6) // gift thanks: semangat, tetap suara yang sama
         } else if lower.contains("selamat datang") || lower.starts_with("halo") || lower.contains("halo juga") {
-            (8, 10, 6) // greeting: ceria
+            (4, 4, 3) // greeting: ceria
         } else if lower.contains("bagikan") || lower.contains("follow") || lower.contains("tap-tap") {
-            (10, 12, 8) // social thanks: hangat
+            (5, 4, 4) // social thanks: hangat
         } else if lower.contains("sepi") || lower.contains("sambil nunggu") {
-            (-6, -2, -4) // idle: santai
+            (-3, -1, -2) // idle: santai
         } else if text.trim_end().ends_with('?') {
-            (2, 12, 2) // question: intonasi naik
+            (1, 5, 1) // question: intonasi naik dikit
         } else {
-            (4, 4, 2) // casual chat default, never flat 0/0/0
+            (2, 2, 1) // casual chat default
         };
     (rate + vary, pitch + vary, volume)
 }
@@ -2199,9 +2262,150 @@ pub fn ssml_body(text: &str) -> String {
     xml_escape(text)
 }
 
+// ---- Voice resilience (1.0.26): locked voice, retry, breaker ----
+
+/// Backoff before retry `attempt` (1-based): 0.4s, 1.2s, 3s plus a
+/// small deterministic jitter so parallel clients do not stampede.
+pub fn voice_backoff_ms(attempt: u32, seed: u64) -> u64 {
+    let base = match attempt {
+        0 | 1 => 400,
+        2 => 1200,
+        _ => 3000,
+    };
+    base + (seed.wrapping_mul(2654435761) >> 24) % 250
+}
+
+/// Circuit breaker for the neural endpoint: after repeated failures
+/// (or one 429/rate-limit refusal) stop hammering it for a while;
+/// the queue then falls back honestly instead of retrying forever.
+#[derive(Default)]
+pub struct VoiceBreaker {
+    pub consecutive_failures: u32,
+    pub open_until_ms: u64,
+}
+impl VoiceBreaker {
+    pub fn is_open(&self, now_ms: u64) -> bool {
+        now_ms < self.open_until_ms
+    }
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.open_until_ms = 0;
+    }
+    /// Returns true when this failure opened the breaker.
+    pub fn record_failure(&mut self, now_ms: u64, err: &str) -> bool {
+        self.consecutive_failures += 1;
+        let rate_limited = err.contains("429") || err.to_ascii_lowercase().contains("rate");
+        if rate_limited {
+            self.open_until_ms = now_ms + 45_000;
+            true
+        } else if self.consecutive_failures >= 3 {
+            self.open_until_ms = now_ms + 30_000;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn voice_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Split long text into sentence chunks the endpoint handles well,
+/// keeping punctuation (it carries the natural pauses).
+pub fn split_sentences(text: &str, max_chars: usize) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for part in text.split_inclusive(['.', '!', '?', '\n']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !cur.is_empty() && cur.chars().count() + part.chars().count() + 1 > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if part.chars().count() > max_chars {
+            // One very long sentence: hard-split on word bounds.
+            let mut piece = String::new();
+            for word in part.split_whitespace() {
+                if !piece.is_empty() && piece.chars().count() + word.chars().count() + 1 > max_chars {
+                    chunks.push(std::mem::take(&mut piece));
+                }
+                if !piece.is_empty() { piece.push(' '); }
+                piece.push_str(word);
+            }
+            if !piece.is_empty() { chunks.push(piece); }
+        } else {
+            if !cur.is_empty() { cur.push(' '); }
+            cur.push_str(part);
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.is_empty() && !text.trim().is_empty() {
+        chunks.push(text.trim().to_string());
+    }
+    chunks
+}
+
+/// Retry a synthesis call with backoff+jitter. `on_retry` reports
+/// (attempt, error) for the panel status. Pure over the closures so
+/// fail-then-succeed and 429 paths are unit-tested without network.
+pub fn synthesize_with_retry<F, S, R>(
+    attempts: u32,
+    seed: u64,
+    mut call: F,
+    mut sleep: S,
+    mut on_retry: R,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut() -> Result<Vec<u8>, String>,
+    S: FnMut(u64),
+    R: FnMut(u32, &str),
+{
+    let mut last_err = String::new();
+    for attempt in 1..=attempts.max(1) {
+        match call() {
+            Ok(wav) => return Ok(wav),
+            Err(e) => {
+                last_err = e;
+                if attempt < attempts {
+                    on_retry(attempt, &last_err);
+                    sleep(voice_backoff_ms(attempt, seed ^ attempt as u64));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Phrases pre-synthesized into the cache when the voice starts, so
+/// the opening/idle lines never wait on the network.
+pub const VOICE_PREWARM: &[&str] = &[
+    "Halo semuanya, selamat datang di LIVE! Aku Adi AI, nemenin kalian ngobrol hari ini.",
+    "Yang baru gabung, halo juga! Tulis di komentar kalian dari kota mana?",
+    "Sambil nunggu yang lain gabung, tap-tap layarnya ya biar LIVE-nya makin rame.",
+    "Makasih banyak buat gift-nya, kalian luar biasa!",
+];
+
+/// One reusable neural-voice websocket. Utterances reuse the same
+/// connection (no TLS+handshake per sentence); on any failure the
+/// caller drops it and the retry reconnects.
+pub struct EdgeVoiceConn {
+    io: rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+}
+
 pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>, String> {
+    EdgeVoiceConn::connect()?.synth(text, voice_choice)
+}
+
+impl EdgeVoiceConn {
+pub fn connect() -> Result<Self, String> {
     use std::io::{Read, Write};
-    let voice = edge_voice_name(voice_choice);
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2215,7 +2419,8 @@ pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>
     );
     let host = "api.msedgeservices.com";
     let tcp = edge_tcp_connect(host)?;
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(15))).ok();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(8))).ok();
+    tcp.set_write_timeout(Some(std::time::Duration::from_secs(8))).ok();
     tcp.set_nodelay(true).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -2260,11 +2465,22 @@ pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>
             head_text.lines().next().unwrap_or("?")
         ));
     }
+    Ok(Self { io })
+}
+
+pub fn synth(&mut self, text: &str, voice_choice: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let voice = edge_voice_name(voice_choice);
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let io = &mut self.io;
     let date = edge_date_string(unix);
     let config_msg = format!(
         "X-Timestamp:{date}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}"
     );
-    crate::platform::ws_write_frame(&mut io, 1, config_msg.as_bytes())?;
+    crate::platform::ws_write_frame(io, 1, config_msg.as_bytes())?;
     let (rate, pitch, volume) = ssml_prosody(text);
     let ssml = format!(
         "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='id-ID'><voice name='{voice}'><prosody pitch='{:+}Hz' rate='{rate:+}%' volume='{volume:+}%'>{}</prosody></voice></speak>",
@@ -2275,10 +2491,10 @@ pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>
         "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{date}Z\r\nPath:ssml\r\n\r\n{ssml}",
         edge_uuid()
     );
-    crate::platform::ws_write_frame(&mut io, 1, ssml_msg.as_bytes())?;
+    crate::platform::ws_write_frame(io, 1, ssml_msg.as_bytes())?;
     let mut audio: Vec<u8> = Vec::new();
     loop {
-        let Some((raw_opcode, payload)) = crate::platform::ws_read_frame(&mut io)? else {
+        let Some((raw_opcode, payload)) = crate::platform::ws_read_frame(io)? else {
             break;
         };
         let opcode = raw_opcode & 0x0f;
@@ -2309,7 +2525,7 @@ pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>
             }
             8 => break,
             9 => {
-                let _ = crate::platform::ws_write_frame(&mut io, 10, &payload);
+                let _ = crate::platform::ws_write_frame(io, 10, &payload);
             }
             0xFF => return Err("Edge TTS timeout menunggu audio".into()),
             _ => {}
@@ -2324,58 +2540,7 @@ pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>
     // Service sends MP3; decode to WAV for mix + speaker monitor.
     mp3_to_wav(&audio)
 }
-
-pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
-    let tmp = std::env::temp_dir().join(format!("adistudio-tts-{}.wav", std::process::id()));
-    #[cfg(windows)]
-    {
-        // Windows SAPI through the built-in System.Speech assembly.
-        // Text travels via a temp file, never interpolated into code.
-        let txt = std::env::temp_dir().join(format!("adistudio-tts-{}.txt", std::process::id()));
-        std::fs::write(&txt, text).map_err(|e| e.to_string())?;
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; \
-             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-             $s.SetOutputToWaveFile('{}'); \
-             $s.Speak([IO.File]::ReadAllText('{}')); $s.Dispose()",
-            tmp.display(),
-            txt.display()
-        );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .map_err(|e| format!("SAPI launch failed: {e}"))?;
-        let _ = std::fs::remove_file(&txt);
-        if !out.status.success() {
-            return Ok(synthesize_tts_fallback_wav(text));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let mut done = false;
-        for bin in ["espeak-ng", "espeak"] {
-            if let Ok(out) = std::process::Command::new(bin)
-                .args(["-w", &tmp.display().to_string(), text])
-                .output()
-            {
-                if out.status.success() {
-                    done = true;
-                    break;
-                }
-            }
-        }
-        if !done {
-            return Ok(synthesize_tts_fallback_wav(text));
-        }
-    }
-    // Missing/empty engine output must fall back, never go silent.
-    let wav = std::fs::read(&tmp).unwrap_or_default();
-    let _ = std::fs::remove_file(&tmp);
-    if wav.len() < 44 {
-        return Ok(synthesize_tts_fallback_wav(text));
-    }
-    Ok(wav)
-}
+} // impl EdgeVoiceConn
 
 // ================= Pin comment + viewer list + CSS presets =================
 
@@ -4068,18 +4233,73 @@ mod tests {
     }
 
     #[test]
-    fn tts_synth_or_honest_unavailable() {
-        // SAPI/espeak when present, built-in fallback voice otherwise:
-        // either way real audio with audible peak, never fake silence.
-        let wav = synthesize_tts_wav("AdiStudio test gift").unwrap();
-        let pcm = crate::audio::parse_wav(&wav).unwrap();
-        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.05, "tts peak {peak}");
-        assert!(tts_available());
-        let fb = synthesize_tts_fallback_wav("hello viewer wishes");
-        let pcm = crate::audio::parse_wav(&fb).unwrap();
-        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.05, "fallback peak {peak}");
+    fn voice_retry_fail_then_succeed_and_429_breaker() {
+        // Fail twice, succeed on the third: same locked voice call,
+        // backoff sleeps recorded, retries reported.
+        let mut calls = 0;
+        let mut sleeps: Vec<u64> = Vec::new();
+        let mut retries: Vec<u32> = Vec::new();
+        let wav = synthesize_with_retry(
+            3,
+            42,
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err("Edge TTS handshake gagal: reset".into())
+                } else {
+                    Ok(vec![1u8, 2, 3])
+                }
+            },
+            |ms| sleeps.push(ms),
+            |attempt, _| retries.push(attempt),
+        )
+        .unwrap();
+        assert_eq!(wav, vec![1, 2, 3]);
+        assert_eq!(calls, 3);
+        assert_eq!(retries, vec![1, 2]);
+        assert_eq!(sleeps.len(), 2);
+        assert!(sleeps[0] >= 400 && sleeps[0] < 650, "{sleeps:?}");
+        assert!(sleeps[1] >= 1200 && sleeps[1] < 1450, "{sleeps:?}");
+        // 429 opens the breaker immediately; success closes it.
+        let mut breaker = VoiceBreaker::default();
+        assert!(!breaker.is_open(1_000));
+        assert!(breaker.record_failure(1_000, "Edge TTS menolak koneksi: HTTP/1.1 429"));
+        assert!(breaker.is_open(2_000));
+        assert!(!breaker.is_open(1_000 + 46_000));
+        breaker.record_success();
+        assert!(!breaker.is_open(2_000));
+        // Three plain failures open it too, two do not.
+        let mut b2 = VoiceBreaker::default();
+        assert!(!b2.record_failure(0, "reset"));
+        assert!(!b2.record_failure(0, "reset"));
+        assert!(b2.record_failure(0, "reset"));
+        assert!(b2.is_open(1_000));
+        // Sentence splitting keeps punctuation, caps chunk size.
+        let chunks = split_sentences(
+            "Halo Rina, selamat datang! Lagi main apa? Makasih gift-nya ya.",
+            30,
+        );
+        assert!(chunks.len() >= 2, "{chunks:?}");
+        assert!(chunks.iter().all(|c| c.chars().count() <= 34), "{chunks:?}");
+        assert!(chunks[0].contains("Halo Rina"));
+        // Prosody stays in the locked-character band for every kind.
+        for text in [
+            "Halo Rina, selamat datang di LIVE!",
+            "Wah, makasih banyak buat gift mawar!",
+            "Sepi-sepi begini, sambil nunggu yang gabung.",
+            "Kalian dari kota mana?",
+            "Iya betul, itu memang seru banget.",
+        ] {
+            let (rate, pitch, volume) = ssml_prosody(text);
+            assert!((-4..=8).contains(&rate), "{text} rate {rate}");
+            assert!((-2..=6).contains(&pitch), "{text} pitch {pitch}");
+            assert!((-2..=6).contains(&volume), "{text} volume {volume}");
+        }
+        // One locked voice id for greeting/comment/gift/idle alike.
+        for _kind in ["greet", "comment", "gift", "idle"] {
+            assert_eq!(edge_voice_name("ardi"), EDGE_VOICE_ARDI);
+            assert_eq!(edge_voice_name("gadis"), EDGE_VOICE_GADIS);
+        }
     }
 
     #[test]

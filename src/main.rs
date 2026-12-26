@@ -9245,11 +9245,30 @@ fn cli_modes(args: &[String]) -> Option<i32> {
         src.h = 1.0;
         scene.sources.push(src);
         let mut images = compose::ImageCache::new();
+        // --head-frame=<png>: composite over a real browser frame of
+        // Ximena's own head page so screenshots show the true stage,
+        // never the native fallback mesh.
+        let mut capture_frames = std::collections::HashMap::new();
+        if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--head-frame=")) {
+            match image::open(p) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    capture_frames.insert(1u64, std::sync::Arc::new(compose::Frame {
+                        width: w, height: h, rgba: rgba.into_raw(),
+                    }));
+                }
+                Err(e) => {
+                    eprintln!("head-frame load failed: {e}");
+                    return Some(1);
+                }
+            }
+        }
         let n = 60;
         let t0 = Instant::now();
-        let mut frame = compose::render_scene(&scene, 720, 1280, &std::collections::HashMap::new(), &mut images, 6);
+        let mut frame = compose::render_scene(&scene, 720, 1280, &capture_frames, &mut images, 6);
         for _ in 1..n {
-            frame = compose::render_scene(&scene, 720, 1280, &std::collections::HashMap::new(), &mut images, 6);
+            frame = compose::render_scene(&scene, 720, 1280, &capture_frames, &mut images, 6);
         }
         let secs = t0.elapsed().as_secs_f64();
         println!(
@@ -9815,6 +9834,14 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod animation_tests {
     use super::ease_out;
+
+    #[test]
+    #[ignore = "needs a real clipboard (run under Xvfb/Windows)"]
+    fn clipboard_roundtrip_for_paste() {
+        let mut cb = arboard::Clipboard::new().expect("clipboard");
+        cb.set_text("AIza-test-paste-1234567890").expect("set");
+        assert_eq!(cb.get_text().expect("get"), "AIza-test-paste-1234567890");
+    }
 
     #[test]
     fn ease_out_bounds_and_monotonic() {

@@ -683,38 +683,100 @@ pub fn speak_duration(text: &str) -> Duration {
 }
 
 // ---- Gemini key storage (DPAPI on Windows via platform protect) ----
-fn key_path() -> Option<std::path::PathBuf> {
+// Unlimited keys, stored as one DPAPI-protected JSON array. The old
+// single-key file migrates into the list on first load.
+fn data_dir() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
         std::env::var("APPDATA")
             .ok()
-            .map(|a| std::path::PathBuf::from(a).join("AdiStudio/gemini-key.bin"))
+            .map(|a| std::path::PathBuf::from(a).join("AdiStudio"))
     }
     #[cfg(not(windows))]
     {
         std::env::var("HOME")
             .ok()
-            .map(|h| std::path::PathBuf::from(h).join(".local/share/AdiStudio/gemini-key.bin"))
+            .map(|h| std::path::PathBuf::from(h).join(".local/share/AdiStudio"))
     }
 }
-pub fn save_gemini_key(key: &str) -> Result<(), String> {
-    let path = key_path().ok_or("folder data tidak ditemukan")?;
+fn key_path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("gemini-key.bin"))
+}
+fn keys_path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("gemini-keys.bin"))
+}
+fn clean_keys(keys: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in keys {
+        let k = k.trim().to_string();
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+pub fn save_gemini_keys(keys: &[String]) -> Result<(), String> {
+    let path = keys_path().ok_or("folder data tidak ditemukan")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, crate::platform::protect_bytes(key.trim().as_bytes()))
-        .map_err(|e| e.to_string())
+    let json = serde_json::to_string(&clean_keys(keys.to_vec())).map_err(|e| e.to_string())?;
+    std::fs::write(&path, crate::platform::protect_bytes(json.as_bytes()))
+        .map_err(|e| e.to_string())?;
+    // The list supersedes the legacy single-key file.
+    if let Some(old) = key_path() {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
 }
-pub fn load_gemini_key() -> Option<String> {
+pub fn load_gemini_keys() -> Vec<String> {
+    if let Some(path) = keys_path() {
+        if let Ok(data) = std::fs::read(&path) {
+            let plain = crate::platform::unprotect_bytes(&data);
+            if let Ok(keys) = serde_json::from_slice::<Vec<String>>(&plain) {
+                return clean_keys(keys);
+            }
+        }
+    }
+    // Migrate the legacy single key into the list.
+    if let Some(key) = load_legacy_gemini_key() {
+        let keys = vec![key];
+        let _ = save_gemini_keys(&keys);
+        return keys;
+    }
+    Vec::new()
+}
+fn load_legacy_gemini_key() -> Option<String> {
     let data = std::fs::read(key_path()?).ok()?;
     let plain = crate::platform::unprotect_bytes(&data);
     let key = String::from_utf8(plain).ok()?.trim().to_string();
     (!key.is_empty()).then_some(key)
 }
-pub fn delete_gemini_key() {
-    if let Some(p) = key_path() {
-        let _ = std::fs::remove_file(p);
+pub fn add_gemini_key(key: &str) -> Result<usize, String> {
+    let mut keys = load_gemini_keys();
+    let key = key.trim().to_string();
+    if !keys.contains(&key) {
+        keys.push(key);
     }
+    save_gemini_keys(&keys)?;
+    Ok(keys.len())
+}
+pub fn remove_gemini_key(idx: usize) -> Result<usize, String> {
+    let mut keys = load_gemini_keys();
+    if idx < keys.len() {
+        keys.remove(idx);
+    }
+    save_gemini_keys(&keys)?;
+    Ok(keys.len())
+}
+pub fn save_gemini_key(key: &str) -> Result<(), String> {
+    add_gemini_key(key).map(|_| ())
+}
+pub fn load_gemini_key() -> Option<String> {
+    load_gemini_keys().into_iter().next()
+}
+pub fn delete_gemini_key() {
+    let _ = save_gemini_keys(&[]);
 }
 pub fn masked_key(key: &str) -> String {
     let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
@@ -740,7 +802,9 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
         Some(body.as_bytes()),
     )?;
     if resp.status != 200 {
-        return Err(format!("Gemini HTTP {}", resp.status));
+        // Status first so rotation can spot quota/limit (429) and
+        // key problems (400/403) without parsing prose.
+        return Err(format!("HTTP {} Gemini menolak permintaan", resp.status));
     }
     let v: serde_json::Value =
         serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
@@ -756,6 +820,63 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
     }
 }
 
+/// True when a Gemini failure means "this key is done for now":
+/// quota/limit (429), bad/revoked key (400/401/403), or a server
+/// hiccup worth trying the next key for (5xx / network).
+pub fn key_exhausted(err: &str) -> bool {
+    err.starts_with("HTTP 429")
+        || err.starts_with("HTTP 400")
+        || err.starts_with("HTTP 401")
+        || err.starts_with("HTTP 403")
+        || err.starts_with("HTTP 5")
+        || !err.starts_with("HTTP ")
+}
+
+/// Round-robin over the key list starting at `start`: each key is
+/// tried at most once; a limited/exhausted key hands over to the
+/// next one so the reply still happens. Returns (reply, key index
+/// that answered). Pure over the call closure so it is unit-tested
+/// without network.
+pub fn try_keys_rotating<F>(keys: &[String], start: usize, mut call: F) -> Result<(String, usize), String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    if keys.is_empty() {
+        return Err("tidak ada API key".into());
+    }
+    let mut last_err = String::new();
+    for step in 0..keys.len() {
+        let idx = (start + step) % keys.len();
+        match call(&keys[idx]) {
+            Ok(reply) => return Ok((reply, idx)),
+            Err(e) => {
+                let rotate = key_exhausted(&e);
+                last_err = e;
+                if !rotate {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+static KEY_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reply via the stored key list with round-robin rotation: the
+/// cursor advances past whichever key answered, and a key that hits
+/// its limit is skipped automatically for the next key in line.
+pub fn gemini_reply_rotating(prompt: &str) -> Result<String, String> {
+    let keys = load_gemini_keys();
+    if keys.is_empty() {
+        return Err("tidak ada API key".into());
+    }
+    let start = KEY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % keys.len();
+    let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply(key, prompt))?;
+    KEY_CURSOR.store(used + 1, std::sync::atomic::Ordering::Relaxed);
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -769,6 +890,30 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn key_rotation_skips_limited_and_wraps() {
+        let keys = vec!["k1".to_string(), "k2".to_string(), "k3".to_string()];
+        // k1 limited (429), k2 answers.
+        let (reply, used) = try_keys_rotating(&keys, 0, |k| {
+            if k == "k1" { Err("HTTP 429 Gemini menolak".into()) } else { Ok(format!("dari {k}")) }
+        }).unwrap();
+        assert_eq!((reply.as_str(), used), ("dari k2", 1));
+        // Round-robin start wraps around the end of the list.
+        let (_, used) = try_keys_rotating(&keys, 2, |k| {
+            if k == "k3" { Err("HTTP 403 Gemini menolak".into()) } else { Ok("ok".into()) }
+        }).unwrap();
+        assert_eq!(used, 0);
+        // All limited: error surfaces, every key tried once.
+        let mut tried = 0;
+        let err = try_keys_rotating(&keys, 0, |_| { tried += 1; Err("HTTP 429 x".into()) }).unwrap_err();
+        assert_eq!(tried, 3);
+        assert!(err.starts_with("HTTP 429"));
+        // Empty list is a clean error, not a panic.
+        assert!(try_keys_rotating(&[], 0, |_| Ok("x".into())).is_err());
+        // Key list cleaning: trim, drop empties and duplicates.
+        assert_eq!(clean_keys(vec![" a ".into(), "".into(), "a".into(), "b".into()]),
+                   vec!["a".to_string(), "b".to_string()]);
+    }
     fn ev(user: &str, text: &str, p: Priority) -> Event {
         Event::new(user, text, p)
     }
