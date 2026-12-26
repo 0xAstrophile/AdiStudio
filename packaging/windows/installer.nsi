@@ -4,7 +4,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiStudio"
-!define APP_VERSION "1.0.13"
+!define APP_VERSION "1.0.14"
 !define APP_EXE "AdiStudio.exe"
 !define APP_ICON "adistudio.ico"
 !ifndef APP_SOURCE_EXE
@@ -48,7 +48,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Indonesian"
 
-VIProductVersion "1.0.13.0"
+VIProductVersion "1.0.14.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "AdiStudio"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
@@ -67,12 +67,38 @@ Function .onInit
   ${EndUnless}
 FunctionEnd
 
+; Close every process running from the install folder (AdiStudio.exe,
+; AdiStudio-VstHost.exe, scrcpy\adb.exe, scrcpy\scrcpy.exe, ...) before
+; overwriting/deleting files. The adb server outlives AdiStudio and locks
+; scrcpy\AdbWinApi.dll, which used to abort updates with
+; "Error opening file for writing". Only processes whose executable is
+; inside $INSTDIR are touched; another app's adb/scrcpy is left alone.
+; Aborts (before any file is written) if a process refuses to close.
+!macro CloseAdiStudioProcesses un
+Function ${un}CloseAdiStudioProcesses
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "close-adistudio-processes.ps1"
+  retry_close:
+  ClearErrors
+  ExecWait 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\close-adistudio-processes.ps1" -InstallDir "$INSTDIR"' $0
+  IfErrors close_failed
+  StrCmp $0 "0" close_done
+  close_failed:
+  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "AdiStudio or one of its helpers (adb/scrcpy) is still running from $INSTDIR and its files cannot be replaced.$\r$\n$\r$\nClose AdiStudio completely, then click Retry. Click Cancel to stop without changing anything." IDRETRY retry_close
+  Abort
+  close_done:
+FunctionEnd
+!macroend
+!insertmacro CloseAdiStudioProcesses ""
+!insertmacro CloseAdiStudioProcesses "un."
+
 Section "AdiStudio" SecMain
   SectionIn RO
+  ; Close the previous copy and its helpers before writing any file
+  Call CloseAdiStudioProcesses
+  SetOverwrite on
   SetOutPath "$INSTDIR"
-  ; Close a previous copy if running
-  nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /F'
-  Sleep 300
   File "/oname=${APP_EXE}" "${APP_SOURCE_EXE}"
   File "${APP_VSTHOST_EXE}"
   File "${APP_VCAM_DLL}"
@@ -104,8 +130,7 @@ Section "Virtual Camera (Windows 11)" SecVCam
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /F'
-  Sleep 300
+  Call un.CloseAdiStudioProcesses
   Delete "$DESKTOP\AdiStudio.lnk"
   Delete "$SMPROGRAMS\AdiStudio\AdiStudio.lnk"
   Delete "$SMPROGRAMS\AdiStudio\Uninstall AdiStudio.lnk"

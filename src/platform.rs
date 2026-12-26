@@ -755,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn qr_error_code_7_is_rate_limited_not_fatal() {
+    fn qr_error_code_7_is_rate_limited() {
         // Proven 2026-12-26 first-poll response (server AND laptop).
         let json = serde_json::json!({
             "message": "error",
@@ -828,6 +828,39 @@ mod tests {
             ]
         );
         assert_eq!(QR_POLL_MS, 700);
+    }
+
+
+    #[test]
+    fn qr_gate_locks_hand_rolled_qr_behind_cooldown() {
+        // Regression 2026-12-26: user reached the hand-rolled QR
+        // panel and burned attempts into "Maximum number of
+        // attempts reached". After a rate-limit the gate must stay
+        // locked for the full cooldown, across app restarts (the
+        // deadline is persisted in the profile).
+        let now = 1_700_000_000;
+        assert_eq!(qr_gate(0, now), QrGate::Allowed);
+        assert_eq!(qr_gate(now, now), QrGate::Allowed);
+        let until = qr_cooldown_until(now, QR_RATE_LIMIT_COOLDOWN_SECS);
+        assert_eq!(
+            qr_gate(until, now),
+            QrGate::CoolingDown { remaining_secs: 600 }
+        );
+        assert_eq!(
+            qr_gate(until, now + 599),
+            QrGate::CoolingDown { remaining_secs: 1 }
+        );
+        assert_eq!(qr_gate(until, now + 600), QrGate::Allowed);
+        assert!(QR_RATE_LIMIT_COOLDOWN_SECS >= 600);
+        assert!(QR_RETRY_COOLDOWN_SECS >= 60);
+    }
+
+    #[test]
+    fn qr_without_csrf_is_never_shown() {
+        // passport_csrf_token not issued => phone confirm refused;
+        // showing/polling that QR only burns attempts.
+        assert_eq!(qr_start_decision(true), QrStartDecision::AbortNoCsrf);
+        assert_eq!(qr_start_decision(false), QrStartDecision::Show);
     }
 
     #[test]
@@ -1446,9 +1479,13 @@ pub enum QrStatus {
     Expired,
     Unknown,
     /// Platform rate-limit/risk refusal (error_code 7, proven
-    /// 2026-12-26): transient, polling must continue with the
-    /// platform description shown, never kill the login thread.
+    /// 2026-12-26, "Maximum number of attempts reached"). This is
+    /// an attempt cooldown: polling/scanning more only extends it,
+    /// so the login thread must STOP and lock QR behind a cooldown.
     RateLimited(String),
+    /// Local network/parse hiccup, not a platform refusal. Polling
+    /// may continue briefly within the single QR's lifetime.
+    Transient(String),
 }
 
 /// Parse check_qrconnect status. Platform values seen in open-source
@@ -1492,7 +1529,7 @@ pub fn parse_qrcode_response(json: &serde_json::Value) -> Result<(String, String
             .or_else(|| data["message"].as_str())
             .unwrap_or("respons tanpa qrcode");
         return Err(format!(
-            "Platform menolak membuat QR: {msg}. Coba Login Otomatis dari Browser di bawah."
+            "Platform menolak membuat QR: {msg}. Pakai cara utama: Login di Jendela TikTok."
         ));
     }
     Ok((token, qr_url))
@@ -1555,6 +1592,60 @@ pub fn qr_check_headers(session: &Session) -> Vec<(String, String)> {
 /// Reference poll cadence.
 pub const QR_POLL_MS: u64 = 700;
 
+/// Hand-rolled QR login is the legacy fallback, not the main path
+/// (main path: isolated TikTok login window + automatic session
+/// import). One QR per explicit user action: no auto-refresh, and
+/// a platform rate-limit locks it behind a long cooldown so the
+/// user is never invited to scan repeatedly into a refusal.
+pub const QR_RATE_LIMIT_COOLDOWN_SECS: u64 = 600;
+/// Short lockout after a QR expires / cannot be issued, so a new
+/// attempt is a deliberate action after a pause, not a reflex.
+pub const QR_RETRY_COOLDOWN_SECS: u64 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrGate {
+    Allowed,
+    CoolingDown { remaining_secs: u64 },
+}
+
+pub fn qr_gate(cooldown_until_unix: i64, now_unix: i64) -> QrGate {
+    if cooldown_until_unix > now_unix {
+        QrGate::CoolingDown {
+            remaining_secs: (cooldown_until_unix - now_unix) as u64,
+        }
+    } else {
+        QrGate::Allowed
+    }
+}
+
+pub fn qr_cooldown_until(now_unix: i64, cooldown_secs: u64) -> i64 {
+    now_unix + cooldown_secs as i64
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QrStartDecision {
+    Show,
+    /// Platform never issued passport_csrf_token: phone confirm is
+    /// refused (proven 2026-12-26), so do not even show/poll a QR.
+    AbortNoCsrf,
+}
+
+pub fn qr_start_decision(csrf_missing: bool) -> QrStartDecision {
+    if csrf_missing {
+        QrStartDecision::AbortNoCsrf
+    } else {
+        QrStartDecision::Show
+    }
+}
+
+
 /// Decisive QR diagnostic for status/Self-Test: cookie NAMES only
 /// (never values), whether passport_csrf_token was issued, hosts.
 /// error_code 7 with csrf=tidak means the platform never bound the
@@ -1581,7 +1672,7 @@ pub fn qr_login_start() -> Result<QrLogin, String> {
     let resp = https_request("POST", "www.tiktok.com", qr_get_qrcode_path(), &headers, Some(b""))?;
     absorb_set_cookies(&mut session, &resp);
     let json = resp.json().map_err(|e| {
-        format!("QR login tidak tersedia ({e}). Pakai Login Otomatis dari Browser di bawah.")
+        format!("QR login tidak tersedia ({e}). Pakai cara utama: Login di Jendela TikTok.")
     })?;
     let (token, qr_url) = parse_qrcode_response(&json)?;
     if !session.cookies.contains_key("ttwid") {
@@ -1630,15 +1721,15 @@ pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
     let resp = match https_request("GET", "web-va.tiktok.com", &path, &headers, None) {
         Ok(r) => r,
         Err(e) => {
-            // Transient network/platform error: keep polling (QR
-            // auto-refresh continues); only fail after 20 in a row.
+            // Transient network error: keep polling within this
+            // single QR's lifetime; fail after 20 in a row.
             qr.consecutive_errors += 1;
             if qr.consecutive_errors >= 20 {
                 return Err(format!(
                     "QR poll gagal terus ({e}). Pakai Login Otomatis dari Browser."
                 ));
             }
-            return Ok(QrPoll::Waiting(QrStatus::RateLimited(format!(
+            return Ok(QrPoll::Waiting(QrStatus::Transient(format!(
                 "Menunggu platform... ({e})"
             ))));
         }
@@ -1656,7 +1747,7 @@ pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
                     "QR poll gagal terus ({e}). Pakai Login Otomatis dari Browser."
                 ));
             }
-            return Ok(QrPoll::Waiting(QrStatus::RateLimited(
+            return Ok(QrPoll::Waiting(QrStatus::Transient(
                 "Menunggu platform...".into(),
             )));
         }
@@ -1675,9 +1766,9 @@ pub fn qr_login_poll(qr: &mut QrLogin) -> Result<QrPoll, String> {
             Ok(QrPoll::Confirmed(session))
         }
         QrStatus::Expired => Ok(QrPoll::Expired),
-        // error_code 7 rate-limit and any other transient unknown:
-        // keep waiting, QR auto-refresh continues. This was the
-        // "QR gagal mulu" failure mode (thread died on first poll).
+        // Unknown status: keep waiting within this QR's lifetime.
+        // error_code 7 (RateLimited) is returned as-is; the caller
+        // stops and cools down instead of polling through it.
         QrStatus::Unknown => Ok(QrPoll::Waiting(QrStatus::New)),
         status => Ok(QrPoll::Waiting(status)),
     }

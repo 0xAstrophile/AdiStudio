@@ -45,7 +45,8 @@ enum QrEvent {
     Qr(String),
     Status(String),
     Done(platform::Session),
-    Error(String),
+    /// Failure message + QR lockout seconds to persist.
+    Error(String, u64),
 }
 
 enum AutoEvent {
@@ -4586,98 +4587,119 @@ impl AdiStudio {
     }
 
     fn start_qr_thread(&mut self) {
+        // Legacy fallback only, gated: a persisted cooldown (set on
+        // platform rate-limit / expiry) blocks new attempts even
+        // after restarting the app.
+        if let platform::QrGate::CoolingDown { remaining_secs } =
+            platform::qr_gate(self.profile.qr_cooldown_until_unix, platform::now_unix())
+        {
+            self.qr_status = format!(
+                "QR panel dikunci {} menit {} detik lagi (cooldown percobaan platform). Pakai cara utama: Login di Jendela TikTok.",
+                remaining_secs / 60,
+                remaining_secs % 60
+            );
+            return;
+        }
         self.qr_cancel.store(true, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
         self.qr_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.qr_rx = Some(rx);
-        self.qr_status = "Membuat kode QR...".into();
+        self.qr_texture = None;
+        self.qr_status = "Membuat satu kode QR...".into();
         std::thread::spawn(move || {
-            // Auto-refresh: an expired QR is replaced without the
-            // user touching anything.
-            let mut rate_limited_polls: u32 = 0;
-            'outer: loop {
-                let mut qr = match platform::qr_login_start() {
-                    Ok(qr) => qr,
-                    Err(e) => {
-                        let _ = tx.send(QrEvent::Error(e));
-                        return;
-                    }
-                };
-                if tx.send(QrEvent::Qr(qr.qr_url.clone())).is_err() {
+            // ONE QR per explicit click. No auto-refresh: an expired
+            // or rate-limited QR stops here and locks behind a
+            // cooldown instead of inviting repeated scans into the
+            // platform's "Maximum number of attempts" refusal.
+            let mut qr = match platform::qr_login_start() {
+                Ok(qr) => qr,
+                Err(e) => {
+                    let _ = tx.send(QrEvent::Error(
+                        format!("{e} Pakai cara utama: Login di Jendela TikTok."),
+                        platform::QR_RETRY_COOLDOWN_SECS,
+                    ));
                     return;
                 }
-                let diag = platform::qr_diag(&qr);
-                if qr.csrf_missing {
-                    // Proven 2026-12-26: without passport_csrf_token
-                    // the phone confirm is refused ("Couldn't log
-                    // in"). Warn honestly; automatic login is main.
-                    let _ = tx.send(QrEvent::Status(
-                        format!("Peringatan: platform tidak memberi token QR untuk jaringan ini, konfirmasi di HP bisa ditolak. Cara utama: Login Otomatis dari Browser. [{diag}]"),
-                    ));
-                } else {
-                    let _ = tx.send(QrEvent::Status(
-                        format!("Menunggu scan... QR otomatis diperbarui kalau kedaluwarsa. [{diag}]"),
-                    ));
+            };
+            if platform::qr_start_decision(qr.csrf_missing)
+                == platform::QrStartDecision::AbortNoCsrf
+            {
+                // Proven 2026-12-26: without passport_csrf_token the
+                // phone confirm is refused. Do not show or poll a
+                // QR that cannot succeed; that only burns attempts.
+                let _ = tx.send(QrEvent::Error(
+                    format!(
+                        "Platform tidak memberi token QR untuk jaringan ini, jadi QR panel tidak ditampilkan (konfirmasi di HP pasti ditolak). Pakai cara utama: Login di Jendela TikTok. [{}]",
+                        platform::qr_diag(&qr)
+                    ),
+                    platform::QR_RETRY_COOLDOWN_SECS,
+                ));
+                return;
+            }
+            if tx.send(QrEvent::Qr(qr.qr_url.clone())).is_err() {
+                return;
+            }
+            let _ = tx.send(QrEvent::Status(format!(
+                "Scan sekali saja, lalu ketuk Konfirmasi di HP. QR ini tidak diperbarui otomatis. [{}]",
+                platform::qr_diag(&qr)
+            )));
+            let mut transient_shown = false;
+            let mut first_poll = true;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
                 }
-                let mut first_poll = true;
-                loop {
-                    if cancel.load(Ordering::SeqCst) {
+                if first_poll {
+                    first_poll = false;
+                } else {
+                    std::thread::sleep(Duration::from_millis(platform::QR_POLL_MS));
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match platform::qr_login_poll(&mut qr) {
+                    Ok(platform::QrPoll::Confirmed(session)) => {
+                        let _ = tx.send(QrEvent::Done(session));
                         return;
                     }
-                    // Reference polls immediately, then every 0.7s.
-                    if first_poll {
-                        first_poll = false;
-                    } else {
-                        std::thread::sleep(Duration::from_millis(platform::QR_POLL_MS));
-                    }
-                    if cancel.load(Ordering::SeqCst) {
+                    Ok(platform::QrPoll::Expired) => {
+                        let _ = tx.send(QrEvent::Error(
+                            "QR kedaluwarsa dan tidak dibuat ulang otomatis (supaya percobaanmu tidak dibatasi platform). Pakai cara utama: Login di Jendela TikTok.".into(),
+                            platform::QR_RETRY_COOLDOWN_SECS,
+                        ));
                         return;
                     }
-                    match platform::qr_login_poll(&mut qr) {
-                        Ok(platform::QrPoll::Confirmed(session)) => {
-                            let _ = tx.send(QrEvent::Done(session));
-                            return;
-                        }
-                        Ok(platform::QrPoll::Expired) => {
-                            let _ = tx.send(QrEvent::Status(
-                                "QR kedaluwarsa, membuat yang baru...".into(),
-                            ));
-                            continue 'outer;
-                        }
-                        Ok(platform::QrPoll::Waiting(platform::QrStatus::Scanned)) => {
-                            let _ = tx.send(QrEvent::Status(
-                                "Sudah discan! Sekarang ketuk Konfirmasi / Confirm di aplikasi TikTok HP kamu."
-                                    .into(),
-                            ));
-                        }
-                        Ok(platform::QrPoll::Waiting(platform::QrStatus::RateLimited(desc))) => {
-                            rate_limited_polls += 1;
-                            // error_code 7 persisting across polls is
-                            // an attempt cooldown/risk limit (today:
-                            // repeated scans server+laptop). Hammering
-                            // new QRs only extends it: back off hard
-                            // and stop after ~8 limited polls so the
-                            // user waits minutes, not seconds.
-                            if rate_limited_polls >= 8 {
-                                let _ = tx.send(QrEvent::Error(format!(
-                                    "QR dibatasi platform terus ({desc}). Ini cooldown percobaan: berhenti scan dulu beberapa menit, lalu coba sekali. Jalur utama tetap Login Otomatis dari Browser. [{}]",
-                                    platform::qr_diag(&qr)
-                                )));
-                                return;
-                            }
-                            let _ = tx.send(QrEvent::Status(format!(
-                                "Platform membatasi percobaan QR ({desc}), percobaan terbatas ke-{rate_limited_polls}. Menunggu lebih lama (cooldown); atau pakai Login Otomatis dari Browser. [{}]",
+                    Ok(platform::QrPoll::Waiting(platform::QrStatus::Scanned)) => {
+                        let _ = tx.send(QrEvent::Status(
+                            "Sudah discan! Sekarang ketuk Konfirmasi / Confirm di aplikasi TikTok HP kamu.".into(),
+                        ));
+                    }
+                    Ok(platform::QrPoll::Waiting(platform::QrStatus::RateLimited(desc))) => {
+                        // First rate-limit = stop. Polling/scanning
+                        // through it only extends the cooldown.
+                        let _ = tx.send(QrEvent::Error(
+                            format!(
+                                "Platform membatasi percobaan QR ({desc}). QR panel berhenti dan dikunci 10 menit — jangan scan lagi. Pakai cara utama: Login di Jendela TikTok. [{}]",
                                 platform::qr_diag(&qr)
-                            )));
-                            let backoff = (3500u64 << rate_limited_polls.min(3)).min(30_000);
-                            std::thread::sleep(Duration::from_millis(backoff));
+                            ),
+                            platform::QR_RATE_LIMIT_COOLDOWN_SECS,
+                        ));
+                        return;
+                    }
+                    Ok(platform::QrPoll::Waiting(platform::QrStatus::Transient(msg))) => {
+                        if !transient_shown {
+                            transient_shown = true;
+                            let _ = tx.send(QrEvent::Status(msg));
                         }
-                        Ok(platform::QrPoll::Waiting(_)) => {}
-                        Err(e) => {
-                            let _ = tx.send(QrEvent::Error(e));
-                            return;
-                        }
+                    }
+                    Ok(platform::QrPoll::Waiting(_)) => {}
+                    Err(e) => {
+                        let _ = tx.send(QrEvent::Error(
+                            format!("{e} Pakai cara utama: Login di Jendela TikTok."),
+                            platform::QR_RETRY_COOLDOWN_SECS,
+                        ));
+                        return;
                     }
                 }
             }
@@ -4810,9 +4832,17 @@ impl AdiStudio {
                         self.show_signin = false;
                         self.notice = Some(format!("Login sebagai @{name}"));
                     }
-                    QrEvent::Error(e) => {
+                    QrEvent::Error(e, cooldown_secs) => {
                         self.qr_status = e;
                         self.qr_rx = None;
+                        self.qr_texture = None;
+                        if cooldown_secs > 0 {
+                            self.profile.qr_cooldown_until_unix = platform::qr_cooldown_until(
+                                platform::now_unix(),
+                                cooldown_secs,
+                            );
+                            save_profile(&self.profile);
+                        }
                     }
                 }
             }
@@ -4865,46 +4895,64 @@ impl AdiStudio {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("Cara paling gampang: Login Otomatis dari Browser")
+                    egui::RichText::new("Cara utama (disarankan): Login di Jendela TikTok")
                         .strong()
+                        .size(15.0)
                         .color(TEXT),
                 );
                 ui.label(
                     egui::RichText::new(
-                        "Kalau kamu sudah login TikTok di Edge/Chrome/Brave/Firefox di PC ini, AdiStudio membaca sesi itu langsung dari profil browser kamu sendiri. Tidak ada yang dikirim ke mana pun selain TikTok, dan tidak ada cookie yang dicatat di log.",
+                        "1. Centang kotak persetujuan di bawah.\n2. Ketuk tombol besar \"Login di Jendela TikTok\".\n3. Jendela TikTok asli terbuka: scan QR di jendela itu pakai HP, atau login pakai password di sana.\n4. Selesai di jendela itu, AdiStudio otomatis mendeteksi akunmu. Tidak perlu tombol lain.",
                     )
-                    .size(11.5)
+                    .size(12.0)
                     .color(DIM),
                 );
                 ui.checkbox(
                     &mut self.auto_consent,
                     "Saya setuju AdiStudio membaca sesi TikTok dari browser saya sendiri di PC ini",
                 );
+                if !self.auto_consent {
+                    ui.label(
+                        egui::RichText::new("Centang dulu kotak di atas, tombol loginnya langsung aktif.")
+                            .size(11.5)
+                            .color(AMBER),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        self.auto_consent && self.auto_rx.is_none(),
+                        egui::Button::new(
+                            egui::RichText::new("Login di Jendela TikTok (QR/Password) + Otomatis")
+                                .strong()
+                                .size(14.0),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 38.0)),
+                    )
+                    .clicked()
+                {
+                    // Proven pattern: isolated login window (own
+                    // profile, real visible QR page), then poll
+                    // that profile + user browsers.
+                    match browser_login::open_login_window() {
+                        Ok(_) => {}
+                        Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
+                    }
+                    self.start_auto_import(true);
+                }
                 ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Sudah login TikTok di Edge/Chrome/Brave/Firefox?")
+                            .size(11.5)
+                            .color(DIM),
+                    );
                     if ui
                         .add_enabled(
                             self.auto_consent && self.auto_rx.is_none(),
-                            egui::Button::new("Login Otomatis dari Browser"),
+                            egui::Button::new("Ambil Sesi dari Browser Otomatis"),
                         )
                         .clicked()
                     {
                         self.start_auto_import(false);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.auto_consent && self.auto_rx.is_none(),
-                            egui::Button::new("Login di Jendela TikTok (QR/Password) + Otomatis"),
-                        )
-                        .clicked()
-                    {
-                        // Proven pattern: isolated login window
-                        // (own profile, real visible QR page), then
-                        // poll that profile + user browsers.
-                        match browser_login::open_login_window() {
-                            Ok(_) => {}
-                            Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
-                        }
-                        self.start_auto_import(true);
                     }
                     if self.auto_rx.is_some() && ui.button("Batal").clicked() {
                         self.auto_cancel.store(true, Ordering::SeqCst);
@@ -4944,31 +4992,69 @@ impl AdiStudio {
                 }
                 ui.add_space(10.0);
                 ui.separator();
-                ui.label(egui::RichText::new("Atau: QR login dari HP").strong().color(TEXT));
-                ui.label(
-                    egui::RichText::new(
-                        "1. Buka aplikasi TikTok di HP (sudah login akun kamu).\n2. Ketuk Profil (kanan bawah) > menu garis tiga (kanan atas) > Kode QR saya / My QR code.\n3. Ketuk ikon scan di pojok, arahkan ke QR di sini.\n4. Ketuk Konfirmasi di HP. Selesai, tidak perlu klik apa pun lagi di sini.",
-                    )
-                    .size(11.5)
-                    .color(DIM),
-                );
-                ui.horizontal(|ui| {
-                    if self.qr_rx.is_none() && ui.button("Tampilkan QR Login").clicked() {
-                        self.start_qr_thread();
+                egui::CollapsingHeader::new(
+                    "Cara lama: QR di panel AdiStudio (tidak disarankan)",
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Jujur: QR panel ini sering dibatasi platform (\"Maximum number of attempts reached\") dan konfirmasi di HP bisa ditolak. Cara utama di atas jauh lebih bisa diandalkan. Kalau tetap mau coba: satu QR saja, scan sekali, jangan diulang-ulang — kena batas = dikunci 10 menit.",
+                        )
+                        .size(11.5)
+                        .color(AMBER),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "1. Buka aplikasi TikTok di HP (sudah login akun kamu).\n2. Ketuk Profil (kanan bawah) > menu garis tiga (kanan atas) > Kode QR saya / My QR code.\n3. Ketuk ikon scan di pojok, arahkan ke QR di sini.\n4. Ketuk Konfirmasi di HP.",
+                        )
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                    let gate = platform::qr_gate(
+                        self.profile.qr_cooldown_until_unix,
+                        platform::now_unix(),
+                    );
+                    ui.horizontal(|ui| {
+                        match gate {
+                            platform::QrGate::Allowed => {
+                                if self.qr_rx.is_none()
+                                    && ui
+                                        .button("Saya paham, tampilkan QR sekali saja")
+                                        .clicked()
+                                {
+                                    self.start_qr_thread();
+                                }
+                            }
+                            platform::QrGate::CoolingDown { remaining_secs } => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(format!(
+                                        "QR dikunci, coba lagi dalam {}:{:02}",
+                                        remaining_secs / 60,
+                                        remaining_secs % 60
+                                    )),
+                                );
+                                ui.ctx()
+                                    .request_repaint_after(Duration::from_secs(1));
+                            }
+                        }
+                        if self.qr_rx.is_some() && ui.button("Berhenti").clicked() {
+                            self.qr_cancel.store(true, Ordering::SeqCst);
+                            self.qr_rx = None;
+                            self.qr_texture = None;
+                            self.qr_status = "Dibatalkan.".into();
+                        }
+                    });
+                    if let Some(tex) = &self.qr_texture {
+                        ui.image((tex.id(), egui::vec2(220.0, 220.0)));
                     }
-                    if self.qr_rx.is_some() && ui.button("Berhenti").clicked() {
-                        self.qr_cancel.store(true, Ordering::SeqCst);
-                        self.qr_rx = None;
-                        self.qr_texture = None;
-                        self.qr_status = "Dibatalkan.".into();
+                    if !self.qr_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.qr_status).size(11.5).color(DIM),
+                        );
                     }
                 });
-                if let Some(tex) = &self.qr_texture {
-                    ui.image((tex.id(), egui::vec2(220.0, 220.0)));
-                }
-                if !self.qr_status.is_empty() {
-                    ui.label(egui::RichText::new(&self.qr_status).size(11.5).color(DIM));
-                }
                 ui.add_space(10.0);
                 ui.separator();
                 ui.label(
@@ -6708,7 +6794,23 @@ impl AdiStudio {
                                         match update::download_verified_setup(&info) {
                                             Ok(path) => {
                                                 self.update_status = format!("{} {}. {}...", self.tr2("Verified", "Terverifikasi"), path.display(), self.tr2("Launching installer", "Menjalankan installer"));
-                                                let _ = std::process::Command::new(&path).spawn();
+                                                match std::process::Command::new(&path).spawn() {
+                                                    Ok(_) => {
+                                                        // Close ourselves so the
+                                                        // installer can replace
+                                                        // AdiStudio.exe and the
+                                                        // bundled scrcpy/adb files
+                                                        // without "Error opening
+                                                        // file for writing". The
+                                                        // installer also closes
+                                                        // any helper still running
+                                                        // from the install folder.
+                                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                                    }
+                                                    Err(e) => {
+                                                        self.update_status = format!("{}: {e}", self.tr2("Could not launch installer", "Gagal menjalankan installer"));
+                                                    }
+                                                }
                                             }
                                             Err(e) => self.update_status = e,
                                         }

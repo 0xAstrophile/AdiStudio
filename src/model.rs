@@ -631,6 +631,11 @@ pub struct Profile {
     pub skipped_update_version: String,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Hand-rolled QR login lockout (unix seconds, 0 = none). Set
+    /// when the platform rate-limits QR attempts so restarting the
+    /// app cannot immediately burn more attempts.
+    #[serde(default)]
+    pub qr_cooldown_until_unix: i64,
     /// system UI font family name ("" = AdiStudio default)
     #[serde(default)]
     pub ui_font_family: String,
@@ -747,6 +752,7 @@ impl Default for Profile {
             memory_guard_enabled: true,
             skipped_update_version: String::new(),
             auto_check_updates: true,
+            qr_cooldown_until_unix: 0,
             ui_font_family: String::new(),
             hotkeys: default_hotkeys(),
             auto_adapt_enabled: false,
