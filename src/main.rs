@@ -278,6 +278,8 @@ struct AdiStudio {
     update_status: String,
     update_info: Option<update::ReleaseInfo>,
     mem_snapshot: memguard::MemSnapshot,
+    guard_state: memguard::GuardState,
+    last_engine_warning: Option<String>,
     last_mem_check: Instant,
     undo_stack: Vec<Profile>,
     redo_stack: Vec<Profile>,
@@ -439,6 +441,8 @@ impl AdiStudio {
             update_status: String::new(),
             update_info: None,
             mem_snapshot: memguard::snapshot(),
+            guard_state: memguard::GuardState::new(),
+            last_engine_warning: None,
             last_mem_check: Instant::now(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -858,7 +862,7 @@ impl AdiStudio {
         // Memory Guard really lowers preview detail under RAM
         // pressure (output is never degraded).
         let guard_scale = if self.profile.memory_guard_enabled {
-            self.mem_snapshot.level().preview_scale()
+            self.guard_state.preview_scale()
         } else {
             1.0
         };
@@ -1423,7 +1427,7 @@ impl eframe::App for AdiStudio {
             st.streaming || st.recording
         } || self.live.state.lock().unwrap().connected;
         let guard_cap_ms = if self.profile.memory_guard_enabled {
-            match self.mem_snapshot.level() {
+            match self.guard_state.level() {
                 memguard::GuardLevel::Eco => 500,
                 memguard::GuardLevel::Reduced => 100,
                 memguard::GuardLevel::Normal => 0,
@@ -1441,7 +1445,22 @@ impl eframe::App for AdiStudio {
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
         if self.last_mem_check.elapsed() > Duration::from_secs(2) {
             self.mem_snapshot = memguard::snapshot();
+            // Hysteresis: worsening applies at once, recovery needs
+            // consecutive better snapshots (no preview flapping).
+            if self.profile.memory_guard_enabled {
+                self.guard_state.update(&self.mem_snapshot);
+            }
             self.last_mem_check = Instant::now();
+        }
+        // Surface engine warnings (e.g. multitrack on MP4) once each.
+        {
+            let warning = self.engine.stats.lock().unwrap().warning.clone();
+            if warning != self.last_engine_warning {
+                if let Some(w) = &warning {
+                    self.notice = Some(w.clone());
+                }
+                self.last_engine_warning = warning;
+            }
         }
         if self.profile.auto_adapt_enabled
             && self.last_adapt_check.elapsed() > Duration::from_secs(5)
@@ -1897,7 +1916,7 @@ impl eframe::App for AdiStudio {
                             self.show_settings = true;
                         }
                         if self.profile.memory_guard_enabled
-                            && self.mem_snapshot.level() != memguard::GuardLevel::Normal
+                            && self.guard_state.level() != memguard::GuardLevel::Normal
                         {
                             ui.label(
                                 egui::RichText::new(self.tr2(
@@ -7639,33 +7658,9 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Click Bind, then press the key combination. Esc cancels.", "Klik Atur tombol, lalu tekan kombinasi tombolnya. Esc membatalkan.")).size(11.5).color(DIM));
                         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                             for (action, _default) in extras::HOTKEY_ACTIONS {
-                                let action_label = match *action {
-                                    "toggle_stream" => self.tr2("Toggle stream", "Mulai/akhiri streaming"),
-                                    "toggle_record" => self.tr2("Toggle recording", "Mulai/akhiri rekaman"),
-                                    "toggle_replay_buffer" => self.tr2("Toggle replay buffer", "Aktif/nonaktif replay buffer"),
-                                    "save_replay_clip" => self.tr2("Save replay clip", "Simpan klip replay"),
-                                    "toggle_studio_mode" => self.tr2("Toggle studio mode", "Aktif/nonaktif mode studio"),
-                                    "studio_transition" => self.tr2("Studio transition", "Transisi studio"),
-                                    "toggle_eco_mode" => self.tr2("Toggle eco mode", "Aktif/nonaktif mode eco"),
-                                    "toggle_preview" => self.tr2("Toggle preview", "Tampilkan/sembunyikan pratinjau"),
-                                    "toggle_mute_mic" => self.tr2("Toggle mic mute", "Bisukan/aktifkan mikrofon"),
-                                    "toggle_mute_desktop" => self.tr2("Toggle desktop mute", "Bisukan/aktifkan audio desktop"),
-                                    "fill_source" => self.tr2("Fill source", "Sumber memenuhi layar"),
-                                    "toggle_source_visible" => self.tr2("Toggle source visibility", "Tampilkan/sembunyikan sumber"),
-                                    "toggle_source_lock" => self.tr2("Toggle source lock", "Kunci/buka kunci sumber"),
-                                    "duplicate_source" => self.tr2("Duplicate source", "Duplikat sumber"),
-                                    "remove_source" => self.tr2("Remove source", "Hapus sumber"),
-                                    "rename_scene" => self.tr2("Rename scene", "Ganti nama scene"),
-                                    "undo" => self.tr2("Undo", "Urungkan"),
-                                    "redo" => self.tr2("Redo", "Ulangi"),
-                                    "toggle_live_feed_popout_lock" => self.tr2("Toggle Live Feed pop-out lock", "Kunci/buka kunci pop-out Live Feed"),
-                                    "counter_increment" => self.tr2("Counter +1", "Penghitung +1"),
-                                    "counter_decrement" => self.tr2("Counter -1", "Penghitung -1"),
-                                    "counter_reset" => self.tr2("Counter reset", "Reset penghitung"),
-                                    "timer_toggle" => self.tr2("Timer start/stop", "Mulai/hentikan timer"),
-                                    "soundboard_stop_all" => self.tr2("Soundboard stop all", "Hentikan semua soundboard"),
-                                    other => other,
-                                };
+                                let action_label =
+                                    extras::hotkey_label(action, self.language_id)
+                                        .unwrap_or(action);
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(action_label).size(12.0).color(TEXT));
                                     let current = self.profile.hotkeys.get(*action).cloned().unwrap_or_default();
