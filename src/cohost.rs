@@ -431,13 +431,43 @@ impl Brain {
         Some(self.style_wrap(core, seed))
     }
     pub fn gemini_prompt(&self, ev: &Event) -> String {
+        let task = match ev.priority {
+            Priority::Gift => format!(
+                "Penonton {} baru memberi gift {}. Ucapkan terima kasih heboh dan sebut gift-nya.",
+                safe_name(&ev.user), ev.gift_name
+            ),
+            Priority::Social => format!(
+                "Penonton {} baru {}. Ucapkan terima kasih singkat.",
+                safe_name(&ev.user),
+                match ev.gift_name.as_str() {
+                    "like" => "tap-tap layar (like)",
+                    "share" => "membagikan LIVE ini",
+                    "follow" => "follow akun ini",
+                    _ => "hadir di LIVE",
+                }
+            ),
+            Priority::Idle if ev.text == "__opening__" => {
+                "Buka LIVE ini: sapa penonton, perkenalkan dirimu, ajak komentar dan tap-tap.".into()
+            }
+            Priority::Idle => {
+                "LIVE lagi sepi. Ngobrol santai satu topik ringan, ajak penonton komentar.".into()
+            }
+            Priority::NewViewer => format!(
+                "Penonton {} baru bergabung. Sapa dan sambut dia.",
+                safe_name(&ev.user)
+            ),
+            Priority::Comment => format!(
+                "Balas komentar penonton bernama {} : \"{}\", sebut namanya.",
+                safe_name(&ev.user),
+                ev.text.chars().take(200).collect::<String>()
+            ),
+        };
         format!(
-            "Kamu {} , AI co-host LIVE TikTok. Persona: {}. Topik LIVE: {}. Balas komentar penonton bernama {} : \"{}\" dalam bahasa Indonesia, 1-2 kalimat, sebut namanya, kasual. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
+            "Kamu {}, AI co-host LIVE TikTok. Persona: {}. Topik LIVE: {}. {} Bahasa Indonesia kasual, 1-2 kalimat. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
             self.name,
             self.persona.tone(),
             if self.topic.is_empty() { "umum" } else { &self.topic },
-            safe_name(&ev.user),
-            ev.text.chars().take(200).collect::<String>(),
+            task,
             self.banned
         )
     }
@@ -794,7 +824,9 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
     let resp = crate::platform::https_request(
         "POST",
         "generativelanguage.googleapis.com",
-        "/v1beta/models/gemini-2.0-flash:generateContent",
+        // "-latest" alias: pinned 2.0-flash was retired and every
+        // call 404'd, silently dropping Adi AI to template answers.
+        "/v1beta/models/gemini-flash-latest:generateContent",
         &[
             ("Content-Type".into(), "application/json".into()),
             ("x-goog-api-key".into(), key.to_string()),
@@ -803,8 +835,21 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
     )?;
     if resp.status != 200 {
         // Status first so rotation can spot quota/limit (429) and
-        // key problems (400/403) without parsing prose.
-        return Err(format!("HTTP {} Gemini menolak permintaan", resp.status));
+        // key problems (400/403); Google's own message follows so
+        // the panel can say exactly why in human words.
+        let detail = serde_json::from_slice::<serde_json::Value>(&resp.body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let human = match resp.status {
+            429 => "kuota/limit key habis",
+            400 => "key tidak valid atau permintaan ditolak",
+            401 | 403 => "key salah/dicabut atau API belum aktif",
+            404 => "model tidak ditemukan",
+            500..=599 => "server Gemini gangguan",
+            _ => "Gemini menolak permintaan",
+        };
+        return Err(format!("HTTP {} {human}: {}", resp.status, detail.chars().take(160).collect::<String>()));
     }
     let v: serde_json::Value =
         serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
@@ -866,7 +911,9 @@ static KEY_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// Reply via the stored key list with round-robin rotation: the
 /// cursor advances past whichever key answered, and a key that hits
 /// its limit is skipped automatically for the next key in line.
-pub fn gemini_reply_rotating(prompt: &str) -> Result<String, String> {
+/// (reply, masked key that answered, key number, total keys) so the
+/// panel can prove which key is actually in use, never the full key.
+pub fn gemini_reply_rotating(prompt: &str) -> Result<(String, String, usize, usize), String> {
     let keys = load_gemini_keys();
     if keys.is_empty() {
         return Err("tidak ada API key".into());
@@ -874,7 +921,12 @@ pub fn gemini_reply_rotating(prompt: &str) -> Result<String, String> {
     let start = KEY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % keys.len();
     let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply(key, prompt))?;
     KEY_CURSOR.store(used + 1, std::sync::atomic::Ordering::Relaxed);
-    Ok(reply)
+    Ok((reply, masked_key(&keys[used]), used + 1, keys.len()))
+}
+
+/// Prove one key is alive with a tiny real generateContent call.
+pub fn test_gemini_key(key: &str) -> Result<String, String> {
+    gemini_reply(key, "Balas satu kata saja: siap")
 }
 
 #[cfg(test)]

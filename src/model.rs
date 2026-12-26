@@ -758,6 +758,10 @@ pub struct Profile {
     pub cohost_approve: bool,
     #[serde(default)]
     pub cohost_muted: bool,
+    /// Template/local brain as fallback. Default OFF: with an API
+    /// key saved, Gemini is the only answering brain.
+    #[serde(default)]
+    pub cohost_template_fallback: bool,
     #[serde(default = "default_cohost_volume")]
     pub cohost_volume: f32,
     /// Wireframe head colour: orange (default) / blue / green / purple.
@@ -884,6 +888,7 @@ impl Default for Profile {
             cohost_cooldown_secs: default_cohost_cooldown(),
             cohost_approve: false,
             cohost_muted: false,
+            cohost_template_fallback: false,
             cohost_volume: 1.0,
             cohost_color: default_cohost_color(),
             cohost_style: default_cohost_style(),

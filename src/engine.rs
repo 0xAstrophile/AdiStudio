@@ -29,6 +29,10 @@ pub struct EngineStats {
     pub record_secs: u64,
     pub record_path: String,
     pub streaming: bool,
+    /// True between Start Streaming and RTMP publish/failure, with
+    /// a human stage label so the button never looks hung.
+    pub stream_connecting: bool,
+    pub stream_stage: String,
     pub stream_secs: u64,
     pub stream_bitrate_kbps: u32,
     pub dropped_frames: u64,
@@ -504,6 +508,11 @@ fn run_engine(
                     st.warning = None;
                 }
                 Ok(EngineCmd::StartStream { url, key, youtube }) => {
+                    {
+                        let mut st = stats.lock().unwrap();
+                        st.stream_connecting = true;
+                        st.stream_stage = "Menyiapkan encoder...".into();
+                    }
                     let profile = config.lock().unwrap().profile.clone();
                     ensure_output(&mut outputs, &profile, profile.orientation, &stats);
                     if profile.dual_output {
@@ -530,6 +539,8 @@ fn run_engine(
                         } else {
                             continue;
                         };
+                        stats.lock().unwrap().stream_stage =
+                            "Menghubungkan ke server LIVE...".into();
                         match rtmp::parse_url(&u, &k)
                             .and_then(|parsed| RtmpClient::connect(&parsed))
                         {
@@ -581,6 +592,8 @@ fn run_engine(
                     }
                     {
                         let mut st = stats.lock().unwrap();
+                        st.stream_connecting = false;
+                        st.stream_stage = String::new();
                         st.streaming = any_streaming;
                         st.dual_streaming = dual_streaming;
                         if any_streaming {

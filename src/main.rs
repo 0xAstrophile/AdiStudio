@@ -227,6 +227,7 @@ struct AdiStudio {
     show_signin: bool,
     show_prelive: bool,
     prelive_net_ok: bool,
+    prelive_net_rx: Option<mpsc::Receiver<bool>>,
     prelive_confirmed: bool,
     snap_guides: (Option<f32>, Option<f32>),
     show_manage_broadcast: bool,
@@ -352,7 +353,11 @@ struct AdiStudio {
     cohost_reader_stop: Arc<AtomicBool>,
     cohost_reader_last_try: Instant,
     cohost_reader_status: Arc<std::sync::Mutex<String>>,
-    cohost_gemini_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    cohost_gemini_rx: Option<mpsc::Receiver<Result<(String, String, usize, usize), String>>>,
+    cohost_brain_detail: String,
+    cohost_gemini_answers: u64,
+    cohost_learned: Vec<String>,
+    cohost_key_test_rx: Option<mpsc::Receiver<String>>,
     cohost_gemini_event: Option<cohost::Event>,
     cohost_last_speak: Instant,
     cohost_last_event: Instant,
@@ -428,6 +433,7 @@ impl AdiStudio {
             show_signin: false,
             show_prelive: false,
             prelive_net_ok: false,
+            prelive_net_rx: None,
             prelive_confirmed: false,
             snap_guides: (None, None),
             show_manage_broadcast: false,
@@ -546,6 +552,10 @@ impl AdiStudio {
             cohost_reader_last_try: Instant::now() - Duration::from_secs(60),
             cohost_reader_status: Arc::new(std::sync::Mutex::new(String::new())),
             cohost_gemini_rx: None,
+            cohost_brain_detail: String::new(),
+            cohost_gemini_answers: 0,
+            cohost_learned: Vec::new(),
+            cohost_key_test_rx: None,
             cohost_gemini_event: None,
             cohost_last_speak: Instant::now() - Duration::from_secs(60),
             cohost_last_event: Instant::now(),
@@ -1077,14 +1087,51 @@ impl AdiStudio {
                 self.cohost_gemini_rx = None;
                 if let Some(ev) = self.cohost_gemini_event.take() {
                     match result {
-                        Ok(reply) if !cohost::contains_bad(&reply, &self.profile.cohost_banned) => {
+                        Ok((reply, masked, n, total))
+                            if !cohost::contains_bad(&reply, &self.profile.cohost_banned) =>
+                        {
                             self.cohost_brain_label = "Gemini".into();
+                            self.cohost_gemini_answers += 1;
+                            if !self.cohost_learned.contains(&reply) {
+                                self.cohost_learned.push(reply.clone());
+                                if self.cohost_learned.len() > 40 {
+                                    self.cohost_learned.remove(0);
+                                }
+                            }
+                            self.cohost_brain_detail = format!(
+                                "Jawaban terakhir dari Gemini, key {n}/{total} ({masked}). Total {} jawaban Gemini sesi ini.",
+                                self.cohost_gemini_answers
+                            );
                             self.deliver_cohost_reply(ev, reply);
                         }
-                        _ => {
-                            self.cohost_brain_label = "Template (Gemini gagal/kuota)".into();
-                            if let Some(reply) = self.cohost_brain().reply(&ev) {
+                        Ok(_) => {
+                            self.cohost_brain_detail =
+                                "Jawaban Gemini kena kata terlarang, Adi AI diam (template mati).".into();
+                        }
+                        Err(e) => {
+                            // Local/template brain is OFF by default
+                            // when a key exists: never answer from
+                            // template silently. Only learned Gemini
+                            // phrases may repeat, clearly labelled,
+                            // unless she enabled template fallback.
+                            if self.profile.cohost_template_fallback {
+                                self.cohost_brain_label = "Template".into();
+                                self.cohost_brain_detail = format!(
+                                    "Semua key Gemini gagal ({e}); template cadangan yang kamu nyalakan menjawab."
+                                );
+                                if let Some(reply) = self.cohost_brain().reply(&ev) {
+                                    self.deliver_cohost_reply(ev, reply);
+                                }
+                            } else if let Some(reply) = self.cohost_learned.last().cloned() {
+                                self.cohost_brain_detail = format!(
+                                    "Semua key Gemini gagal ({e}); mengulang jawaban Gemini sebelumnya (ingatan), bukan template."
+                                );
                                 self.deliver_cohost_reply(ev, reply);
+                            } else {
+                                self.cohost_brain_detail = format!(
+                                    "Semua key Gemini gagal ({e}); Adi AI diam, template lokal mati."
+                                );
+                                self.cohost_status = self.cohost_brain_detail.clone();
                             }
                         }
                     }
@@ -1113,20 +1160,25 @@ impl AdiStudio {
         let Some(ev) = self.cohost_queue.pop() else {
             return;
         };
-        // Gemini only for real comments/gifts when a key exists.
-        if ev.priority >= cohost::Priority::Comment {
-            if let Some(key) = cohost::load_gemini_key() {
-                let prompt = self.cohost_brain().gemini_prompt(&ev);
-                let (tx, rx) = mpsc::channel();
-                self.cohost_gemini_rx = Some(rx);
-                self.cohost_gemini_event = Some(ev);
-                std::thread::spawn(move || {
-                    let _ = tx.send(cohost::gemini_reply(&key, &prompt));
-                });
-                return;
-            }
+        // Gemini for real comments/gifts, rotating over ALL saved
+        // keys (previously only the first key was ever tried, so a
+        // limited/dead first key silently meant template answers).
+        if !cohost::load_gemini_keys().is_empty() {
+            let prompt = self.cohost_brain().gemini_prompt(&ev);
+            let (tx, rx) = mpsc::channel();
+            self.cohost_gemini_rx = Some(rx);
+            self.cohost_gemini_event = Some(ev);
+            std::thread::spawn(move || {
+                let _ = tx.send(cohost::gemini_reply_rotating(&prompt));
+            });
+            return;
         }
         self.cohost_brain_label = "Template".into();
+        if ev.priority >= cohost::Priority::Comment {
+            // No key saved: template is the only brain, labelled.
+            self.cohost_brain_detail =
+                "Belum ada API key Gemini, jawaban dari template.".into();
+        }
         if let Some(reply) = self.cohost_brain().reply(&ev) {
             self.deliver_cohost_reply(ev, reply);
         }
@@ -1178,6 +1230,13 @@ impl AdiStudio {
                     ui.checkbox(&mut self.profile.cohost_muted, lbl_mute);
                     let lbl_appr = self.tr2("Approve first", "Setujui dulu");
                     ui.checkbox(&mut self.profile.cohost_approve, lbl_appr);
+                });
+                ui.horizontal(|ui| {
+                    let lbl_tpl = self.tr2(
+                        "Template fallback (off = Gemini only)",
+                        "Cadangan template (mati = Gemini saja)",
+                    );
+                    ui.checkbox(&mut self.profile.cohost_template_fallback, lbl_tpl);
                 });
                 ui.horizontal(|ui| {
                     ui.label(self.tr2("Display", "Tampilan"));
@@ -1452,34 +1511,62 @@ impl AdiStudio {
                     "Adi AI works without a key. With your own free key from Google AI Studio (aistudio.google.com/apikey) replies get smarter; free quota is limited per day, and Adi AI falls back to template automatically. Key is stored DPAPI-local, never shown in full or logged.",
                     "Adi AI jalan tanpa key. Dengan key gratis milikmu dari Google AI Studio (aistudio.google.com/apikey) jawaban lebih pintar; kuota gratis terbatas per hari, dan Adi AI otomatis balik ke template. Key disimpan DPAPI lokal, tidak pernah ditampilkan utuh/di-log.",
                 )).color(DIM).size(11.5));
-                if let Some(key) = cohost::load_gemini_key() {
+                if !self.cohost_brain_detail.is_empty() {
+                    ui.label(egui::RichText::new(&self.cohost_brain_detail).color(DIM).size(11.5));
+                }
+                if let Some(rx) = &self.cohost_key_test_rx {
+                    if let Ok(msg) = rx.try_recv() {
+                        self.cohost_status = msg;
+                        self.cohost_key_test_rx = None;
+                    }
+                }
+                let keys = cohost::load_gemini_keys();
+                if keys.is_empty() {
+                    ui.label(self.tr2("No key saved - template brain.", "Belum ada key - otak template."));
+                }
+                for (i, key) in keys.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Key: {}", cohost::masked_key(&key)));
+                        ui.label(format!("Key {}/{}: {}", i + 1, keys.len(), cohost::masked_key(key)));
                         if ui.button(self.tr2("Test key", "Tes key")).clicked() {
-                            self.cohost_status = match cohost::gemini_reply(&key, "Balas satu kata: siap") {
-                                Ok(_) => self.tr2("Gemini key works.", "Key Gemini berfungsi.").into(),
-                                Err(e) => format!("Gemini: {e}"),
-                            };
+                            let k = key.clone();
+                            let masked = cohost::masked_key(key);
+                            let (tx, rx) = mpsc::channel();
+                            self.cohost_key_test_rx = Some(rx);
+                            self.cohost_status = format!("Mengetes key {masked}...");
+                            std::thread::spawn(move || {
+                                let msg = match cohost::test_gemini_key(&k) {
+                                    Ok(r) => format!("Key {masked} HIDUP, Gemini menjawab: {r}"),
+                                    Err(e) => format!("Key {masked} GAGAL: {e}"),
+                                };
+                                let _ = tx.send(msg);
+                            });
                         }
-                        if ui.button(self.tr2("Delete key", "Hapus key")).clicked() {
-                            cohost::delete_gemini_key();
-                            self.cohost_brain_label = "Template".into();
+                        if ui.button(self.tr2("Delete", "Hapus")).clicked() {
+                            let _ = cohost::remove_gemini_key(i);
+                            if cohost::load_gemini_keys().is_empty() {
+                                self.cohost_brain_label = "Template".into();
+                            }
                         }
                     });
                 }
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.cohost_gemini_input).password(true).hint_text("AIza..."));
+                    ui.add(egui::TextEdit::singleline(&mut self.cohost_gemini_input).password(true)
+                        .hint_text("AIza... (boleh banyak, pisah koma/baris)"));
                     if ui.button(self.tr2("Save key", "Simpan key")).clicked() {
-                        let key = self.cohost_gemini_input.trim().to_string();
-                        if key.len() >= 20 {
-                            match cohost::save_gemini_key(&key) {
-                                Ok(()) => {
-                                    self.cohost_gemini_input.clear();
-                                    self.cohost_brain_label = "Gemini".into();
-                                    self.cohost_status = self.tr2("Gemini key saved locally.", "Key Gemini tersimpan lokal.").into();
-                                }
-                                Err(e) => self.cohost_status = e,
+                        let mut added = 0usize;
+                        for part in self.cohost_gemini_input.split(|c| c == ',' || c == '\n' || c == ' ') {
+                            let k = part.trim();
+                            if k.len() >= 20 && cohost::add_gemini_key(k).is_ok() {
+                                added += 1;
                             }
+                        }
+                        if added > 0 {
+                            self.cohost_gemini_input.clear();
+                            self.cohost_brain_label = "Gemini".into();
+                            self.cohost_status = format!(
+                                "{added} key tersimpan lokal. Total {} key, rotasi otomatis.",
+                                cohost::load_gemini_keys().len()
+                            );
                         } else {
                             self.cohost_status = self.tr2("Key looks too short.", "Key terlihat terlalu pendek.").into();
                         }
@@ -1571,8 +1658,15 @@ impl AdiStudio {
                 return;
             }
             if !self.prelive_confirmed {
-                self.prelive_net_ok =
-                    ui::prelive::net_reachable(&self.profile.rtmp_url);
+                // Async: the TCP/DNS check used to block the UI
+                // thread on the Start Streaming click.
+                self.prelive_net_ok = false;
+                let (tx, rx) = mpsc::channel();
+                self.prelive_net_rx = Some(rx);
+                let url = self.profile.rtmp_url.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(ui::prelive::net_reachable(&url));
+                });
                 self.show_prelive = true;
                 return;
             }
@@ -3765,7 +3859,13 @@ impl AdiStudio {
 
     fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
         dock_header(ui, self.tr("controls"));
-        let stream_label = if stats.streaming {
+        let stream_label = if stats.stream_connecting {
+            if stats.stream_stage.is_empty() {
+                self.tr2("Connecting...", "Menghubungkan...").into()
+            } else {
+                stats.stream_stage.clone()
+            }
+        } else if stats.streaming {
             format!(
                 "{} {}",
                 self.tr2("Stop Streaming", "Akhiri LIVE"),
@@ -4829,6 +4929,12 @@ impl AdiStudio {
             }
         }
         if self.show_prelive {
+            if let Some(rx) = &self.prelive_net_rx {
+                if let Ok(ok) = rx.try_recv() {
+                    self.prelive_net_ok = ok;
+                    self.prelive_net_rx = None;
+                }
+            }
             let (mic_running, mic_recent, mic_err) = {
                 let st = self.audio_state.lock().unwrap();
                 (

@@ -286,11 +286,14 @@ pub fn start_provider_cfg(
                 );
                 let cfg = crate::browser::BrowserConfig {
                     url,
-                    width: 540,
-                    height: 960,
+                    // Full portrait resolution: the stage zoom-crops
+                    // this frame ~1.39x, so capture at output size
+                    // to keep the head sharp.
+                    width: 720,
+                    height: 1280,
                     fps_cap: 30,
                     transparent: false,
-                    jpeg_quality: 85,
+                    jpeg_quality: 90,
                     live_eval: Some(crate::cohost::head_live_eval),
                     ..Default::default()
                 };

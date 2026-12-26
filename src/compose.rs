@@ -1471,27 +1471,37 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         0.0
     };
     if let Some(img) = frame {
-        blit(dst, img, (dx + sway, dy, dw, dh), src);
+        // Zoom-crop her page frame so the head dominates the portrait
+        // stage like the reference (head ~65% of width, crown ~13%
+        // from the top) instead of sitting small in a sea of black.
+        // Her page/file is untouched; only the captured frame is
+        // cropped. Crop window: x 16.6%..88.6%, y 22.4%..94.4%.
+        let mut zoomed = src.clone();
+        zoomed.crop_l = src.crop_l + 0.166 * (1.0 - src.crop_l - src.crop_r);
+        zoomed.crop_r = src.crop_r + 0.114 * (1.0 - src.crop_l - src.crop_r);
+        zoomed.crop_t = src.crop_t + 0.224 * (1.0 - src.crop_t - src.crop_b);
+        zoomed.crop_b = src.crop_b + 0.056 * (1.0 - src.crop_t - src.crop_b);
+        blit(dst, img, (dx + sway, dy, dw, dh), &zoomed);
     } else {
         fill_rect_px(dst, dx as i32, dy as i32, (dx + dw) as i32, (dy + dh) as i32,
                      [4, 5, 8, (255.0 * opacity) as u8]);
         let base = crate::cohost::head_color(&hud.color);
-        draw_wireframe_head(dst, dx + dw / 2.0 + sway, dy + dh * 0.42,
-                            (dw * 0.335).min(dh * 0.21), dh * 0.50, base,
+        draw_wireframe_head(dst, dx + dw * 0.455 + sway, dy + dh * 0.365,
+                            (dw * 0.36).min(dh * 0.205), dh * 0.47, base,
                             hud.level(), t_ms, opacity);
     }
     // ---- gift effects over the head ----
-    // Effect geometry follows the head actually on stage: Ximena's
-    // page frame (head centre ~46.6% height, half-width ~22% width,
-    // eyes ~42.2%) vs the bigger native fallback mesh. Using the
-    // fallback geometry over her head left the glasses/headset
-    // floating off her face and covering the gift menu labels.
+    // Effect geometry follows the head actually on stage. Her page
+    // frame is zoom-cropped above (crop x .166, y .224, size .72),
+    // so her head metrics (centre x .494, centre y .490, half-width
+    // .235, eyes .472, crown .318, mouth .578 in the raw frame)
+    // map through (v - crop_start) / 0.72.
     let (hx, hy, hr, eye_y, eye_dx, head_top, mouth_y) = if frame.is_some() {
-        (dx + dw * 0.494 + sway, dy + dh * 0.490, dw * 0.235,
-         dy + dh * 0.472, dw * 0.083, dy + dh * 0.318, dy + dh * 0.578)
+        (dx + dw * 0.456 + sway, dy + dh * 0.369, dw * 0.326,
+         dy + dh * 0.344, dw * 0.115, dy + dh * 0.131, dy + dh * 0.492)
     } else {
-        (dx + dw / 2.0 + sway, dy + dh * 0.42, dw * 0.30,
-         dy + dh * 0.39, dw * 0.115, dy + dh * 0.17, dy + dh * 0.535)
+        (dx + dw * 0.455 + sway, dy + dh * 0.365, dw * 0.33,
+         dy + dh * 0.335, dw * 0.115, dy + dh * 0.13, dy + dh * 0.49)
     };
     match effect {
         "rose" => {
@@ -1622,10 +1632,10 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
             ("plasma", "VOID PLASMA", "+ PETIR"),
             ("crown", "MAHKOTA 3D", "+ SEMUA!"),
         ];
-        let panel_w = dw * 0.252;
-        let panel_x = dx + dw - panel_w - dw * 0.018;
-        let row_h = dh * 0.056;
-        let panel_y = dy + dh * 0.272;
+        let panel_w = dw * 0.238;
+        let panel_x = dx + dw - panel_w - dw * 0.016;
+        let row_h = dh * 0.054;
+        let panel_y = dy + dh * 0.205;
         let panel_h = row_h * 5.0 + dh * 0.016;
         fill_rounded_rect(dst, (panel_x, panel_y, panel_w, panel_h), dw * 0.022, [8, 10, 16, 158]);
         let px = (dh * 0.0132).clamp(9.0, 17.0);
@@ -1656,14 +1666,16 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     }
     // ---- host name + speaking waveform under the head ----
     {
-        let title_px = (dh * 0.028).clamp(16.0, 38.0);
-        let ty = dy + dh * 0.678;
+        // Chin sits at ~59% after the zoom; title clears it with a
+        // real gap instead of touching the jaw.
+        let title_px = (dh * 0.033).clamp(18.0, 44.0);
+        let ty = dy + dh * 0.640;
         draw_text_center_px(dst, &hud.name.to_uppercase(), dx + dw / 2.0, ty, title_px, [245, 247, 250], opacity);
         let speaking = hud.speaking();
-        let wy = ty + dh * 0.030;
+        let wy = ty + dh * 0.033;
         // Thin rules either side of the SPEAKING label.
         let label = if speaking { "SPEAKING" } else { "ADI AI LIVE" };
-        let label_px = (dh * 0.0125).clamp(9.0, 16.0);
+        let label_px = (dh * 0.0140).clamp(10.0, 18.0);
         let lw = text_width_px(label_px, label);
         let rule_y = wy - label_px * 0.32;
         draw_line(dst, (dx + dw * 0.30, rule_y), (dx + dw / 2.0 - lw / 2.0 - dw * 0.02, rule_y), [255, 140, 60, 200], 2);
@@ -1671,13 +1683,13 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         draw_text_center_px(dst, label, dx + dw / 2.0, wy, label_px, [255, 150, 70], opacity);
         // Centred waveform, alive while speaking, flat when idle.
         let lvl = if speaking { hud.level().max(0.15) } else { 0.0 };
-        let bars = 36;
-        let wave_w = dw * 0.40;
-        let wave_y = wy + dh * 0.020;
+        let bars = 40;
+        let wave_w = dw * 0.46;
+        let wave_y = wy + dh * 0.024;
         for i in 0..bars {
             let x = dx + (dw - wave_w) / 2.0 + i as f32 * wave_w / bars as f32;
             let env = 1.0 - ((i as f32 / bars as f32) - 0.5).abs() * 1.1;
-            let h = (dh * 0.0035 + lvl * env.max(0.15) * dh * 0.016
+            let h = (dh * 0.0045 + lvl * env.max(0.15) * dh * 0.020
                      * (0.35 + 0.65 * ((i as f32 * 1.63 + t_ms / 85.0).sin().abs())));
             let a = if speaking { 255 } else { 90 };
             draw_line(dst, (x, wave_y - h / 2.0), (x, wave_y + h / 2.0), [255, 140, 60, a], 3);
@@ -1688,7 +1700,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     let chat_px = (dh * 0.0165).clamp(11.0, 21.0);
     let visible: Vec<&crate::cohost::ChatRow> = hud.recent_chat.iter().filter(|r| r.alpha() > 0.02).collect();
     for (i, row) in visible.iter().rev().take(4).collect::<Vec<_>>().iter().rev().enumerate() {
-        let y = dy + dh * 0.752 + i as f32 * row_h;
+        let y = dy + dh * 0.728 + i as f32 * row_h;
         let a = row.alpha() * opacity;
         let mut msg = row.text.clone();
         while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 { msg.pop(); }

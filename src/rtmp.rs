@@ -165,7 +165,13 @@ fn read_exact_timeout(io: &mut Transport, buf: &mut [u8], deadline: Instant) -> 
 impl RtmpClient {
     pub fn connect(url: &RtmpUrl) -> Result<Self, String> {
         let addr = format!("{}:{}", url.host, url.port);
-        let tcp = TcpStream::connect(&addr)
+        // Bounded connect: an unbounded TcpStream::connect could
+        // hang Start Streaming for the OS timeout (minutes).
+        let sock = std::net::ToSocketAddrs::to_socket_addrs(&addr.as_str())
+            .map_err(|e| format!("Could not resolve {}: {e}", url.host))?
+            .next()
+            .ok_or_else(|| format!("Could not resolve {}", url.host))?;
+        let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(5))
             .map_err(|e| format!("Could not connect to {}: {e}", url.host))?;
         tcp.set_nodelay(true).ok();
         tcp.set_read_timeout(Some(Duration::from_millis(500))).ok();

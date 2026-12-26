@@ -4,7 +4,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiStudio"
-!define APP_VERSION "1.0.26"
+!define APP_VERSION "1.0.27"
 !define APP_EXE "AdiStudio.exe"
 !define APP_ICON "adistudio.ico"
 !ifndef APP_SOURCE_EXE
