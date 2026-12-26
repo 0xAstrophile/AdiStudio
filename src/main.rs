@@ -832,6 +832,105 @@ impl AdiStudio {
             ),
             egui::StrokeKind::Inside,
         );
+        // Honest status overlay on capture-like sources: a black
+        // or waiting source explains itself on the canvas
+        // (2026-12-26: Game + Display Capture black, no status).
+        if interactive {
+            let scene = self.profile.scenes[scene_idx].clone();
+            for src in scene.sources.iter().filter(|s| s.visible) {
+                if !matches!(
+                    src.kind,
+                    SourceKind::DisplayCapture
+                        | SourceKind::WindowCapture
+                        | SourceKind::GameCapture
+                        | SourceKind::Camera
+                ) {
+                    continue;
+                }
+                let Some(state) = self.providers.state(src.id) else {
+                    continue;
+                };
+                let text = {
+                    let st = state.lock().unwrap();
+                    let black = st
+                        .frame
+                        .as_ref()
+                        .map(|f| capture::frame_is_black(f))
+                        .unwrap_or(false);
+                    capture::capture_status(
+                        src.kind,
+                        &src.device_id,
+                        st.error.as_deref(),
+                        st.status.as_deref(),
+                        st.frames_received,
+                        st.last_frame.map(|t| t.elapsed().as_secs_f32()),
+                        black,
+                    )
+                };
+                if let Some(text) = text {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(
+                            canvas_rect.min.x + src.x * canvas_rect.width(),
+                            canvas_rect.min.y + src.y * canvas_rect.height(),
+                        ),
+                        egui::vec2(
+                            src.w * canvas_rect.width(),
+                            src.h * canvas_rect.height(),
+                        ),
+                    );
+                    let box_rect = egui::Rect::from_center_size(
+                        r.center(),
+                        egui::vec2((r.width() * 0.86).min(560.0), 64.0),
+                    );
+                    painter.rect_filled(
+                        box_rect,
+                        8.0,
+                        egui::Color32::from_rgba_unmultiplied(10, 12, 18, 215),
+                    );
+                    painter.rect_stroke(
+                        box_rect,
+                        8.0,
+                        egui::Stroke::new(1.0, AMBER),
+                        egui::StrokeKind::Inside,
+                    );
+                    // simple word wrap ~64 chars/line
+                    let mut lines: Vec<String> = Vec::new();
+                    let mut cur = String::new();
+                    for word in text.split_whitespace() {
+                        if cur.len() + word.len() + 1 > 64 && !cur.is_empty() {
+                            lines.push(std::mem::take(&mut cur));
+                        }
+                        if !cur.is_empty() {
+                            cur.push(' ');
+                        }
+                        cur.push_str(word);
+                    }
+                    if !cur.is_empty() {
+                        lines.push(cur);
+                    }
+                    let title = format!("{} — {}", src.name, src.kind.label());
+                    painter.text(
+                        egui::pos2(box_rect.center().x, box_rect.min.y + 8.0),
+                        egui::Align2::CENTER_TOP,
+                        title,
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::WHITE,
+                    );
+                    for (i, line) in lines.iter().take(2).enumerate() {
+                        painter.text(
+                            egui::pos2(
+                                box_rect.center().x,
+                                box_rect.min.y + 28.0 + i as f32 * 15.0,
+                            ),
+                            egui::Align2::CENTER_TOP,
+                            line,
+                            egui::FontId::proportional(11.5),
+                            AMBER,
+                        );
+                    }
+                }
+            }
+        }
         if !interactive {
             return;
         }
@@ -1013,14 +1112,25 @@ impl AdiStudio {
     }
 
     fn mixer_channel(&mut self, ui: &mut egui::Ui, title: &str, is_mic: bool) {
-        let (peak_raw, device_name, error, running) = {
+        let (peak_raw, device_name, error, running, no_signal) = {
             let st = self.audio_state.lock().unwrap();
             let ch = if is_mic { &st.mic } else { &st.desktop };
+            let no_signal = ch.running
+                && ch.error.is_none()
+                && ch
+                    .started
+                    .map(|t| t.elapsed().as_secs() >= 4)
+                    .unwrap_or(false)
+                && ch
+                    .last_signal
+                    .map(|t| t.elapsed().as_secs() >= 4)
+                    .unwrap_or(true);
             (
                 ch.peak,
                 ch.device_name.clone(),
                 ch.error.clone(),
                 ch.running,
+                no_signal,
             )
         };
         let (gain, muted) = if is_mic {
@@ -1050,6 +1160,17 @@ impl AdiStudio {
             ui.label(egui::RichText::new(err).size(10.5).color(AMBER));
         } else if running && !device_name.is_empty() {
             ui.label(egui::RichText::new(device_name).size(10.5).color(DIM));
+        }
+        if no_signal {
+            ui.label(
+                egui::RichText::new(if is_mic {
+                    "Tidak ada sinyal mic. Cek: mic tidak mute, izin Windows Settings > Privacy & security > Microphone (izinkan aplikasi desktop), dan device terpilih di Settings > Audio."
+                } else {
+                    "Tidak ada sinyal desktop. Putar suara apa pun untuk tes; kalau tetap diam, cek device output Windows."
+                })
+                .size(10.5)
+                .color(AMBER),
+            );
         }
         self.vu_meter(ui, peak, muted);
         ui.horizontal(|ui| {
@@ -4902,7 +5023,7 @@ impl AdiStudio {
                 );
                 ui.label(
                     egui::RichText::new(
-                        "1. Centang kotak persetujuan di bawah.\n2. Ketuk tombol besar \"Login di Jendela TikTok\".\n3. Jendela TikTok asli terbuka: scan QR di jendela itu pakai HP, atau login pakai password di sana.\n4. Selesai di jendela itu, AdiStudio otomatis mendeteksi akunmu. Tidak perlu tombol lain.",
+                        "1. Centang kotak persetujuan di bawah.\n2. Ketuk tombol besar \"Login di Jendela TikTok\".\n3. Jendela TikTok asli terbuka: scan QR di jendela itu pakai HP, atau login pakai password di sana.\n4. Selesai login, biarkan jendelanya terbuka sebentar: AdiStudio mengambil sesinya otomatis dan jendelanya tertutup sendiri. Kalau status di bawah tidak berubah lebih dari 10 detik, tutup jendela TikTok-nya — sesi tetap diambil.",
                     )
                     .size(12.0)
                     .color(DIM),
@@ -4978,6 +5099,9 @@ impl AdiStudio {
                                 let name = session.username.clone();
                                 let _ = platform::save_session(&session);
                                 self.session = Some(session);
+                                // Session captured; close the
+                                // isolated login window for her.
+                                browser_login::close_login_window();
                                 self.show_signin = false;
                                 self.notice = Some(format!("Login sebagai @{name}"));
                             }
@@ -5739,7 +5863,16 @@ impl AdiStudio {
                             }
                             _ => capture::list_cameras(),
                         };
-                        ui.label(egui::RichText::new("Device").size(11.5).color(DIM));
+                        ui.label(
+                            egui::RichText::new(match src.kind {
+                                SourceKind::GameCapture => "Window game target",
+                                SourceKind::WindowCapture => "Window target",
+                                SourceKind::DisplayCapture => "Display target",
+                                _ => "Camera device",
+                            })
+                            .size(11.5)
+                            .color(DIM),
+                        );
                         if devices.is_empty() {
                             ui.label(egui::RichText::new("No device detected.").color(AMBER));
                         } else {
@@ -5765,19 +5898,42 @@ impl AdiStudio {
                             }
                         }
                         if let Some(state) = self.providers.state(src.id) {
-                            let st = state.lock().unwrap();
-                            if let Some(err) = &st.error {
-                                ui.label(egui::RichText::new(err).color(AMBER).size(11.5));
-                            } else if st.running {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Live - {}x{} - {:.0} FPS",
-                                        st.width, st.height, st.fps
-                                    ))
-                                    .color(GREEN)
-                                    .size(11.5),
-                                );
-                            }
+                            let (text, color) = {
+                                let st = state.lock().unwrap();
+                                let black = st
+                                    .frame
+                                    .as_ref()
+                                    .map(|f| capture::frame_is_black(f))
+                                    .unwrap_or(false);
+                                match capture::capture_status(
+                                    src.kind,
+                                    &src.device_id,
+                                    st.error.as_deref(),
+                                    st.status.as_deref(),
+                                    st.frames_received,
+                                    st.last_frame
+                                        .map(|t| t.elapsed().as_secs_f32()),
+                                    black,
+                                ) {
+                                    Some(t) => (t, AMBER),
+                                    None => (
+                                        format!(
+                                            "Live - {} - {}x{} - {:.0} FPS - {} frame diterima",
+                                            if st.method.is_empty() {
+                                                "capture"
+                                            } else {
+                                                &st.method
+                                            },
+                                            st.width,
+                                            st.height,
+                                            st.fps,
+                                            st.frames_received
+                                        ),
+                                        GREEN,
+                                    ),
+                                }
+                            };
+                            ui.label(egui::RichText::new(text).color(color).size(11.5));
                         }
                     }
 

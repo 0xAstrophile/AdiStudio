@@ -104,6 +104,15 @@ pub fn run_capture(
         }};
     }
     let control = if matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture) {
+        if device_id.trim().is_empty() {
+            let mut st = state.lock().unwrap();
+            st.error = Some(
+                "Belum ada window dipilih. Buka Properties source ini, pilih window game-nya."
+                    .into(),
+            );
+            st.running = false;
+            return;
+        }
         let windows = Window::enumerate().unwrap_or_default();
         let target = windows
             .into_iter()
@@ -112,7 +121,7 @@ pub fn run_capture(
             Some(w) => start!(w),
             None => {
                 let mut st = state.lock().unwrap();
-                st.error = Some(format!("Window not found: {device_id}"));
+                st.error = Some(format!("Window tidak ditemukan: {device_id}. Buka window-nya, lalu pilih ulang di Properties."));
                 st.running = false;
                 return;
             }
@@ -136,17 +145,28 @@ pub fn run_capture(
     let control = match control {
         Ok(c) => c,
         Err(e) => {
-            let mut st = state.lock().unwrap();
-            st.error = Some(format!("Capture failed to start: {e}"));
-            st.running = false;
-            return;
+            // WGC unavailable (old GPU/driver/Windows): fall
+            // back to GDI BitBlt instead of a black canvas.
+            return bitblt_fallback(
+                state,
+                stop,
+                kind,
+                device_id,
+                &format!("Windows Graphics Capture gagal start: {e}"),
+            );
         }
     };
     {
         let mut st = state.lock().unwrap();
         st.running = true;
         st.error = None;
+        st.method = "Windows Graphics Capture".into();
+        st.status = Some(
+            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize."
+                .into(),
+        );
     }
+    let started = std::time::Instant::now();
     let mut frames = 0u32;
     let mut last = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
@@ -161,6 +181,9 @@ pub fn run_capture(
                 }
                 frames += 1;
                 let mut st = state.lock().unwrap();
+                st.frames_received += 1;
+                st.last_frame = Some(std::time::Instant::now());
+                st.status = None;
                 st.frame = Some(Arc::new(Frame {
                     width: w,
                     height: h,
@@ -175,16 +198,234 @@ pub fn run_capture(
                     last = std::time::Instant::now();
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Explain a black/waiting source instead of
+                // silence: no frame ever, or frames stopped.
                 let mut st = state.lock().unwrap();
-                st.error = Some("Capture stopped".into());
+                if st.frames_received == 0
+                    && started.elapsed() >= std::time::Duration::from_millis(2500)
+                {
+                    // WGC started but never delivered a frame
+                    // (proven on a low-spec laptop 2026-12-26:
+                    // Display + Game Capture both black, no
+                    // error). Switch to BitBlt automatically.
+                    drop(st);
+                    let _ = control.stop();
+                    return bitblt_fallback(
+                        state,
+                        stop,
+                        kind,
+                        device_id,
+                        "Windows Graphics Capture tidak mengirim frame",
+                    );
+                } else if let Some(t) = st.last_frame {
+                    let age = t.elapsed().as_secs();
+                    if age >= 3 {
+                        st.status = Some(format!(
+                            "Tidak ada frame baru {age} detik. Window mungkin diminimize/ditutup, atau game exclusive fullscreen — coba borderless/windowed."
+                        ));
+                    }
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let zero = state.lock().unwrap().frames_received == 0;
+                if zero && !stop.load(Ordering::SeqCst) {
+                    let _ = control.stop();
+                    return bitblt_fallback(
+                        state,
+                        stop,
+                        kind,
+                        device_id,
+                        "Windows Graphics Capture berhenti tanpa frame",
+                    );
+                }
+                let mut st = state.lock().unwrap();
+                st.error = Some("Capture berhenti. Refresh Devices atau pilih ulang target di Properties.".into());
                 st.running = false;
                 break;
             }
         }
     }
     let _ = control.stop();
+    let mut st = state.lock().unwrap();
+    st.running = false;
+}
+
+/// GDI BitBlt fallback when Windows Graphics Capture fails or
+/// never delivers a frame (old GPU/driver). Display = virtual
+/// desktop; Window/Game = PrintWindow, else screen BitBlt of
+/// the window rect. ~30 fps, BGRA -> RGBA like the WGC path.
+fn bitblt_fallback(
+    state: SharedProvider,
+    stop: Arc<AtomicBool>,
+    kind: SourceKind,
+    device_id: &str,
+    reason: &str,
+) {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    {
+        let mut st = state.lock().unwrap();
+        st.method = format!("BitBlt fallback ({reason})");
+        st.running = true;
+        st.error = None;
+        st.status = Some(format!(
+            "{reason} — memakai BitBlt fallback. Menunggu frame…"
+        ));
+    }
+    // Find target window by exact title (Window/Game kinds).
+    let find_hwnd = |title: &str| -> Option<HWND> {
+        struct Ctx {
+            want: Vec<u16>,
+            found: Option<HWND>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let ctx = &mut *(lparam.0 as *mut Ctx);
+                let mut buf = [0u16; 512];
+                let n = GetWindowTextW(hwnd, &mut buf);
+                if n > 0 && buf[..n as usize] == ctx.want[..] {
+                    ctx.found = Some(hwnd);
+                    return windows::core::BOOL(0);
+                }
+                windows::core::BOOL(1)
+            }
+        }
+        let mut ctx = Ctx {
+            want: title.encode_utf16().collect(),
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        }
+        ctx.found
+    };
+
+    let mut frames = 0u32;
+    let mut last = std::time::Instant::now();
+    while !stop.load(Ordering::SeqCst) {
+        let tick = std::time::Instant::now();
+        let shot: Option<(u32, u32, Vec<u8>)> = unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                None
+            } else {
+                let (x, y, w, h, hwnd) =
+                    if matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture) {
+                        match find_hwnd(device_id) {
+                            Some(hwnd) => {
+                                let mut r = RECT::default();
+                                if GetWindowRect(hwnd, &mut r).is_ok() {
+                                    (
+                                        r.left,
+                                        r.top,
+                                        (r.right - r.left).max(0),
+                                        (r.bottom - r.top).max(0),
+                                        Some(hwnd),
+                                    )
+                                } else {
+                                    (0, 0, 0, 0, None)
+                                }
+                            }
+                            None => (0, 0, 0, 0, None),
+                        }
+                    } else {
+                        (
+                            GetSystemMetrics(SM_XVIRTUALSCREEN),
+                            GetSystemMetrics(SM_YVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                            None,
+                        )
+                    };
+                let result = if w <= 0 || h <= 0 {
+                    None
+                } else {
+                    let mem = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, w, h);
+                    let old = SelectObject(mem, bmp.into());
+                    let ok = match hwnd {
+                        Some(hwnd) => {
+                            PrintWindow(hwnd, mem, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
+                                .as_bool()
+                                || BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok()
+                        }
+                        None => BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY).is_ok(),
+                    };
+                    let result = if ok {
+                        let mut bmi = BITMAPINFO::default();
+                        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                        bmi.bmiHeader.biWidth = w;
+                        bmi.bmiHeader.biHeight = -h; // top-down
+                        bmi.bmiHeader.biPlanes = 1;
+                        bmi.bmiHeader.biBitCount = 32;
+                        bmi.bmiHeader.biCompression = BI_RGB.0;
+                        let mut bgra = vec![0u8; (w * h * 4) as usize];
+                        let lines = GetDIBits(
+                            mem,
+                            bmp,
+                            0,
+                            h as u32,
+                            Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
+                        if lines > 0 {
+                            Some((w as u32, h as u32, bgra))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(mem);
+                    result
+                };
+                ReleaseDC(None, screen);
+                result
+            }
+        };
+        match shot {
+            Some((w, h, bgra)) => {
+                let mut rgba = Vec::with_capacity(bgra.len());
+                for px in bgra.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                frames += 1;
+                let mut st = state.lock().unwrap();
+                st.frames_received += 1;
+                st.last_frame = Some(std::time::Instant::now());
+                st.status = None;
+                st.error = None;
+                st.frame = Some(Arc::new(Frame { width: w, height: h, rgba }));
+                st.width = w;
+                st.height = h;
+                if last.elapsed() >= std::time::Duration::from_secs(1) {
+                    st.fps = frames as f32 / last.elapsed().as_secs_f32();
+                    frames = 0;
+                    last = std::time::Instant::now();
+                }
+            }
+            None => {
+                let mut st = state.lock().unwrap();
+                if st.frames_received == 0 {
+                    st.status = Some(format!(
+                        "BitBlt fallback belum dapat frame ({reason}). Pastikan window target terbuka dan tidak diminimize."
+                    ));
+                }
+            }
+        }
+        let elapsed = tick.elapsed();
+        if elapsed < std::time::Duration::from_millis(33) {
+            std::thread::sleep(std::time::Duration::from_millis(33) - elapsed);
+        }
+    }
     let mut st = state.lock().unwrap();
     st.running = false;
 }
@@ -260,6 +501,8 @@ pub fn wasapi_loopback(state: SharedAudio, stop: Arc<AtomicBool>, app_pid: u32) 
         st.desktop.device_name = name;
         st.desktop.error = None;
         st.desktop.running = true;
+        st.desktop.started = Some(std::time::Instant::now());
+        st.desktop.last_signal = None;
     }
     let mut queue: VecDeque<u8> = VecDeque::new();
     while !stop.load(Ordering::SeqCst) {

@@ -791,7 +791,7 @@ fn start_screencast(cdp: &mut Cdp, cfg: &BrowserConfig, size: (u32, u32)) -> Res
 /// Minimal HTTP/1.1 GET against the local DevTools endpoint.
 /// Reads exactly one response (Content-Length or chunked) instead
 /// of waiting for connection close, which DevTools may not send.
-fn http_get(port: u16, path: &str) -> Result<String, String> {
+pub(crate) fn http_get(port: u16, path: &str) -> Result<String, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("DevTools HTTP connect failed: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -890,7 +890,7 @@ struct Ws {
 }
 
 impl Ws {
-    fn connect(ws_url: &str) -> Result<Self, String> {
+    pub(crate) fn connect(ws_url: &str) -> Result<Self, String> {
         // ws://127.0.0.1:PORT/path
         let rest = ws_url
             .strip_prefix("ws://")
@@ -1096,14 +1096,14 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-struct Cdp {
+pub(crate) struct Cdp {
     ws: Ws,
     next_id: u64,
     queued_events: Vec<serde_json::Value>,
 }
 
 impl Cdp {
-    fn connect(ws_url: &str) -> Result<Self, String> {
+    pub(crate) fn connect(ws_url: &str) -> Result<Self, String> {
         Ok(Self {
             ws: Ws::connect(ws_url)?,
             next_id: 1,
@@ -1120,7 +1120,7 @@ impl Cdp {
     }
 
     /// Send and wait for the response; events seen meanwhile queue up.
-    fn call(
+    pub(crate) fn call(
         &mut self,
         method: &str,
         params: serde_json::Value,

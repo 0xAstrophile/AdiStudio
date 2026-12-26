@@ -17,6 +17,15 @@ pub struct DeviceInfo {
 pub struct ProviderState {
     pub frame: Option<Arc<Frame>>,
     pub error: Option<String>,
+    /// Honest waiting/stale status for canvas + Properties, so a
+    /// black source never sits unexplained (2026-12-26: Game
+    /// Capture 1280x720 black, no status anywhere).
+    pub status: Option<String>,
+    pub frames_received: u64,
+    /// Active capture method for diagnostics ("Windows Graphics
+    /// Capture", "BitBlt fallback", ...).
+    pub method: String,
+    pub last_frame: Option<std::time::Instant>,
     pub running: bool,
     pub fps: f32,
     pub width: u32,
@@ -585,5 +594,124 @@ mod capture_card_tests {
         assert!(!is_capture_card("Integrated Webcam"));
         assert!(capture_card_audio_hint("Elgato HD60 X").is_some());
         assert!(capture_card_audio_hint("USB Camera").is_none());
+    }
+}
+
+/// True when a frame is (near-)uniform black: sampled, cheap.
+/// A live-but-black game capture (exclusive fullscreen, DRM,
+/// minimized window) must say so instead of looking broken.
+pub fn frame_is_black(frame: &Frame) -> bool {
+    if frame.rgba.len() < 4 {
+        return false;
+    }
+    let step = (frame.rgba.len() / 4 / 512).max(1) * 4;
+    let mut i = 0;
+    while i + 2 < frame.rgba.len() {
+        if frame.rgba[i] > 8 || frame.rgba[i + 1] > 8 || frame.rgba[i + 2] > 8 {
+            return false;
+        }
+        i += step;
+    }
+    true
+}
+
+/// Canvas/Properties status line for a capture-like source.
+/// None = live with real frames, nothing to explain.
+pub fn capture_status(
+    kind: SourceKind,
+    device_id: &str,
+    error: Option<&str>,
+    status: Option<&str>,
+    frames_received: u64,
+    last_frame_age_secs: Option<f32>,
+    black: bool,
+) -> Option<String> {
+    if let Some(e) = error {
+        return Some(e.to_string());
+    }
+    if matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture)
+        && device_id.trim().is_empty()
+    {
+        return Some(
+            "Belum ada window dipilih. Buka Properties source ini, pilih window game-nya."
+                .into(),
+        );
+    }
+    if frames_received == 0 {
+        return Some(status.map(|s| s.to_string()).unwrap_or_else(|| {
+            "Menunggu frame pertama… pastikan window target terbuka dan tidak diminimize."
+                .into()
+        }));
+    }
+    if let Some(age) = last_frame_age_secs {
+        if age > 3.0 {
+            return Some(format!(
+                "Tidak ada frame baru {age:.0} detik. Window mungkin diminimize/ditutup, atau game exclusive fullscreen — coba mode borderless/windowed."
+            ));
+        }
+    }
+    if black {
+        return Some(
+            "Frame diterima tapi hitam. Game exclusive fullscreen/DRM sering begitu — coba mode borderless/windowed, atau Display Capture."
+                .into(),
+        );
+    }
+    None
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn capture_status_explains_black_and_waiting() {
+        // No window chosen (template Gameplay source).
+        let s = capture_status(SourceKind::GameCapture, "", None, None, 0, None, false)
+            .unwrap();
+        assert!(s.contains("Belum ada window dipilih"));
+        // Window chosen, no frame yet.
+        let s = capture_status(
+            SourceKind::GameCapture, "Game", None, None, 0, None, false,
+        )
+        .unwrap();
+        assert!(s.contains("Menunggu frame"));
+        // Live black frame.
+        let s = capture_status(
+            SourceKind::GameCapture, "Game", None, None, 120, Some(0.1), true,
+        )
+        .unwrap();
+        assert!(s.contains("hitam"));
+        // Stale.
+        let s = capture_status(
+            SourceKind::GameCapture, "Game", None, None, 120, Some(9.0), false,
+        )
+        .unwrap();
+        assert!(s.contains("Tidak ada frame baru"));
+        // Healthy live: silent.
+        assert!(capture_status(
+            SourceKind::GameCapture, "Game", None, None, 120, Some(0.1), false
+        )
+        .is_none());
+        // Error wins.
+        assert_eq!(
+            capture_status(
+                SourceKind::GameCapture, "Game", Some("Window not found: Game"),
+                None, 0, None, false
+            )
+            .unwrap(),
+            "Window not found: Game"
+        );
+    }
+
+    #[test]
+    fn black_frame_detection() {
+        let black = Frame { width: 64, height: 64, rgba: vec![0; 64 * 64 * 4] };
+        assert!(frame_is_black(&black));
+        let mut lit = black.rgba.clone();
+        lit[100] = 200;
+        // sampled step may skip index 100; light a broad area
+        for i in (0..lit.len()).step_by(16) { lit[i] = 200; }
+        let lit = Frame { width: 64, height: 64, rgba: lit };
+        assert!(!frame_is_black(&lit));
     }
 }

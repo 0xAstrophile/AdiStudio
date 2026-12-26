@@ -205,6 +205,39 @@ pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, 
 /// while a profile error (locked DB, v20, DPAPI) is the real cause
 /// (2026-12-26: Brave logged in, AdiStudio waited forever).
 pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
+    // Isolated login window first, via CDP: Chromium holds its
+    // Cookies DB with no share-read, so file reads fail with
+    // os error 32 while the window is open (proven 2026-12-26:
+    // Ximena logged in, import only happened after she closed
+    // the window herself). CDP reads the live cookie jar, so
+    // the session imports while the window is still open.
+    match isolated_cdp_probe() {
+        CdpProbe::Session(session) => {
+            return (
+                Some(("AdiStudio Login (jendela TikTok)".into(), session)),
+                vec!["AdiStudio Login (jendela TikTok): sesi TikTok ditemukan".into()],
+            );
+        }
+        CdpProbe::Waiting => {
+            // Window open, not logged in yet. Skip the isolated
+            // profile in the file scan (locked, would only add
+            // os error 32 noise) but still check user browsers.
+            let profiles: Vec<BrowserProfile> = detect_profiles()
+                .into_iter()
+                .filter(|p| p.browser != "AdiStudio Login")
+                .collect();
+            let (found, mut report) = scan_profiles(&profiles);
+            if found.is_none() {
+                report.insert(
+                    0,
+                    "Jendela TikTok terbuka, belum ada sesi. Selesaikan login di jendela itu — AdiStudio mengambil sesinya otomatis, tidak perlu menutup jendela."
+                        .into(),
+                );
+            }
+            return (found, report);
+        }
+        CdpProbe::NoWindow => {}
+    }
     scan_profiles(&detect_profiles())
 }
 
@@ -353,8 +386,9 @@ fn chromium_cookies(profile: &BrowserProfile) -> Result<HashMap<String, String>,
 }
 
 fn chromium_key(local_state: &Path) -> Result<Vec<u8>, String> {
-    let text = std::fs::read_to_string(local_state)
+    let bytes = read_shared(local_state)
         .map_err(|e| format!("Local State tidak terbaca: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Local State rusak: {e}"))?;
     let b64 = json["os_crypt"]["encrypted_key"]
@@ -465,18 +499,42 @@ impl Row {
 /// read without closing the browser.
 fn read_shared(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4)
-        opts.share_mode(0x7);
+    // Sharing is bidirectional on Windows: our share_mode lets
+    // others in, but Chromium opened Cookies without share-read,
+    // so the open itself is denied (os error 32) no matter what
+    // we pass. Retry briefly for transient checkpoint locks;
+    // a persistent lock is the caller's cue to use CDP (isolated
+    // window) or ask the user to close that browser.
+    let mut last_err = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4)
+            opts.share_mode(0x7);
+        }
+        match opts.open(path).and_then(|mut f| {
+            let mut data = Vec::new();
+            f.read_to_end(&mut data)?;
+            Ok(data)
+        }) {
+            Ok(data) => return Ok(data),
+            Err(e) => {
+                let transient = e.raw_os_error() == Some(32)
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !transient {
+                    break;
+                }
+            }
+        }
     }
-    let mut f = opts.open(path)?;
-    let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
-    Ok(data)
+    Err(last_err.unwrap())
 }
 
 fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
@@ -486,8 +544,13 @@ fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
     // live ONLY in the -wal sidecar until checkpoint. Reading just
     // the main file made a logged-in Brave look logged-out
     // (2026-12-26). Read and replay the WAL too.
-    let mut data = read_shared(db_path)
-        .map_err(|e| format!("database cookie browser tidak bisa dibaca: {e}"))?;
+    let mut data = read_shared(db_path).map_err(|e| {
+        if e.raw_os_error() == Some(32) {
+            "database cookie terkunci browser yang masih jalan — tutup browser itu lalu coba lagi (os error 32)".to_string()
+        } else {
+            format!("database cookie browser tidak bisa dibaca: {e}")
+        }
+    })?;
     let wal_alt = {
         let mut os = db_path.as_os_str().to_owned();
         os.push("-wal");
@@ -970,6 +1033,14 @@ pub fn login_window_args(profile_dir: &Path) -> Vec<String> {
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--disable-extensions".into(),
+        // Localhost-only DevTools on a random port, isolated
+        // profile only: lets AdiStudio read the session cookie
+        // from the live window (the Cookies file itself is
+        // locked no-share by Chromium) and close the window
+        // after import. Custom --user-data-dir keeps this
+        // allowed on Chrome/Edge >= 136.
+        "--remote-debugging-address=127.0.0.1".into(),
+        "--remote-debugging-port=0".into(),
         "--app=https://www.tiktok.com/login/qrcode".into(),
     ]
 }
@@ -978,6 +1049,14 @@ pub fn login_window_args(profile_dir: &Path) -> Vec<String> {
 pub fn open_login_window() -> Result<String, String> {
     let dir = login_profile_dir().ok_or("folder profil login tidak ditemukan")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("profil login tidak bisa dibuat: {e}"))?;
+    // Drop a stale DevToolsActivePort (previous window closed)
+    // so polling never chases a dead port; a live window's port
+    // file is left alone and reused.
+    if let Some(port) = devtools_port(&dir) {
+        if crate::browser::http_get(port, "/json/version").is_err() {
+            let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
+        }
+    }
     for exe in login_browser_candidates() {
         if exe.is_file() {
             let name = exe
@@ -994,6 +1073,135 @@ pub fn open_login_window() -> Result<String, String> {
     Err("Edge/Chrome/Brave tidak ditemukan untuk jendela login".into())
 }
 
+// ---------- isolated-window session via CDP ----------
+
+/// Result of probing the isolated login window over CDP.
+pub enum CdpProbe {
+    /// No login window reachable (never opened, closed, or a
+    /// stale DevToolsActivePort from a previous run).
+    NoWindow,
+    /// Window open and reachable, no TikTok session cookie yet.
+    Waiting,
+    /// Logged in: session cookies captured from the live window.
+    Session(Session),
+}
+
+fn devtools_port(profile_dir: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(profile_dir.join("DevToolsActivePort")).ok()?;
+    text.lines().next()?.trim().parse().ok()
+}
+
+/// Probe AdiStudio's own isolated login profile.
+pub fn isolated_cdp_probe() -> CdpProbe {
+    match login_profile_dir() {
+        Some(dir) => isolated_cdp_probe_in(&dir),
+        None => CdpProbe::NoWindow,
+    }
+}
+
+pub fn isolated_cdp_probe_in(profile_dir: &Path) -> CdpProbe {
+    let Some(port) = devtools_port(profile_dir) else {
+        return CdpProbe::NoWindow;
+    };
+    let Ok(body) = crate::browser::http_get(port, "/json/list") else {
+        return CdpProbe::NoWindow; // stale port file, window gone
+    };
+    let Ok(targets) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return CdpProbe::NoWindow;
+    };
+    let ws_url = targets
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                .find(|t| {
+                    t.get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|u| u.contains("tiktok.com"))
+                        .unwrap_or(false)
+                })
+                .or_else(|| {
+                    arr.iter()
+                        .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                })
+        })
+        .and_then(|t| t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
+    let Some(ws_url) = ws_url else {
+        return CdpProbe::Waiting;
+    };
+    let Ok(mut cdp) = crate::browser::Cdp::connect(&ws_url) else {
+        return CdpProbe::NoWindow;
+    };
+    // Storage.getCookies returns the whole jar incl. httpOnly;
+    // Network.getAllCookies is the older equivalent.
+    let result = cdp
+        .call("Storage.getCookies", serde_json::json!({}))
+        .or_else(|_| cdp.call("Network.getAllCookies", serde_json::json!({})));
+    let Ok(result) = result else {
+        return CdpProbe::Waiting;
+    };
+    match session_from_cdp_cookies(&result) {
+        Some(session) => CdpProbe::Session(session),
+        None => CdpProbe::Waiting,
+    }
+}
+
+/// Extract wanted TikTok cookies from a CDP getCookies result.
+/// Pure, fixture-tested; values never logged.
+pub fn session_from_cdp_cookies(result: &serde_json::Value) -> Option<Session> {
+    let mut cookies = HashMap::new();
+    for c in result.get("cookies")?.as_array()? {
+        let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+        let host = domain.trim_start_matches('.');
+        if !(host == "tiktok.com" || host.ends_with(".tiktok.com")) {
+            continue;
+        }
+        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let value = c.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        if wanted(name) && !value.is_empty() {
+            cookies.insert(name.to_string(), value.to_string());
+        }
+    }
+    if !cookies.contains_key("sessionid") {
+        if let Some(ss) = cookies.get("sessionid_ss").cloned() {
+            cookies.insert("sessionid".into(), ss);
+        }
+    }
+    let session = Session {
+        cookies,
+        ..Default::default()
+    };
+    session.is_logged_in().then_some(session)
+}
+
+/// Close the isolated login window politely via CDP
+/// Browser.close, after the user confirmed the imported
+/// account. Best-effort: the session is already captured.
+pub fn close_login_window() {
+    let Some(dir) = login_profile_dir() else {
+        return;
+    };
+    let Some(port) = devtools_port(&dir) else {
+        return;
+    };
+    let Ok(body) = crate::browser::http_get(port, "/json/version") else {
+        return;
+    };
+    let ws_url = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("webSocketDebuggerUrl")
+                .and_then(|u| u.as_str())
+                .map(|s| s.to_string())
+        });
+    if let Some(ws_url) = ws_url {
+        if let Ok(mut cdp) = crate::browser::Cdp::connect(&ws_url) {
+            let _ = cdp.call("Browser.close", serde_json::json!({}));
+        }
+    }
+}
+
 #[cfg(test)]
 mod login_window_tests {
     #[test]
@@ -1002,6 +1210,10 @@ mod login_window_tests {
         assert!(args[0].contains("--user-data-dir=") && args[0].contains("login-profile"));
         assert!(args.iter().any(|a| a == "--app=https://www.tiktok.com/login/qrcode"));
         assert!(!args.iter().any(|a| a.contains("headless")));
+        // CDP on localhost random port: session import from the
+        // live window, whose Cookies file is locked no-share.
+        assert!(args.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
     }
 }
 
@@ -1081,6 +1293,140 @@ mod isolated_profile_tests {
         assert!(c[2].starts_with("C:/Users/Ximena/AppData/Local"));
         assert!(c[3].ends_with("Google/Chrome/Application/chrome.exe"));
         assert!(c[6].ends_with("BraveSoftware/Brave-Browser/Application/brave.exe"));
+    }
+
+    #[test]
+    fn cdp_cookies_parse_tiktok_only() {
+        let result = serde_json::json!({"cookies": [
+            {"name": "sessionid", "value": "fixture-cdp-session", "domain": ".tiktok.com"},
+            {"name": "tt_csrf_token", "value": "fixture-cdp-csrf", "domain": "www.tiktok.com"},
+            {"name": "sessionid", "value": "evil", "domain": ".example.com"},
+            {"name": "unwanted", "value": "x", "domain": ".tiktok.com"}
+        ]});
+        let session = session_from_cdp_cookies(&result).expect("cdp session");
+        assert_eq!(
+            session.cookies.get("sessionid").map(|s| s.as_str()),
+            Some("fixture-cdp-session")
+        );
+        assert_eq!(session.cookies.len(), 2);
+        // No session cookie yet = still waiting, not an error.
+        let empty = serde_json::json!({"cookies": [
+            {"name": "ttwid", "value": "w", "domain": ".tiktok.com"}
+        ]});
+        assert!(session_from_cdp_cookies(&empty).is_none());
+    }
+
+    /// Mock DevTools endpoint: HTTP /json/list + one WebSocket
+    /// answering Storage.getCookies. Proves the whole CDP probe
+    /// path server-side without a real browser (2026-12-26:
+    /// file read of the live profile is os error 32).
+    #[test]
+    fn cdp_probe_imports_from_mock_devtools() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // HTTP /json/list
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = format!(
+                r#"[{{"type":"page","url":"https://www.tiktok.com/foryou","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#
+            );
+            let _ = s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+            drop(s);
+            // WebSocket upgrade + one masked request frame.
+            let (mut s, _) = listener.accept().unwrap();
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut chunk).unwrap();
+                data.extend_from_slice(&chunk[..n]);
+            }
+            let _ = s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            );
+            // Read one client frame (masked, len < 126 or 126-form).
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).unwrap();
+            let mut len = (hdr[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            s.read_exact(&mut mask).unwrap();
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            let req: serde_json::Value =
+                serde_json::from_slice(&payload).unwrap();
+            assert_eq!(req["method"], "Storage.getCookies");
+            let resp = serde_json::json!({
+                "id": req["id"],
+                "result": {"cookies": [
+                    {"name": "sessionid", "value": "fixture-mock-session", "domain": ".tiktok.com"},
+                    {"name": "ttwid", "value": "fixture-mock-ttwid", "domain": ".tiktok.com"}
+                ]}
+            })
+            .to_string();
+            let mut frame = vec![0x81u8];
+            if resp.len() < 126 {
+                frame.push(resp.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(resp.as_bytes());
+            let _ = s.write_all(&frame);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "adistudio-cdp-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("DevToolsActivePort"), format!("{port}\n/devtools/browser/x\n"))
+            .unwrap();
+        match isolated_cdp_probe_in(&dir) {
+            CdpProbe::Session(session) => {
+                assert_eq!(
+                    session.cookies.get("sessionid").map(|s| s.as_str()),
+                    Some("fixture-mock-session")
+                );
+            }
+            _ => panic!("mock CDP probe must import the session"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        server.join().unwrap();
+        // Stale port file / no window = NoWindow, never an error.
+        assert!(matches!(
+            isolated_cdp_probe_in(&dir),
+            CdpProbe::NoWindow
+        ));
+    }
+
+    /// Cookie DB held open by another handle still reads (the
+    /// shared-read fallback; on Windows Chromium's no-share open
+    /// is exactly why CDP above is the primary path).
+    #[cfg(not(windows))]
+    #[test]
+    fn cookie_rows_read_while_file_held_open() {
+        let profile = fixture_profile();
+        let db = profile.profile_dir.join("Network/Cookies");
+        let _held = std::fs::File::open(&db).unwrap();
+        let rows = read_cookie_rows(&db, "cookies").unwrap();
+        assert!(!rows.is_empty());
     }
 
     #[test]

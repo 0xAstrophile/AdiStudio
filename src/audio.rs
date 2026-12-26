@@ -16,6 +16,11 @@ pub struct Channel {
     pub device_name: String,
     pub error: Option<String>,
     pub running: bool,
+    /// Last time real signal (peak > -60 dB) arrived, so the
+    /// mixer can say "no signal" honestly instead of a dead
+    /// meter (2026-12-26: "microphone ga jalan", no clue why).
+    pub last_signal: Option<std::time::Instant>,
+    pub started: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -45,6 +50,9 @@ fn push_samples(ch: &mut Channel, stereo: &[f32]) {
         peak = peak.max(s.abs());
     }
     ch.peak = peak;
+    if peak > 0.001 {
+        ch.last_signal = Some(std::time::Instant::now());
+    }
     ch.ring.extend(stereo.iter().copied());
     // keep at most ~2 seconds
     let max = (SAMPLE_RATE as usize) * 2 * 2;
@@ -517,9 +525,21 @@ fn run_cpal_input(state: SharedAudio, stop: Arc<AtomicBool>, want: &str, is_mic:
         ch.device_name = name;
         ch.error = None;
         ch.running = true;
+        ch.started = Some(std::time::Instant::now());
+        ch.last_signal = None;
     }
     let resampler = Arc::new(Mutex::new(Resampler::new(rate)));
-    let err_fn = |e| eprintln!("audio stream error: {e}");
+    // Stream errors (privacy permission, device unplugged/busy)
+    // must reach the mixer UI, not just stderr.
+    let err_state = state.clone();
+    let err_fn = move |e| {
+        let mut st = err_state.lock().unwrap();
+        let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
+        ch.error = Some(format!(
+            "Audio stream error: {e}. Cek izin mikrofon Windows (Settings > Privacy & security > Microphone) dan device tidak dipakai aplikasi lain."
+        ));
+        ch.running = false;
+    };
     macro_rules! build {
         ($t:ty, $conv:expr) => {{
             let state = state.clone();

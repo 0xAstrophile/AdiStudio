@@ -107,6 +107,57 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
                 .join(", ")
         },
     ));
+    // Real capture probe: enumeration passing while every frame
+    // is black is exactly the 2026-12-26 laptop failure, so
+    // actually start Display Capture and wait for frames.
+    {
+        let provider = crate::capture::start_provider(
+            crate::model::SourceKind::DisplayCapture,
+            "0",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let (mut frames, mut method, mut error, mut black, mut dims) =
+            (0u64, String::new(), None, false, (0u32, 0u32));
+        loop {
+            {
+                let st = provider.state.lock().unwrap();
+                frames = st.frames_received;
+                method = st.method.clone();
+                error = st.error.clone().or_else(|| st.status.clone());
+                dims = (st.width, st.height);
+                black = st
+                    .frame
+                    .as_ref()
+                    .map(|f| crate::capture::frame_is_black(f))
+                    .unwrap_or(false);
+            }
+            if frames >= 5 || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        provider.stop();
+        out.push(check(
+            g,
+            "Display capture real frame probe",
+            if frames == 0 {
+                Status::Fail
+            } else if black {
+                Status::Warn
+            } else {
+                Status::Pass
+            },
+            format!(
+                "method={} frames={} size={}x{} black={} last={}",
+                if method.is_empty() { "?" } else { &method },
+                frames,
+                dims.0,
+                dims.1,
+                black,
+                error.unwrap_or_else(|| "-".into())
+            ),
+        ));
+    }
     let windows = crate::capture::list_windows();
     out.push(check(
         g,

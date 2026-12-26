@@ -4,7 +4,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiStudio"
-!define APP_VERSION "1.0.14"
+!define APP_VERSION "1.0.15"
 !define APP_EXE "AdiStudio.exe"
 !define APP_ICON "adistudio.ico"
 !ifndef APP_SOURCE_EXE
@@ -48,7 +48,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Indonesian"
 
-VIProductVersion "1.0.14.0"
+VIProductVersion "1.0.15.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "AdiStudio"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
