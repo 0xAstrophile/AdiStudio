@@ -44,21 +44,9 @@ pub struct WebRemote {
 }
 
 pub fn generate_token() -> String {
-    // session token from time+pid entropy (LAN control, not account auth)
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-        ^ (std::process::id() as u128) << 64;
-    let mut x = seed as u64 ^ (seed >> 64) as u64;
-    let mut out = String::new();
-    for _ in 0..16 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        out.push_str(&format!("{:x}", x & 0xf));
-    }
-    out
+    // Unguessable: the remote is reachable from the whole Wi-Fi and
+    // can start/stop the stream. UUIDv4 from the OS RNG.
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 const PAGE: &str = r#"<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -80,8 +68,8 @@ const q=new URLSearchParams(location.search);const tok=q.get('token')||'';
 async function act(a,extra){await fetch('/api/'+a+'?token='+tok+(extra||''),{method:'POST'});refresh()}
 async function refresh(){const r=await fetch('/api/state?token='+tok);const s=await r.json();
 document.getElementById('st').textContent=(s.streaming?'LIVE ':'Offline ')+(s.recording?'REC ':'')+'Viewers '+s.viewers;
-document.getElementById('sc').innerHTML=s.scenes.map((n,i)=>'<button class="'+(i==s.active?'on':'')+'" onclick="act(\'scene\',\'&i='+i+'\')">'+n+'</button>').join('');
-document.getElementById('pads').innerHTML=Array.from({length:12},(_,i)=>'<button onclick="act(\'pad\',\'&i='+i+'\')">Pad '+(i+1)+'</button>').join('');}
+var sc=document.getElementById('sc');sc.replaceChildren();s.scenes.forEach(function(n,i){var b=document.createElement('button');b.textContent=n;if(i==s.active)b.className='on';b.onclick=function(){act('scene','&i='+i)};sc.appendChild(b)});
+var pd=document.getElementById('pads');pd.replaceChildren();for(var i=0;i<12;i++){(function(i){var b=document.createElement('button');b.textContent='Pad '+(i+1);b.onclick=function(){act('pad','&i='+i)};pd.appendChild(b)})(i)}}
 refresh();setInterval(refresh,2000);
 </script></body></html>"#;
 

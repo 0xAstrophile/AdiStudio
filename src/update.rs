@@ -111,6 +111,11 @@ const K: [u32; 64] = [
 
 /// Incremental SHA-256 so a streamed installer is hashed while it is
 /// written, never held whole in memory.
+/// Minisign public key for release signatures (docs/SIGNING.md).
+/// Empty until the maintainer generates a keypair offline; while
+/// empty the updater verifies SHA256 only and says so.
+pub const UPDATE_PUBKEY: &str = "";
+
 pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],

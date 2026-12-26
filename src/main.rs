@@ -29,6 +29,7 @@ mod mux;
 mod platform;
 mod probe;
 mod rtmp;
+mod ui;
 mod update;
 mod vcam;
 mod webremote;
@@ -224,6 +225,10 @@ struct AdiStudio {
     session: Option<platform::Session>,
     live: platform::LiveFeed,
     show_signin: bool,
+    show_prelive: bool,
+    prelive_net_ok: bool,
+    prelive_confirmed: bool,
+    snap_guides: (Option<f32>, Option<f32>),
     show_manage_broadcast: bool,
     show_boost: bool,
     show_account: bool,
@@ -420,6 +425,10 @@ impl AdiStudio {
             session: if demo { None } else { platform::load_session() },
             live: platform::LiveFeed::new(),
             show_signin: false,
+            show_prelive: false,
+            prelive_net_ok: false,
+            prelive_confirmed: false,
+            snap_guides: (None, None),
             show_manage_broadcast: false,
             show_boost: false,
             show_account: false,
@@ -563,9 +572,36 @@ impl AdiStudio {
     fn tr2(&self, en: &'static str, id: &'static str) -> &'static str {
         if self.language_id { id } else { en }
     }
+    /// Human wording for audio error codes, in the UI language only
+    /// (never raw cpal/OS text, never mixed EN/ID).
+    fn human_audio_error(&self, code: &str, is_mic: bool) -> String {
+        match code {
+            "mic_not_found" => self.tr2("Mic not found", "Mic nggak ketemu").into(),
+            "mic_config_error" => self
+                .tr2("Mic cannot be opened", "Mic nggak bisa dibuka")
+                .into(),
+            "mic_stream_error" => self
+                .tr2(
+                    "Mic stopped - check Windows mic permission / another app using it",
+                    "Mic berhenti - cek izin mic Windows / dipakai aplikasi lain",
+                )
+                .into(),
+            "desktop_not_found" => self
+                .tr2("Desktop sound not found", "Suara komputer nggak ketemu")
+                .into(),
+            _ if is_mic => self.tr2("Mic problem", "Mic bermasalah").into(),
+            _ => self.tr2("Audio problem", "Audio bermasalah").into(),
+        }
+    }
     fn sync_providers(&mut self) {
-        fn collect(src: &Source, wanted: &mut Vec<(u64, capture::ProviderConfig)>) {
-            if src.kind.is_capture() {
+        fn collect(
+            src: &Source,
+            wanted: &mut Vec<(u64, capture::ProviderConfig)>,
+            cohost_head: bool,
+        ) {
+            // AiCohost browser stage only in head style; ring is
+            // native-drawn and must not burn a browser on the laptop.
+            if src.kind.is_capture() && (src.kind != SourceKind::AiCohost || cohost_head) {
                 wanted.push((
                     src.id,
                     capture::ProviderConfig {
@@ -579,13 +615,14 @@ impl AdiStudio {
                 ));
             }
             for child in &src.children {
-                collect(child, wanted);
+                collect(child, wanted, cohost_head);
             }
         }
         let mut wanted = Vec::new();
+        let cohost_head = self.profile.cohost_style != "ring";
         for scene in &self.profile.scenes {
             for src in &scene.sources {
-                collect(src, &mut wanted);
+                collect(src, &mut wanted, cohost_head);
             }
         }
         self.providers.sync_cfg(&wanted);
@@ -656,8 +693,8 @@ impl AdiStudio {
         if resized && head {
             self.notice = Some(
                 self.tr2(
-                    "AI host stage is full-screen now: the wireframe head is the show, you stay behind the screen.",
-                    "Panggung AI host sekarang full-screen: kepala wireframe yang tampil, kamu di balik layar saja.",
+                    "AI host stage is full-screen now: your ai-host-manusia.html head is the show, you stay behind the screen.",
+                    "Panggung AI host sekarang full-screen: kepala dari file ai-host-manusia.html kamu yang tampil, kamu di balik layar saja.",
                 )
                 .into(),
             );
@@ -679,6 +716,7 @@ impl AdiStudio {
             self.selected_source = Some(id);
         }
         self.cohost_sync_hud_meta();
+        self.sync_providers();
     }
     /// Push colour/style/recent-chat/reader state into the shared
     /// HUD state the compositor reads, preserving caption/speech.
@@ -1513,6 +1551,13 @@ impl AdiStudio {
                 }
                 return;
             }
+            if !self.prelive_confirmed {
+                self.prelive_net_ok =
+                    ui::prelive::net_reachable(&self.profile.rtmp_url);
+                self.show_prelive = true;
+                return;
+            }
+            self.prelive_confirmed = false;
             let youtube = if self.profile.youtube_enabled {
                 match extras::validate_youtube_key(&self.youtube_key) {
                     Ok(()) => Some((
@@ -1545,6 +1590,49 @@ impl AdiStudio {
             if self.profile.cohost_enabled {
                 self.cohost_reader_last_try = Instant::now() - Duration::from_secs(60);
                 self.cohost_start_reader();
+            }
+        }
+    }
+
+    fn remux_latest_mkv(&mut self) {
+        let dir = if self.profile.record_dir.trim().is_empty() {
+            ".".to_string()
+        } else {
+            self.profile.record_dir.clone()
+        };
+        let mut latest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.extension().map(|x| x.eq_ignore_ascii_case("mkv")).unwrap_or(false) {
+                    if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+                        if latest.as_ref().map(|(t, _)| m > *t).unwrap_or(true) {
+                            latest = Some((m, path));
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, mkv)) = latest else {
+            self.notice = Some(self.tr2("No MKV recording found in the record folder.", "Tidak ada rekaman MKV di folder rekaman.").into());
+            return;
+        };
+        let mp4 = mkv.with_extension("mp4");
+        match std::process::Command::new("ffmpeg")
+            .args(["-y", "-i"])
+            .arg(&mkv)
+            .args(["-c", "copy"])
+            .arg(&mp4)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                self.notice = Some(format!("{}: {}", self.tr2("Remuxed to", "Sudah diubah ke"), mp4.display()));
+            }
+            Ok(_) => {
+                self.notice = Some(self.tr2("Remux failed (ffmpeg error). MKV file is untouched.", "Remux gagal (error ffmpeg). File MKV tidak diubah.").into());
+            }
+            Err(_) => {
+                self.notice = Some(self.tr2("ffmpeg not found on PATH, so remux cannot run. Install ffmpeg or keep MKV.", "ffmpeg tidak ditemukan di PATH, remux tidak bisa jalan. Pasang ffmpeg atau tetap pakai MKV.").into());
             }
         }
     }
@@ -2055,6 +2143,7 @@ impl AdiStudio {
                 (response.interact_pointer_pos(), self.drag)
             {
                 let n = to_norm(pos);
+                let mut guides = (None, None);
                 if let Some(src) = self
                     .active_scene_mut()
                     .sources
@@ -2063,8 +2152,25 @@ impl AdiStudio {
                 {
                     match mode {
                         DragMode::Move => {
-                            src.x = (n.x - offset.x).clamp(-0.5, 1.0);
-                            src.y = (n.y - offset.y).clamp(-0.5, 1.0);
+                            let mut nx = (n.x - offset.x).clamp(-0.5, 1.0);
+                            let mut ny = (n.y - offset.y).clamp(-0.5, 1.0);
+                            // Snap to edges/centre with guide lines.
+                            let (mut gx, mut gy) = (None, None);
+                            for target in [0.0, 0.5 - src.w / 2.0, 1.0 - src.w] {
+                                if (nx - target).abs() < 0.012 {
+                                    gx = Some(target + src.w / 2.0);
+                                    nx = target;
+                                }
+                            }
+                            for target in [0.0, 0.5 - src.h / 2.0, 1.0 - src.h] {
+                                if (ny - target).abs() < 0.012 {
+                                    gy = Some(target + src.h / 2.0);
+                                    ny = target;
+                                }
+                            }
+                            guides = (gx, gy);
+                            src.x = nx;
+                            src.y = ny;
                         }
                         DragMode::Resize => {
                             src.w = (n.x - src.x).clamp(0.03, 2.0);
@@ -2072,10 +2178,12 @@ impl AdiStudio {
                         }
                     }
                 }
+                self.snap_guides = guides;
             }
         }
         if response.drag_stopped() {
             self.drag = None;
+            self.snap_guides = (None, None);
         }
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -2095,6 +2203,20 @@ impl AdiStudio {
                 }
                 self.selected_source = hit;
             }
+        }
+        if let Some(gx) = self.snap_guides.0 {
+            let x = canvas_rect.min.x + gx * canvas_rect.width();
+            painter.line_segment(
+                [egui::pos2(x, canvas_rect.min.y), egui::pos2(x, canvas_rect.max.y)],
+                egui::Stroke::new(1.0, BLUE_TEXT),
+            );
+        }
+        if let Some(gy) = self.snap_guides.1 {
+            let y = canvas_rect.min.y + gy * canvas_rect.height();
+            painter.line_segment(
+                [egui::pos2(canvas_rect.min.x, y), egui::pos2(canvas_rect.max.x, y)],
+                egui::Stroke::new(1.0, BLUE_TEXT),
+            );
         }
         // selection outline + handles + label
         if let Some(src) = self.selected().cloned() {
@@ -2228,7 +2350,21 @@ impl AdiStudio {
             });
         });
         if let Some(err) = error {
-            ui.label(egui::RichText::new(err).size(10.5).color(AMBER));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(self.human_audio_error(&err, is_mic))
+                        .size(11.5)
+                        .color(AMBER),
+                );
+                if is_mic
+                    && ui
+                        .small_button(self.tr2("Pick mic", "Pilih mic"))
+                        .clicked()
+                {
+                    self.settings_tab = SettingsTab::Audio;
+                    self.show_settings = true;
+                }
+            });
         } else if running && !device_name.is_empty() {
             ui.label(egui::RichText::new(device_name).size(10.5).color(DIM));
         }
@@ -2897,9 +3033,6 @@ impl eframe::App for AdiStudio {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(self.tr("settings")).clicked() {
-                            self.show_settings = true;
-                        }
                         if self.profile.memory_guard_enabled
                             && self.guard_state.level() != memguard::GuardLevel::Normal
                         {
@@ -2915,14 +3048,12 @@ impl eframe::App for AdiStudio {
                         }
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} {:.0} fps - CPU {:.1}% - RAM {:.0} MB",
+                                "{} {:.0} fps",
                                 self.tr2("Preview", "Pratinjau"),
-                                self.preview_fps,
-                                self.mem_snapshot.cpu_percent,
-                                self.mem_snapshot.process_rss_bytes as f64 / 1048576.0
+                                self.preview_fps
                             ))
                             .color(DIM)
-                            .size(11.5),
+                            .size(12.5),
                         )
                         .on_hover_text(self.tr2(
                             "Measured preview frame rate and AdiStudio CPU/RAM. Low preview fps with low CPU means the source itself (browser/game) is slow.",
@@ -2939,7 +3070,7 @@ impl eframe::App for AdiStudio {
                                 stats.dropped_frames
                             ))
                             .color(DIM)
-                            .size(11.5),
+                            .size(12.5),
                         )
                         .on_hover_text(self.tr2(
                             "Encoder/CPU/RAM detail: Tools > Self-Test.",
@@ -3030,7 +3161,7 @@ impl eframe::App for AdiStudio {
             )
             .show(root_ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                let toolbar_h = 56.0;
+                let toolbar_h = if self.selected_source.is_some() { 56.0 } else { 30.0 };
                 let main_rect = egui::Rect::from_min_size(
                     avail.min,
                     egui::vec2(avail.width(), avail.height() - toolbar_h),
@@ -3522,7 +3653,7 @@ impl AdiStudio {
                             }
                         }
                         let selected = self.selected_source == Some(src.id);
-                        let label = src.name.clone();
+                        let label = format!("{} {}", src.kind.icon(), src.name);
                         let btn = egui::Button::new(
                             egui::RichText::new(label)
                                 .size(12.0)
@@ -3626,7 +3757,7 @@ impl AdiStudio {
         };
         if ui
             .add_sized(
-                [ui.available_width(), 28.0],
+                [ui.available_width(), 38.0],
                 egui::Button::new(
                     egui::RichText::new(stream_label)
                         .color(egui::Color32::WHITE)
@@ -3720,7 +3851,10 @@ impl AdiStudio {
             self.tr2("Start Recording", "Mulai Rekaman").into()
         };
         if ui
-            .add_sized([ui.available_width(), 22.0], egui::Button::new(rec_label))
+            .add_sized(
+                [ui.available_width(), 32.0],
+                egui::Button::new(egui::RichText::new(rec_label).strong().size(13.5)),
+            )
             .clicked()
         {
             self.toggle_record();
@@ -4626,6 +4760,152 @@ impl AdiStudio {
         }
         if self.show_soundboard {
             self.soundboard_dialog(ctx);
+        }
+        if !self.profile.wizard_done {
+            let mut done = false;
+            egui::Window::new(self.tr2("Welcome to AdiStudio", "Selamat datang di AdiStudio"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(self.tr2("1. Canvas orientation", "1. Orientasi kanvas")).strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        if ui.radio(self.profile.orientation == Orientation::Portrait, self.tr2("Portrait (TikTok LIVE)", "Potret (TikTok LIVE)")).clicked() {
+                            self.profile.orientation = Orientation::Portrait;
+                        }
+                        if ui.radio(self.profile.orientation == Orientation::Landscape, "Landscape").clicked() {
+                            self.profile.orientation = Orientation::Landscape;
+                        }
+                    });
+                    ui.label(egui::RichText::new(self.tr2("2. Camera + mic", "2. Kamera + mic")).strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr2("Pick mic", "Pilih mic")).clicked() {
+                            self.settings_tab = SettingsTab::Audio;
+                            self.show_settings = true;
+                        }
+                        if ui.button(self.tr2("Add camera source", "Tambah sumber kamera")).clicked() {
+                            let mut src = self.profile.new_source(SourceKind::Camera);
+                            src.name = self.tr2("Camera", "Kamera").into();
+                            let id = src.id;
+                            self.active_scene_mut().sources.push(src);
+                            self.selected_source = Some(id);
+                            self.sync_providers();
+                        }
+                    });
+                    ui.label(egui::RichText::new(self.tr2("3. Template (optional)", "3. Template (opsional)")).strong().color(TEXT));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr2("Camera over Game", "Kamera di Atas Game")).clicked() {
+                            self.apply_template(true);
+                        }
+                        if ui.button(self.tr2("Camera in Corner", "Kamera di Pojok")).clicked() {
+                            self.apply_template(false);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if ui.add_sized([160.0, 34.0], egui::Button::new(egui::RichText::new(self.tr2("Done", "Selesai")).strong())).clicked() {
+                        done = true;
+                    }
+                });
+            if done {
+                self.profile.wizard_done = true;
+            }
+        }
+        if self.show_prelive {
+            let (mic_running, mic_recent, mic_err) = {
+                let st = self.audio_state.lock().unwrap();
+                (
+                    st.mic.running,
+                    st.mic
+                        .last_signal
+                        .map(|t| t.elapsed() < Duration::from_secs(10))
+                        .unwrap_or(false),
+                    st.mic.error.clone(),
+                )
+            };
+            let frames = self.providers.frames();
+            let cam_ids: Vec<u64> = self
+                .active_scene()
+                .sources
+                .iter()
+                .filter(|x| x.kind == SourceKind::Camera)
+                .map(|x| x.id)
+                .collect();
+            let checks = ui::prelive::checks(
+                mic_running,
+                mic_recent,
+                mic_err.as_deref(),
+                !cam_ids.is_empty(),
+                cam_ids.iter().any(|id| frames.contains_key(id)),
+                !self.stream_key.trim().is_empty()
+                    || self
+                        .session
+                        .as_ref()
+                        .map(|x| x.is_logged_in())
+                        .unwrap_or(false),
+                self.prelive_net_ok,
+            );
+            let mut go = false;
+            let mut cancel = false;
+            egui::Window::new(self.tr2("Before you go LIVE", "Cek sebelum LIVE"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    for c in &checks {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(if c.ok { "\u{2713}" } else { "\u{2717}" })
+                                    .color(if c.ok { GREEN } else { RED })
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.label(
+                                egui::RichText::new(if self.language_id {
+                                    c.label_id
+                                } else {
+                                    c.label_en
+                                })
+                                .size(13.0)
+                                .color(TEXT),
+                            );
+                            ui.label(egui::RichText::new(&c.detail).size(11.5).color(DIM));
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [150.0, 34.0],
+                                egui::Button::new(
+                                    egui::RichText::new(
+                                        self.tr2("Go LIVE", "Mulai LIVE"),
+                                    )
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                                )
+                                .fill(RED),
+                            )
+                            .clicked()
+                        {
+                            go = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [110.0, 34.0],
+                                egui::Button::new(self.tr2("Cancel", "Batal")),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            if cancel {
+                self.show_prelive = false;
+            }
+            if go {
+                self.show_prelive = false;
+                self.prelive_confirmed = true;
+                self.toggle_stream();
+            }
         }
         // Host notices float top-right (reference style), auto-expire
         // after 8s, dismissible; never block the canvas like a modal.
@@ -8194,6 +8474,16 @@ impl AdiStudio {
                                 self.toggle_record();
                             }
                         });
+                        if ui
+                            .button(self.tr2("Remux latest MKV to MP4", "Ubah MKV terakhir ke MP4"))
+                            .on_hover_text(self.tr2(
+                                "One click, no re-encode (stream copy). Needs ffmpeg on PATH; AdiStudio does not bundle it.",
+                                "Sekali klik, tanpa encode ulang (stream copy). Butuh ffmpeg di PATH; AdiStudio tidak menyertakannya.",
+                            ))
+                            .clicked()
+                        {
+                            self.remux_latest_mkv();
+                        }
                         if stats.recording {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -8405,6 +8695,8 @@ impl AdiStudio {
                         ui.label(egui::RichText::new("Pro Audio Expert + Ducking").strong().color(TEXT));
                         let lbl = self.tr2("Enable mic chain (gain/gate/EQ/compressor/limiter)", "Aktifkan rantai mikrofon (gain/gate/EQ/compressor/limiter)");
                         ui.checkbox(&mut self.profile.pro_audio.enabled, lbl);
+                        let lbl = self.tr2("Noise suppression (RNNoise: fan/keyboard)", "Peredam bising (RNNoise: kipas/keyboard)");
+                        ui.checkbox(&mut self.profile.pro_audio.noise_suppression, lbl);
                         {
                             let lbl_ratio = self.tr2("Ratio", "Rasio");
                             let lbl_thresh = self.tr2("Threshold dB", "Ambang dB");
@@ -8508,11 +8800,11 @@ impl AdiStudio {
                             (st.mic.error.clone(), st.desktop.error.clone())
                         };
                         if let Some(e) = mic_err {
-                            ui.label(egui::RichText::new(format!("{}: {e}", self.tr2("Mic", "Mikrofon"))).color(AMBER).size(11.5));
+                            ui.label(egui::RichText::new(self.human_audio_error(&e, true)).color(AMBER).size(12.0));
                         }
                         if let Some(e) = desk_err {
                             ui.label(
-                                egui::RichText::new(format!("Desktop: {e}")).color(AMBER).size(11.5),
+                                egui::RichText::new(self.human_audio_error(&e, false)).color(AMBER).size(12.0),
                             );
                         }
                     }

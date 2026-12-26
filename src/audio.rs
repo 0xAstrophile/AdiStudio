@@ -615,9 +615,9 @@ fn run_cpal_once(
         let mut st = state.lock().unwrap();
         let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
         ch.error = Some(if is_mic {
-            "No microphone found".into()
+            "mic_not_found".into()
         } else {
-            "No desktop monitor device found".into()
+            "desktop_not_found".into()
         });
         ch.running = false;
         return Some(started.elapsed());
@@ -631,7 +631,7 @@ fn run_cpal_once(
         Err(e) => {
             let mut st = state.lock().unwrap();
             let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
-            ch.error = Some(format!("Audio config error: {e}"));
+            ch.error = Some("mic_config_error".into()); let _ = e;
             return Some(started.elapsed());
         }
     };
@@ -662,9 +662,8 @@ fn run_cpal_once(
         err_failed.store(true, Ordering::SeqCst);
         let mut st = err_state.lock().unwrap();
         let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
-        ch.error = Some(format!(
-            "Audio stream error: {e}. Cek izin mikrofon Windows (Settings > Privacy & security > Microphone) dan device tidak dipakai aplikasi lain."
-        ));
+        let _ = e;
+        ch.error = Some("mic_stream_error".into());
         ch.peak = 0.0;
     };
     macro_rules! build {
@@ -703,7 +702,7 @@ fn run_cpal_once(
             if let Err(e) = stream.play() {
                 let mut st = state.lock().unwrap();
                 let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
-                ch.error = Some(format!("Could not start audio: {e}"));
+                ch.error = Some("mic_stream_error".into()); let _ = e;
                 return Some(started.elapsed());
             }
             while !stop.load(Ordering::SeqCst) && !failed.load(Ordering::SeqCst) {
@@ -714,7 +713,7 @@ fn run_cpal_once(
         Err(e) => {
             let mut st = state.lock().unwrap();
             let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
-            ch.error = Some(format!("Could not open audio device: {e}"));
+            ch.error = Some("mic_not_found".into()); let _ = e;
         }
     }
     Some(started.elapsed())

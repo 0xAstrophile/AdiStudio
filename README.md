@@ -172,6 +172,10 @@ AdiStudio --record-test test.mp4 --seconds 6
 AdiStudio --stream-test rtmp://127.0.0.1:1935/live testkey --seconds 6
 ```
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Audit/research notes live in [docs/](docs/).
+
 ## License
 
 MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

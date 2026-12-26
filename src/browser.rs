@@ -47,6 +47,9 @@ pub struct BrowserConfig {
     pub custom_css: String,
     /// JPEG quality 1..=100 for opaque screencast frames.
     pub jpeg_quality: u32,
+    /// Optional JS expression evaluated ~10x/s in the page (Adi AI
+    /// head stage: mouth level / colour / gift from AdiStudio).
+    pub live_eval: Option<fn() -> String>,
 }
 
 impl Default for BrowserConfig {
@@ -59,6 +62,7 @@ impl Default for BrowserConfig {
             transparent: false,
             custom_css: String::new(),
             jpeg_quality: 80,
+            live_eval: None,
         }
     }
 }
@@ -402,7 +406,10 @@ fn run_session(
     {
         // Software rendering on Linux/headless; on Windows let Edge
         // use the GPU rasterizer (much faster screencast at 720p+).
-        cmd.arg("--disable-gpu");
+        // WebGL pages (Adi AI head) render black with --disable-gpu;
+        // SwiftShader software GL paints them correctly.
+        cmd.arg("--enable-unsafe-swiftshader");
+        cmd.arg("--use-angle=swiftshader");
         cmd.arg("--disable-dev-shm-usage");
         // Chromium refuses to run sandboxed as root (containers/CI).
         if is_root() {
@@ -606,6 +613,7 @@ fn session_inner(
     let mut frames: u32 = 0;
     let mut fps_since = Instant::now();
     let mut got_frame = false;
+    let mut last_live_eval = Instant::now() - Duration::from_millis(200);
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -645,6 +653,15 @@ fn session_inner(
             }
         }
 
+        if let Some(eval) = cfg.live_eval {
+            if last_live_eval.elapsed() >= Duration::from_millis(100) {
+                last_live_eval = Instant::now();
+                let _ = cdp.send(
+                    "Runtime.evaluate",
+                    serde_json::json!({ "expression": eval() }),
+                );
+            }
+        }
         let msg = match cdp.next_message(Duration::from_millis(50)) {
             Ok(Some(m)) => m,
             Ok(None) => continue, // timeout tick: re-check stop/control
@@ -1530,5 +1547,57 @@ mod tests {
             "blue box opaque: {b:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Proof: Ximena's own ai-host-manusia.html renders as Adi AI
+    /// stage (controls hidden, mouth driven), portrait 720x1280.
+    #[test]
+    #[ignore]
+    fn adi_ai_head_stage_renders() {
+        assert!(std::env::var("ADISTUDIO_BROWSER").is_ok());
+        let dir = std::env::temp_dir().join(format!("adistudio-headtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("ai-host-manusia.html");
+        std::fs::write(&page, crate::cohost::head_page_html()).unwrap();
+        let state: SharedProvider = Arc::new(Mutex::new(Default::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = BrowserConfig {
+            url: format!("file://{}", page.display()),
+            width: 540,
+            height: 960,
+            fps_cap: 30,
+            jpeg_quality: 85,
+            live_eval: Some(crate::cohost::head_live_eval),
+            ..Default::default()
+        };
+        let (st2, stop2) = (state.clone(), stop.clone());
+        let handle = std::thread::spawn(move || run_browser_cfg(st2, stop2, &cfg, None));
+        // wait first frame, then count distinct frames 3s
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state.lock().unwrap().frame.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(state.lock().unwrap().frame.is_some(), "no head frame");
+        let mut distinct = 0u32; let mut last = 0u64;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            if let Some(f) = state.lock().unwrap().frame.clone() {
+                let mut h = 1469598103934665603u64;
+                for b in f.rgba.iter().step_by(9973) { h ^= *b as u64; h = h.wrapping_mul(1099511628211); }
+                if h != last { distinct += 1; last = h; }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(f) = state.lock().unwrap().frame.clone() {
+            if let Ok(out) = std::env::var("ADISTUDIO_HEAD_PNG") {
+                let img = image::RgbaImage::from_raw(f.width, f.height, f.rgba.clone()).unwrap();
+                img.save(&out).unwrap();
+            }
+            eprintln!("head stage {}x{} distinct_in_3s={distinct} provider_fps={:.1}", f.width, f.height, state.lock().unwrap().fps);
+            assert_eq!((f.width, f.height), (540, 960));
+        }
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(distinct >= 3, "head not animating: {distinct}/3s");
     }
 }

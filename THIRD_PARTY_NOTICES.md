@@ -14,6 +14,10 @@ AdiStudio is MIT-licensed (see LICENSE). It uses these components:
 - **rustls / webpki-roots** — Apache-2.0 / ISC / MIT and MPL-2.0
   (root store data) respectively.
 - **image, serde, serde_json, ab_glyph, x11rb** — MIT OR Apache-2.0.
+- **nnnoiseless** (RNNoise port) — BSD-3-Clause. Mic noise suppression.
+- **flate2 / miniz_oxide** — MIT OR Apache-2.0. Gzip webcast payloads.
+- **Adi AI head page** (`assets/ai-host-manusia.html`) — created by
+  Ximena herself and embedded at her instruction; not third-party.
 - **DejaVu Sans / DejaVu Sans Bold** fonts in `assets/` — DejaVu Fonts
   License (permissive, attribution retained here).
 

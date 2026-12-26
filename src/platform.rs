@@ -643,10 +643,47 @@ mod tests {
         let mut body = Vec::new();
         proto_encode_bytes_field(&mut body, 2, b"12345");
         proto_encode_bytes_field(&mut body, 5, b"ext-abc");
-        proto_encode_bytes_field(&mut body, 8, b"wss://webcast-ws.example.com/ws");
+        // Real ProtoMessageFetchResult fields: 7 route_params map,
+        // 10 push_server (8 is heartbeat_duration, NOT the URL --
+        // the old fixture invented that and hid the HTTP 200 bug).
+        let mut route = Vec::new();
+        proto_encode_bytes_field(&mut route, 1, b"wrss");
+        proto_encode_bytes_field(&mut route, 2, b"route-val");
+        proto_encode_bytes_field(&mut body, 7, &route);
+        proto_encode_bytes_field(&mut body, 10, b"wss://webcast-ws.example.com/ws");
         let url = build_ws_url_from_fetch(&body, "999").unwrap();
-        assert!(url.starts_with("wss://webcast-ws.example.com/ws?room_id=999"), "{url}");
-        assert!(url.contains("cursor=12345") && url.contains("internal_ext=ext-abc"), "{url}");
+        assert!(url.starts_with("wss://webcast-ws.example.com/ws?aid=1988"), "{url}");
+        for needle in [
+            "app_name=tiktok_web", "identity=audience", "live_id=12",
+            "version_code=180800", "wrss=route-val", "compress=gzip",
+            "room_id=999", "cursor=12345", "internal_ext=ext-abc",
+            "resp_content_type=protobuf",
+        ] {
+            assert!(url.contains(needle), "missing {needle}: {url}");
+        }
+        assert!(url.ends_with("&version_code=270000"), "{url}");
+        // No cursor / no push_server = error, never a guessed URL.
+        let mut bare = Vec::new();
+        proto_encode_bytes_field(&mut bare, 10, b"wss://x.example/ws");
+        assert_eq!(build_ws_url_from_fetch(&bare, "999"), None);
+    }
+
+    #[test]
+    fn push_frames_match_connector_shape() {
+        // payload_type field 7, payload 8, encoding 6="pb"
+        let enter = super::enter_room_frame(999);
+        let f = super::proto_decode(&enter);
+        assert_eq!(super::proto_string(&f, 7).as_deref(), Some("im_enter_room"));
+        assert_eq!(super::proto_string(&f, 6).as_deref(), Some("pb"));
+        let payload = super::proto_decode(super::proto_bytes(&f, 8).unwrap());
+        assert_eq!(super::proto_varint(&payload, 1), Some(999));
+        assert_eq!(super::proto_varint(&payload, 4), Some(12));
+        assert_eq!(super::proto_string(&payload, 5).as_deref(), Some("audience"));
+        let hb = super::heartbeat_frame(999, 3);
+        let hf = super::proto_decode(&hb);
+        assert_eq!(super::proto_string(&hf, 7).as_deref(), Some("hb"));
+        let hp = super::proto_decode(super::proto_bytes(&hf, 8).unwrap());
+        assert_eq!(super::proto_varint(&hp, 2), Some(3));
     }
 
     #[test]
@@ -680,23 +717,14 @@ mod tests {
         assert!(!super::live_feed_error_is_fatal(
             "Websocket connect failed: timed out"
         ));
-        // ws URL nested in non-UTF8 protobuf bytes still found.
-        let mut body = vec![0x52, 0x20, 0xff, 0xfe];
-        body.extend_from_slice(b"wss://webcast-ws.example/live?room=1");
-        body.extend_from_slice(&[0x00, 0x08, 0x01]);
-        assert_eq!(
-            super::extract_ws_url(&body).as_deref(),
-            Some("wss://webcast-ws.example/live?room=1")
-        );
-        assert_eq!(super::extract_ws_url(b"no url here"), None);
     }
 
     #[test]
     fn backoff_caps_at_30s() {
-        assert_eq!(super::backoff_delay(1).as_secs(), 1);
-        assert_eq!(super::backoff_delay(2).as_secs(), 2);
-        assert_eq!(super::backoff_delay(5).as_secs(), 16);
-        assert_eq!(super::backoff_delay(9).as_secs(), 30);
+        assert_eq!(super::backoff_delay(1).as_secs(), 10);
+        assert_eq!(super::backoff_delay(2).as_secs(), 20);
+        assert_eq!(super::backoff_delay(3).as_secs(), 40);
+        assert_eq!(super::backoff_delay(9).as_secs(), 60);
     }
 
     #[test]
@@ -1043,18 +1071,32 @@ impl LiveFeed {
                 if !alive(&feed) {
                     return;
                 }
-                let resolved = if known_room_id.trim().is_empty() || known_room_id == "0" {
-                    resolve_room_id(&session, &username)
-                } else {
-                    Ok(known_room_id.clone())
-                };
+                // Connector technique (AdiLive/teddytravolta): room id is
+                // resolved fresh from the username every connect. A room
+                // id remembered from Create LIVE Room can be a previous
+                // LIVE's room; signing that room makes the ws upgrade
+                // answer HTTP 200 (refused) -- proven 2026-12-26.
+                let resolved = resolve_room_id(&session, &username).or_else(|e| {
+                    if known_room_id.trim().is_empty() || known_room_id == "0" {
+                        Err(e)
+                    } else {
+                        Ok(known_room_id.clone())
+                    }
+                });
                 let result = resolved.and_then(|room_id| {
                     {
                         let mut st = feed.state.lock().unwrap();
                         st.room_id = room_id.clone();
                         st.status = "Room found, opening event stream...".into();
                     }
-                    run_webcast_ws(&feed, &session, &room_id)
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_webcast_ws(&feed, &session, &room_id)
+                    })) {
+                        Ok(r) => r,
+                        Err(_) => Err(
+                            "Live event thread panicked; reconnecting".into(),
+                        ),
+                    }
                 });
                 if !alive(&feed) {
                     return;
@@ -1103,10 +1145,9 @@ impl LiveFeed {
 
 /// Reconnect backoff: 1,2,4,... capped 30s (deterministic, tested).
 pub fn backoff_delay(attempt: u32) -> std::time::Duration {
-    let secs = 1u64
-        .checked_shl(attempt.saturating_sub(1).min(5))
-        .unwrap_or(32)
-        .min(30);
+    // teddytravolta reconnect: 10s doubling to 60s cap (signed
+    // URLs expire ~30s, so every retry re-signs from scratch).
+    let secs = (10u64 << attempt.saturating_sub(1).min(3)).min(60);
     std::time::Duration::from_secs(secs)
 }
 
@@ -1176,24 +1217,6 @@ pub fn live_feed_error_is_fatal(e: &str) -> bool {
         || l.contains("request signing")
 }
 
-/// Extract a wss:// URL anywhere in a protobuf body, including
-/// nested messages whose bytes are not valid UTF-8 as a whole.
-pub fn extract_ws_url(body: &[u8]) -> Option<String> {
-    let needle = b"wss://";
-    let pos = body.windows(needle.len()).position(|w| w == needle)?;
-    let tail = &body[pos..];
-    let end = tail
-        .iter()
-        .position(|b| *b <= b' ' || *b == b'"' || *b == 0x7f)
-        .unwrap_or(tail.len());
-    let url = String::from_utf8_lossy(&tail[..end]).into_owned();
-    if url.len() > needle.len() {
-        Some(url)
-    } else {
-        None
-    }
-}
-
 /// Exact, untruncated im/fetch refusal for the feed/status.
 /// Never includes cookies or stream keys.
 pub fn im_fetch_refusal(room_id: &str, status: u16, content_type: &str, body: &[u8]) -> String {
@@ -1221,9 +1244,9 @@ pub fn im_fetch_refusal(room_id: &str, status: u16, content_type: &str, body: &[
 /// response is the same ProtoMessageFetchResult protobuf; its
 /// x-set-tt-cookie header carries the cookies for the ws handshake.
 /// Attribution: klucilla/teddytravolta (MIT), isaackogan Euler Stream.
-fn fetch_ws_url_euler(room_id: &str) -> Result<(String, String), String> {
+fn fetch_ws_url_euler(room_id: &str) -> Result<(String, String, Vec<Vec<u8>>, u64), String> {
     let path = format!(
-        "/webcast/fetch/?client=ttlive-node&uuc=1&room_id={room_id}"
+        "/webcast/fetch/?client=ttlive-node&room_id={room_id}"
     );
     let resp = https_request(
         "GET",
@@ -1247,84 +1270,132 @@ fn fetch_ws_url_euler(room_id: &str) -> Result<(String, String), String> {
         .find(|(k, _)| k.eq_ignore_ascii_case("x-set-tt-cookie"))
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
+    let parsed = parse_fetch_result(&resp.body);
     let ws_url = build_ws_url_from_fetch(&resp.body, room_id)
         .ok_or("Sign server response had no websocket URL")?;
-    Ok((ws_url, cookies))
+    Ok((ws_url, cookies, parsed.messages, parsed.heartbeat_ms))
 }
 
-/// Build the webcast ws URL from a ProtoMessageFetchResult body:
-/// pushServer string + cursor/internalExt/routeParams fields, or a
-/// ready-made wss:// URL when the body carries one.
-pub fn build_ws_url_from_fetch(body: &[u8], room_id: &str) -> Option<String> {
-    if let Some(url) = extract_ws_url(body) {
-        if url.contains("room_id=") || url.contains('?') {
-            return Some(url);
-        }
-    }
-    let fields = proto_decode(body);
-    let mut push_server = String::new();
-    let mut cursor = String::new();
-    let mut internal_ext = String::new();
-    let mut route: Vec<(String, String)> = Vec::new();
-    for (f, v) in &fields {
+/// Default webcast ws query params, same set/values as
+/// tiktok-live-connector DEFAULT_WS_CLIENT_PARAMS (the library
+/// AdiLive/teddytravolta use). AdiStudio previously sent only
+/// room_id/resp_content_type/cursor/internal_ext/route -- the
+/// upgrade was refused with HTTP 200 on a real LIVE.
+pub fn ws_client_params() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("aid", "1988"),
+        ("app_language", "en"),
+        ("app_name", "tiktok_web"),
+        ("browser_language", "en-US"),
+        ("browser_name", "Mozilla"),
+        ("browser_online", "true"),
+        ("browser_platform", "Win32"),
+        ("browser_version", "5.0"),
+        ("client_enter", "1"),
+        ("cookie_enabled", "true"),
+        ("device_platform", "web"),
+        ("did_rule", "3"),
+        ("heartbeat_duration", "0"),
+        ("history_comment_count", "6"),
+        ("identity", "audience"),
+        ("last_rtt", "150"),
+        ("live_id", "12"),
+        ("resp_content_type", "protobuf"),
+        ("screen_height", "1080"),
+        ("screen_width", "1920"),
+        ("sup_ws_ds_opt", "1"),
+        ("tz_name", "Asia/Jakarta"),
+        ("update_version_code", "2.0.0"),
+        ("version_code", "180800"),
+        ("webcast_language", "en"),
+        ("ws_direct", "0"),
+    ]
+}
+
+/// Parsed ProtoMessageFetchResult connection fields.
+/// Field numbers confirmed against real responses:
+/// 1 messages, 2 cursor, 5 internal_ext, 7 route_params (map),
+/// 8 heartbeat_duration, 9 need_ack, 10 push_server.
+pub struct FetchResult {
+    pub cursor: String,
+    pub internal_ext: String,
+    pub route: Vec<(String, String)>,
+    pub heartbeat_ms: u64,
+    pub need_ack: bool,
+    pub push_server: String,
+    pub messages: Vec<Vec<u8>>,
+}
+pub fn parse_fetch_result(body: &[u8]) -> FetchResult {
+    let mut r = FetchResult {
+        cursor: String::new(),
+        internal_ext: String::new(),
+        route: Vec::new(),
+        heartbeat_ms: 0,
+        need_ack: false,
+        push_server: String::new(),
+        messages: Vec::new(),
+    };
+    for (f, v) in proto_decode(body) {
         match (f, v) {
-            (2, ProtoValue::Bytes(b)) => {
-                cursor = String::from_utf8_lossy(b).to_string();
-            }
+            (1, ProtoValue::Bytes(b)) => r.messages.push(b),
+            (2, ProtoValue::Bytes(b)) => r.cursor = String::from_utf8_lossy(&b).into_owned(),
             (5, ProtoValue::Bytes(b)) => {
-                internal_ext = String::from_utf8_lossy(b).to_string();
+                r.internal_ext = String::from_utf8_lossy(&b).into_owned()
             }
-            (7, ProtoValue::Bytes(b)) | (8, ProtoValue::Bytes(b)) => {
-                // routeParams map entry {1=key,2=value} or pushServer.
-                let entry = proto_decode(b);
+            (7, ProtoValue::Bytes(b)) => {
+                let entry = proto_decode(&b);
                 let k = proto_string(&entry, 1).unwrap_or_default();
                 let val = proto_string(&entry, 2).unwrap_or_default();
-                if !k.is_empty() && !val.is_empty() && !k.starts_with("wss://") {
-                    route.push((k, val));
-                } else if let Ok(text) = String::from_utf8(b.clone()) {
-                    if text.starts_with("wss://") {
-                        push_server = text;
-                    }
+                if !k.is_empty() {
+                    r.route.push((k, val));
                 }
+            }
+            (8, ProtoValue::Varint(n)) => r.heartbeat_ms = n,
+            (9, ProtoValue::Varint(n)) => r.need_ack = n != 0,
+            (10, ProtoValue::Bytes(b)) => {
+                r.push_server = String::from_utf8_lossy(&b).into_owned()
             }
             _ => {}
         }
     }
-    if push_server.is_empty() {
-        // Scan every string field for the push server host.
-        for (_, v) in &fields {
-            if let ProtoValue::Bytes(b) = v {
-                if let Ok(text) = String::from_utf8(b.clone()) {
-                    if text.starts_with("wss://") {
-                        push_server = text;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if push_server.is_empty() {
+    r
+}
+
+/// Build the webcast ws URL exactly like the connector:
+/// push_server + DEFAULT_WS_CLIENT_PARAMS + dynamic params
+/// (route_params, compress=gzip, room_id, internal_ext, cursor)
+/// + append "&version_code=270000".
+pub fn build_ws_url_from_fetch(body: &[u8], room_id: &str) -> Option<String> {
+    let r = parse_fetch_result(body);
+    if r.push_server.is_empty() || r.cursor.is_empty() {
         return None;
     }
-    let sep = if push_server.contains('?') { "&" } else { "?" };
-    let mut url = format!(
-        "{push_server}{sep}room_id={room_id}&resp_content_type=protobuf"
-    );
-    if !cursor.is_empty() {
-        url.push_str(&format!("&cursor={}", url_encode(&cursor)));
+    let mut params: Vec<(String, String)> = ws_client_params()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    for (k, v) in &r.route {
+        params.push((k.clone(), v.clone()));
     }
-    if !internal_ext.is_empty() {
-        url.push_str(&format!("&internal_ext={}", url_encode(&internal_ext)));
-    }
-    for (k, v) in route {
-        url.push_str(&format!("&{}={}", url_encode(&k), url_encode(&v)));
-    }
-    Some(url)
+    params.push(("compress".into(), "gzip".into()));
+    params.push(("room_id".into(), room_id.to_string()));
+    params.push(("internal_ext".into(), r.internal_ext.clone()));
+    params.push(("cursor".into(), r.cursor.clone()));
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let sep = if r.push_server.contains('?') { "&" } else { "?" };
+    Some(format!(
+        "{}{sep}{query}&version_code=270000",
+        r.push_server
+    ))
 }
 
 /// Fetch webcast websocket URL + cursor via im/fetch (publicly
 /// documented webcast protocol shape).
-fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), String> {
+fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String, Vec<Vec<u8>>, u64), String> {
     // Euler signing first (teddytravolta technique, no session sent);
     // signed im/fetch with own session only as fallback.
     match fetch_ws_url_euler(room_id) {
@@ -1349,31 +1420,11 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), St
             resp.status
         ));
     }
-    // protobuf WebcastResponse: field 10 = wsUrl? variants: parse all
-    // strings and pick the wss:// one; field 2 = cursor, field 5 = internalExt
-    let fields = proto_decode(&resp.body);
-    let mut ws_url = String::new();
-    let mut internal_ext = String::new();
-    for (f, v) in &fields {
-        if let ProtoValue::Bytes(b) = v {
-            if let Ok(s) = String::from_utf8(b.clone()) {
-                if s.starts_with("wss://") {
-                    ws_url = s.clone();
-                }
-                if *f == 5 {
-                    internal_ext = s;
-                }
-            }
-        }
-    }
-    if ws_url.is_empty() {
-        ws_url = extract_ws_url(&resp.body).unwrap_or_default();
-    }
+    let parsed = parse_fetch_result(&resp.body);
+    let ws_url = build_ws_url_from_fetch(&resp.body, room_id).unwrap_or_default();
     if ws_url.is_empty() {
         // Proven 2026-12-26 on a real LIVE: unsigned im/fetch
         // returns HTTP 200 with a 0-byte body (signing-protected).
-        // Say exactly that, once, instead of retry-spamming a
-        // truncated "Platform did not return..." line.
         let ct = resp
             .headers
             .iter()
@@ -1382,11 +1433,21 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), St
             .unwrap_or("-");
         return Err(im_fetch_refusal(room_id, resp.status, ct, &resp.body));
     }
-    Ok((ws_url, session.cookie_header()))
+    Ok((
+        ws_url,
+        session.cookie_header(),
+        parsed.messages,
+        parsed.heartbeat_ms,
+    ))
 }
 
 fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(), String> {
-    let (ws_url, ws_cookies) = fetch_ws_url(session, room_id)?;
+    {
+        let mut st = feed.state.lock().unwrap();
+        st.status = "Signing live event websocket (Euler)...".into();
+    }
+    let (ws_url, ws_cookies, initial_messages, heartbeat_ms) =
+        fetch_ws_url(session, room_id)?;
     // parse wss://host/path?query
     let rest = ws_url.trim_start_matches("wss://");
     let (host, path) = match rest.find('/') {
@@ -1408,7 +1469,7 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
     let mut io = rustls::StreamOwned::new(conn, tcp);
     let key = base64_encode(&[7u8; 16]);
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {USER_AGENT}\r\nCookie: {}\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: echo-protocol\r\nUser-Agent: {USER_AGENT}\r\nCookie: {}\r\n\r\n",
         ws_cookies
     );
     io.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
@@ -1423,10 +1484,28 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
             Err(e) => return Err(format!("Websocket handshake failed: {e}")),
         }
     }
-    if !String::from_utf8_lossy(&head).contains("101") {
+    let head_text = String::from_utf8_lossy(&head).into_owned();
+    if !head_text.lines().next().unwrap_or("").contains("101") {
+        // TikTok puts the exact refusal reason in Handshake-Msg.
+        let reason = head_text
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("handshake-msg") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
         return Err(format!(
-            "Live event websocket refused: {}",
-            String::from_utf8_lossy(&head).lines().next().unwrap_or("")
+            "Live event websocket refused at handshake: {}{}",
+            head_text.lines().next().unwrap_or(""),
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({reason})")
+            }
         ));
     }
     {
@@ -1435,6 +1514,21 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
         st.status = "Live Feed connected".into();
     }
     feed.push("system", "", "Live Feed connected.");
+    // Initial batch from the signing response is dispatched first
+    // (connector processInitialData), then im_enter_room + hb.
+    for msg in &initial_messages {
+        dispatch_webcast_message(feed, msg);
+    }
+    let room_num: u64 = room_id.parse().unwrap_or(0);
+    let _ = ws_write_frame(&mut io, 2, &enter_room_frame(room_num));
+    let hb_interval = if heartbeat_ms >= 1000 {
+        Duration::from_millis(heartbeat_ms)
+    } else {
+        Duration::from_secs(10)
+    };
+    let mut hb_seq: u64 = 0;
+    let mut last_hb = std::time::Instant::now() - hb_interval;
+    let mut last_frame = std::time::Instant::now();
     // frame loop with fragment reassembly (FIN in opcode 0x80 bit)
     let mut frag: Vec<u8> = Vec::new();
     let mut frag_opcode: u8 = 0;
@@ -1442,11 +1536,18 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
         let Some((raw_opcode, payload)) = ws_read_frame(&mut io)? else {
             break;
         };
+        if last_hb.elapsed() >= hb_interval {
+            hb_seq += 1;
+            let _ = ws_write_frame(&mut io, 2, &heartbeat_frame(room_num, hb_seq));
+            last_hb = std::time::Instant::now();
+        }
+        if last_frame.elapsed() > Duration::from_secs(35) {
+            return Err("Live event websocket silent 35s, reconnecting".into());
+        }
         if raw_opcode == 0xFF {
-            // heartbeat on quiet socket instead of dying at read timeout
-            let _ = ws_write_frame(&mut io, 9, b"adi");
             continue;
         }
+        last_frame = std::time::Instant::now();
         let fin = raw_opcode & 0x80 != 0;
         let opcode = raw_opcode & 0x0f;
         match opcode {
@@ -1455,7 +1556,9 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
                 if fin {
                     let full = std::mem::take(&mut frag);
                     if frag_opcode == 2 {
-                        handle_push_frame(feed, &full);
+                        if let Some(ack) = handle_push_frame(feed, &full) {
+                            let _ = ws_write_frame(&mut io, 2, &ack);
+                        }
                     }
                     frag_opcode = 0;
                 }
@@ -1464,7 +1567,11 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
                 frag_opcode = opcode;
                 frag = payload;
             }
-            2 => handle_push_frame(feed, &payload),
+            2 => {
+                if let Some(ack) = handle_push_frame(feed, &payload) {
+                    let _ = ws_write_frame(&mut io, 2, &ack);
+                }
+            }
             9 => {
                 let _ = ws_write_frame(&mut io, 10, &payload);
             }
@@ -1569,30 +1676,104 @@ pub fn base64_encode(data: &[u8]) -> String {
 
 /// PushFrame: 2=payloadType, 8=payload. Payload (Response): 1=messages
 /// repeated {1=type, 2=payload}. Message payloads parsed by type.
-fn handle_push_frame(feed: &LiveFeed, data: &[u8]) {
-    let fields = proto_decode(data);
-    let payload_type = proto_string(&fields, 2).unwrap_or_default();
-    let Some(payload) = proto_bytes(&fields, 8) else {
+fn proto_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
+    proto_varint_raw(out, ((field as u64) << 3) | 0);
+    proto_varint_raw(out, value);
+}
+fn proto_varint_raw(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let b = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+fn proto_bytes_field(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+    proto_varint_raw(out, ((field as u64) << 3) | 2);
+    proto_varint_raw(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+/// WebcastPushFrame: 6 payload_encoding="pb", 7 payload_type, 8 payload
+/// (2 log_id for ack).
+pub fn push_frame(payload_type: &str, payload: &[u8], log_id: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    if log_id != 0 {
+        proto_varint_field(&mut out, 2, log_id);
+    }
+    proto_bytes_field(&mut out, 6, b"pb");
+    proto_bytes_field(&mut out, 7, payload_type.as_bytes());
+    proto_bytes_field(&mut out, 8, payload);
+    out
+}
+/// WebcastImEnterRoomMessage: 1 room_id, 4 live_id=12,
+/// 5 identity="audience", 6 cursor="".
+pub fn enter_room_frame(room_id: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    proto_varint_field(&mut payload, 1, room_id);
+    proto_varint_field(&mut payload, 4, 12);
+    proto_bytes_field(&mut payload, 5, b"audience");
+    proto_bytes_field(&mut payload, 6, b"");
+    push_frame("im_enter_room", &payload, 0)
+}
+/// HeartBeatMessage: 1 room_id, 2 send_packet_seq_id.
+pub fn heartbeat_frame(room_id: u64, seq: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    proto_varint_field(&mut payload, 1, room_id);
+    proto_varint_field(&mut payload, 2, seq);
+    push_frame("hb", &payload, 0)
+}
+fn dispatch_webcast_message(feed: &LiveFeed, msg: &[u8]) {
+    let mf = proto_decode(msg);
+    let Some(mtype) = proto_string(&mf, 1) else {
         return;
     };
-    if payload_type != "msg" {
+    let Some(body) = proto_bytes(&mf, 2) else {
         return;
+    };
+    handle_live_message(feed, &mtype, body);
+}
+/// Returns an ack frame to send when the batch asks for one.
+fn handle_push_frame(feed: &LiveFeed, data: &[u8]) -> Option<Vec<u8>> {
+    let fields = proto_decode(data);
+    // payload_type is field 7 (was wrongly read from field 2 = log_id,
+    // so no msg frame ever dispatched).
+    if proto_string(&fields, 7).as_deref() != Some("msg") {
+        return None;
     }
-    let resp = proto_decode(payload);
-    for (f, v) in &resp {
-        if *f != 1 {
-            continue;
+    let log_id = proto_varint(&fields, 2).unwrap_or(0);
+    let mut payload = proto_bytes(&fields, 8)?.to_vec();
+    // compress_type=gzip header (field 5 entries) or gzip magic
+    let gzipped = payload.starts_with(&[0x1f, 0x8b])
+        || fields.iter().any(|(f, v)| {
+            *f == 5
+                && matches!(v, ProtoValue::Bytes(b) if String::from_utf8_lossy(b).contains("gzip"))
+        });
+    if gzipped {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        if flate2::read::GzDecoder::new(&payload[..])
+            .read_to_end(&mut out)
+            .is_ok()
+        {
+            payload = out;
         }
-        let ProtoValue::Bytes(msg) = v else { continue };
-        let mf = proto_decode(msg);
-        let Some(mtype) = proto_string(&mf, 1) else {
-            continue;
-        };
-        let Some(body) = proto_bytes(&mf, 2) else {
-            continue;
-        };
-        handle_live_message(feed, &mtype, body);
     }
+    let result = parse_fetch_result(&payload);
+    for msg in &result.messages {
+        dispatch_webcast_message(feed, msg);
+    }
+    if result.need_ack {
+        let ack_payload = if result.internal_ext.is_empty() {
+            b"-".to_vec()
+        } else {
+            result.internal_ext.into_bytes()
+        };
+        return Some(push_frame("ack", &ack_payload, log_id));
+    }
+    None
 }
 
 fn user_name(body_fields: &[(u32, ProtoValue)], field: u32) -> String {

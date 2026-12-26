@@ -648,7 +648,7 @@ fn render_sources(
                 }
             }
             SourceKind::Chatbox => draw_chatbox(dst, src, rect, chatbox_message_limit),
-            SourceKind::AiCohost => draw_cohost(dst, src, rect),
+            SourceKind::AiCohost => draw_cohost(dst, src, rect, capture_frames.get(&src.id).map(|f| &**f)),
             SourceKind::Counter => draw_counter(dst, src, rect),
             SourceKind::Group => {
                 // render children into a transparent temp at group size, then
@@ -1329,14 +1329,18 @@ fn draw_avatar(dst: &mut Frame, cx: f32, cy: f32, r: f32, user: &str) {
 /// card on top, giant wireframe head, karaoke caption, recent chat
 /// bottom-left, real gift prompts on the right while the comment
 /// reader is connected.
-fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), frame: Option<&Frame>) {
     let hud = crate::cohost::hud();
     let (dx, dy, dw, dh) = rect;
     if dw < 80.0 || dh < 80.0 {
         return;
     }
     let opacity = src.opacity.clamp(0.0, 1.0);
-    // Black stage.
+    // Ximena's own head page frame is the stage when the browser
+    // provider is running; native mesh below is fallback only.
+    if let Some(img) = frame {
+        blit(dst, img, rect, src);
+    } else {
     fill_rect_px(
         dst,
         dx as i32,
@@ -1345,6 +1349,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
         (dy + dh) as i32,
         [4, 5, 8, (255.0 * opacity) as u8],
     );
+    }
     let base = crate::cohost::head_color(&hud.color);
     let t_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1395,7 +1400,8 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
             draw_rose(dst, gx, gy - ar * 0.18, ar * 0.52);
         }
     }
-    // Giant wireframe head, centre stage.
+    // Giant wireframe head fallback (browser frame unavailable).
+    if frame.is_none() {
     let head_h = dh * 0.50;
     let head_w = (dw * 0.335).min(head_h * 0.42);
     if hud.gift_active() {
@@ -1428,6 +1434,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
         t_ms,
         opacity,
     );
+    }
     // Karaoke caption: big bold chunks following the voice. While
     // idle after speaking, keep the last chunk briefly, then clear.
     if !hud.caption.is_empty() {
@@ -1499,11 +1506,11 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
 
 /// AI Co-host display dispatch: full-screen wireframe head host
 /// (default) or the small corner ring overlay.
-fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), frame: Option<&Frame>) {
     if crate::cohost::hud().style == "ring" {
         draw_cohost_ring(dst, src, rect);
     } else {
-        draw_cohost_head(dst, src, rect);
+        draw_cohost_head(dst, src, rect, frame);
     }
 }
 

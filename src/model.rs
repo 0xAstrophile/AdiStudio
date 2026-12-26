@@ -255,7 +255,7 @@ impl SourceKind {
             SourceKind::Image => "Image",
             SourceKind::DisplayCapture => "Display Capture",
             SourceKind::WindowCapture => "Window Capture",
-            SourceKind::Camera => "Video Capture Device",
+            SourceKind::Camera => "Camera",
             SourceKind::GameCapture => "Game Capture",
             SourceKind::ImageSlideshow => "Image Slideshow",
             SourceKind::Media => "Media Source",
@@ -269,6 +269,21 @@ impl SourceKind {
             SourceKind::PluginOverlay => "Plugin Overlay",
             SourceKind::IphoneUsb => "iPhone USB",
             SourceKind::AiCohost => "AI Co-host HUD",
+        }
+    }
+    /// Small glyph per kind for the source list.
+    pub fn icon(&self) -> &'static str {
+        match self {
+            SourceKind::Camera => "\u{25c9}",
+            SourceKind::DisplayCapture | SourceKind::WindowCapture | SourceKind::GameCapture => "\u{25a3}",
+            SourceKind::Image | SourceKind::ImageSlideshow => "\u{25a6}",
+            SourceKind::Media => "\u{25b6}",
+            SourceKind::Browser | SourceKind::PluginOverlay => "\u{25ce}",
+            SourceKind::Text => "T",
+            SourceKind::Color => "\u{25a0}",
+            SourceKind::AiCohost => "\u{2726}",
+            SourceKind::IphoneUsb | SourceKind::MobileCast => "\u{25af}",
+            _ => "\u{25aa}",
         }
     }
     /// Bahasa Indonesia label, plain words for non-technical users.
@@ -347,6 +362,7 @@ impl SourceKind {
                 | SourceKind::Guest
                 | SourceKind::PluginOverlay
                 | SourceKind::IphoneUsb
+                | SourceKind::AiCohost
         )
     }
 }
@@ -631,6 +647,10 @@ pub struct Profile {
     /// recording container: mp4 | mkv | flv
     #[serde(default = "default_record_format")]
     pub record_format: String,
+    /// First-run wizard done. Existing profiles default true so
+    /// upgraders are not nagged; brand-new profiles start false.
+    #[serde(default = "crate::extras::default_true")]
+    pub wizard_done: bool,
     /// multi-track recording (mix + mic + desktop + extras tracks)
     #[serde(default)]
     pub multitrack: bool,
@@ -817,6 +837,7 @@ impl Default for Profile {
             viewer_wishes: true,
             virtual_camera: false,
             record_format: default_record_format(),
+            wizard_done: false,
             multitrack: false,
             replay_secs: 0,
             youtube_enabled: false,
@@ -1087,6 +1108,7 @@ mod tests {
             SourceKind::Browser,
             SourceKind::Guest,
             SourceKind::PluginOverlay,
+            SourceKind::AiCohost,
         ] {
             assert!(kind.is_capture(), "{kind:?}");
         }
@@ -1119,7 +1141,7 @@ mod tests {
         assert_eq!(SourceKind::GameCapture.label_id(), "Tangkap Game");
         assert_eq!(SourceKind::Camera.label_id(), "Kamera");
         // English labels unchanged (saved source names rely on them).
-        assert_eq!(SourceKind::Camera.label(), "Video Capture Device");
+        assert_eq!(SourceKind::Camera.label(), "Camera");
         assert_eq!(SourceKind::DisplayCapture.label(), "Display Capture");
     }
 }

@@ -872,3 +872,77 @@ pub fn parse_dom_payload(payload: &str) -> (Vec<Event>, String) {
     };
     (events, stage)
 }
+
+/// Ximena's own AI-host head page (`ai-host-manusia.html`, her
+/// improved version with voice picker + text box), embedded verbatim
+/// and rendered as the Adi AI stage via the isolated browser
+/// (Browser Source CDP screencast). The head look is hers, not a
+/// re-render: AdiStudio only hides the page controls and drives
+/// mouth level / colour / gift reaction through the minimal bridge
+/// below. Face Cap head model by bannaflak (three.js examples, MIT;
+/// see THIRD_PARTY_NOTICES.md).
+pub const HEAD_HTML: &str = include_str!("../assets/ai-host-manusia.html");
+
+/// Minimal bridge appended to her page at runtime (her file on disk
+/// stays byte-identical). Hides the colour/voice/text controls from
+/// the stream and exposes `window.__adiSet(level, hex, gift)`:
+/// AdiStudio feeds the real TTS speech level, the panel colour, and
+/// gift reactions. Mouth motion reuses her own analyser path
+/// (`analis`/`sampel`), so jaw/funnel move exactly as in her file.
+pub const HEAD_BRIDGE_JS: &str = r#"
+<script>
+(function(){
+  var st=document.createElement('style');
+  st.textContent='#c,#suara,#teks{display:none!important}';
+  document.documentElement.appendChild(st);
+  ['c','suara','teks'].forEach(function(id){var e=document.getElementById(id); if(e)e.hidden=true;});
+  window.__adiLevel=0; window.__adiColor='';
+  try{
+    otomatis=false; ngomong=false; tahan=false;
+    sampel=new Uint8Array(512);
+    analis={fftSize:512,getByteTimeDomainData:function(a){
+      var lv=Math.max(0,Math.min(1,window.__adiLevel||0));
+      var t=performance.now()/1000;
+      for(var i=0;i<a.length;i++){
+        var v=Math.sin(i*0.55+t*22)*0.7+Math.sin(i*0.23-t*31)*0.3;
+        a[i]=128+Math.round(v*lv*110);
+      }
+    }};
+  }catch(e){}
+  window.__adiSet=function(level,hex,gift){
+    window.__adiLevel=level;
+    if(hex&&hex!==window.__adiColor){window.__adiColor=hex; try{warnai(hex);}catch(e){}}
+    if(gift&&!window.__adiGift){try{aksi='senang'; mulai=performance.now();}catch(e){}} window.__adiGift=!!gift;
+  };
+})();
+</script>
+"#;
+
+/// Her page + bridge, written to a temp file for the browser source.
+pub fn head_page_html() -> String {
+    let mut html = String::with_capacity(HEAD_HTML.len() + HEAD_BRIDGE_JS.len());
+    if let Some(pos) = HEAD_HTML.rfind("</body>") {
+        html.push_str(&HEAD_HTML[..pos]);
+        html.push_str(HEAD_BRIDGE_JS);
+        html.push_str(&HEAD_HTML[pos..]);
+    } else {
+        html.push_str(HEAD_HTML);
+        html.push_str(HEAD_BRIDGE_JS);
+    }
+    html
+}
+
+/// JS expression the browser thread evaluates ~10x/s to drive her
+/// head from AdiStudio state: TTS level, panel colour, gift burst.
+pub fn head_live_eval() -> String {
+    let hud = hud();
+    let c = head_color(&hud.color);
+    format!(
+        "window.__adiSet&&window.__adiSet({:.3},'#{:02x}{:02x}{:02x}',{})",
+        hud.level().clamp(0.0, 1.0),
+        c[0],
+        c[1],
+        c[2],
+        if hud.gift_active() { "true" } else { "false" }
+    )
+}

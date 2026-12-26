@@ -192,7 +192,7 @@ pub fn start_provider_cfg(
         Arc::new(Mutex::new(crate::browser::BrowserControl::default()));
     let state: SharedProvider = Arc::new(Mutex::new(ProviderState::default()));
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = match kind {
+    let inner_handle = match kind {
         SourceKind::Camera => {
             let state = state.clone();
             let stop = stop.clone();
@@ -263,8 +263,57 @@ pub fn start_provider_cfg(
                 crate::browser::run_browser_cfg(state, stop, &cfg, Some(bctl));
             }))
         }
+        SourceKind::AiCohost => {
+            // Ximena's own ai-host-manusia.html as the Adi AI stage,
+            // rendered by the isolated browser (Edge) at portrait
+            // 720x1280/30fps; AdiStudio drives mouth/colour/gift via
+            // live_eval. Ring style never spawns this (main.rs only
+            // collects it in head style).
+            let state = state.clone();
+            let stop = stop.clone();
+            Some(std::thread::spawn(move || {
+                let dir = std::env::temp_dir().join("adistudio-adi-ai-head");
+                let _ = std::fs::create_dir_all(&dir);
+                let page = dir.join("ai-host-manusia.html");
+                if std::fs::write(&page, crate::cohost::head_page_html()).is_err() {
+                    let mut st = state.lock().unwrap();
+                    st.error = Some("Could not write Adi AI head page".into());
+                    return;
+                }
+                let url = format!(
+                    "file:///{}",
+                    page.display().to_string().replace('\\', "/").trim_start_matches('/')
+                );
+                let cfg = crate::browser::BrowserConfig {
+                    url,
+                    width: 540,
+                    height: 960,
+                    fps_cap: 30,
+                    transparent: false,
+                    jpeg_quality: 85,
+                    live_eval: Some(crate::cohost::head_live_eval),
+                    ..Default::default()
+                };
+                crate::browser::run_browser_cfg(state, stop, &cfg, None);
+            }))
+        }
         _ => None,
     };
+    // Supervisor: a panicking provider thread (camera/browser/plugin)
+    // reports an error and stops only itself, never the app/LIVE.
+    let handle = inner_handle.map(|h| {
+        let state = state.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            if h.join().is_err() && !stop.load(Ordering::SeqCst) {
+                let mut st = state.lock().unwrap();
+                st.running = false;
+                st.error = Some(
+                    "Source stopped unexpectedly; toggle it off/on to restart it.".into(),
+                );
+            }
+        })
+    });
     Provider {
         state,
         stop,

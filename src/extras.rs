@@ -604,7 +604,11 @@ pub struct ProAudio {
     pub auto_makeup_enabled: bool,
     #[serde(default = "default_target_rms_db")]
     pub target_rms_db: f32,
+    /// RNNoise (nnnoiseless, BSD-3) fan/keyboard suppression on mic.
+    #[serde(default = "default_true")]
+    pub noise_suppression: bool,
 }
+pub fn default_true() -> bool { true }
 pub fn default_target_rms_db() -> f32 {
     -14.0
 }
@@ -631,6 +635,7 @@ impl Default for ProAudio {
             ducking_threshold_db: -35.0,
             auto_makeup_enabled: false,
             target_rms_db: -14.0,
+            noise_suppression: true,
         }
     }
 }
@@ -729,6 +734,9 @@ pub struct ProChain {
     eq_high: Biquad,
     eq_cfg: (f32, f32, f32),
     makeup_gain: f32,
+    denoise: Box<nnnoiseless::DenoiseState<'static>>,
+    denoise_in: Vec<f32>,
+    denoise_out: Vec<f32>,
 }
 impl ProChain {
     pub fn new(cfg: ProAudio) -> Self {
@@ -744,6 +752,9 @@ impl ProChain {
             eq_high: Biquad::shelf(6000.0, cfg.eq_high_db, 48000.0, false),
             eq_cfg: (cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db),
             makeup_gain: 1.0,
+            denoise: nnnoiseless::DenoiseState::new(),
+            denoise_in: Vec::new(),
+            denoise_out: Vec::new(),
         }
     }
     fn refresh_eq(&mut self) {
@@ -757,7 +768,35 @@ impl ProChain {
     }
     /// Process mic bus in place: gain -> gate -> EQ -> compressor ->
     /// limiter. Returns mic peak (for ducking sidechain).
+    /// RNNoise suppression (nnnoiseless, BSD-3-Clause): 48 kHz mono
+    /// 480-sample frames, ~10 ms latency, removes fan noise while
+    /// speaking (gate alone cannot). Stereo mic is downmixed to the
+    /// denoised mono signal on both channels.
+    fn denoise_mic(&mut self, pcm: &mut [f32]) {
+        const FRAME: usize = nnnoiseless::FRAME_SIZE;
+        for pair in pcm.chunks_exact(2) {
+            self.denoise_in.push((pair[0] + pair[1]) * 0.5 * 32768.0);
+        }
+        while self.denoise_in.len() >= FRAME {
+            let chunk: Vec<f32> = self.denoise_in.drain(..FRAME).collect();
+            let mut out = [0f32; FRAME];
+            self.denoise.process_frame(&mut out, &chunk);
+            self.denoise_out.extend(out.iter().map(|v| v / 32768.0));
+        }
+        for pair in pcm.chunks_exact_mut(2) {
+            let v = if self.denoise_out.is_empty() {
+                0.0
+            } else {
+                self.denoise_out.remove(0)
+            };
+            pair[0] = v;
+            pair[1] = v;
+        }
+    }
     pub fn process_mic(&mut self, pcm: &mut [f32]) -> f32 {
+        if self.cfg.noise_suppression {
+            self.denoise_mic(pcm);
+        }
         if !self.cfg.enabled {
             return pcm.iter().fold(0f32, |a, s| a.max(s.abs()));
         }
@@ -3737,7 +3776,7 @@ mod tests {
     #[test]
     fn yunet_ml_detects_real_pd_portrait() {
         // Public-domain portrait (Emma Albani 1899, Wikimedia).
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/portrait_pd.jpg");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/portrait_pd.jpg");
         let img = image::open(path).expect("pd portrait fixture").to_rgba8();
         let (w, h) = img.dimensions();
         let frame = Frame {
@@ -3774,10 +3813,31 @@ mod tests {
     }
 
     #[test]
+    fn rnnoise_reduces_fan_noise() {
+        let cfg = ProAudio { noise_suppression: true, ..Default::default() };
+        let mut chain = ProChain::new(cfg);
+        let mut seed = 0x12345678u32;
+        let mut rms_in = 0.0f32; let mut rms_out = 0.0f32; let mut n = 0usize;
+        for _ in 0..100 {
+            let mut pcm: Vec<f32> = (0..960).map(|_| {
+                seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                ((seed as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.1
+            }).collect();
+            rms_in += pcm.iter().map(|v| v * v).sum::<f32>();
+            chain.process_mic(&mut pcm);
+            rms_out += pcm.iter().map(|v| v * v).sum::<f32>();
+            n += pcm.len();
+        }
+        let (ri, ro) = ((rms_in / n as f32).sqrt(), (rms_out / n as f32).sqrt());
+        assert!(ro < ri * 0.7, "fan noise not reduced: in {ri} out {ro}");
+    }
+
+    #[test]
     fn pro_audio_gate_comp_limiter_ducking() {
         let cfg = ProAudio {
             enabled: true,
             ducking_enabled: true,
+            noise_suppression: false, // sine is not speech; RNNoise would eat it
             ..Default::default()
         };
         let mut chain = ProChain::new(cfg);
@@ -4043,6 +4103,7 @@ mod loudness_tests {
         cfg.gate_threshold_db = -80.0;
         cfg.comp_threshold_db = 0.0;
         cfg.comp_makeup_db = 0.0;
+        cfg.noise_suppression = false;
         let mut chain = ProChain::new(cfg);
         // quiet -34 dB RMS-ish sine, stereo interleaved
         let mut last_rms = 0.0f32;

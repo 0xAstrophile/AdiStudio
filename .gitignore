@@ -1,0 +1,8 @@
+/target
+/release-*/
+*.exe
+*.zip
+# NOTE: tests/fixtures/*.db and *.jpg are fake test fixtures and
+# MUST stay committed (cargo test needs them from a clean clone).
+!tests/fixtures/*.db
+!tests/fixtures/*.jpg
