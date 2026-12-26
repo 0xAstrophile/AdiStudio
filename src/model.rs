@@ -721,7 +721,7 @@ pub struct Profile {
     pub pin_join_bar: bool,
     #[serde(default = "default_chatbox_message_limit")]
     pub chatbox_message_limit: u32,
-    /// AI Co-host (Jarvis): one-click, template brain by default.
+    /// AI Co-host (Adi AI): one-click, template brain by default.
     #[serde(default)]
     pub cohost_enabled: bool,
     #[serde(default = "default_cohost_name")]
@@ -747,13 +747,18 @@ pub struct Profile {
     /// default) or "ring" (small corner overlay).
     #[serde(default = "default_cohost_style")]
     pub cohost_style: String,
+    /// Natural Indonesian neural voice: "ardi" (male, default) or
+    /// "gadis" (female), via Edge Read Aloud; local TTS fallback.
+    #[serde(default = "default_cohost_voice")]
+    pub cohost_voice: String,
 }
-pub fn default_cohost_name() -> String { "Jarvis".into() }
-pub fn default_cohost_persona() -> String { "jarvis".into() }
+pub fn default_cohost_name() -> String { "Adi AI".into() }
+pub fn default_cohost_persona() -> String { "adi-ai".into() }
 pub fn default_cohost_cooldown() -> u32 { 8 }
 pub fn default_cohost_volume() -> f32 { 1.0 }
 pub fn default_cohost_color() -> String { "orange".into() }
 pub fn default_cohost_style() -> String { "head".into() }
+pub fn default_cohost_voice() -> String { "ardi".into() }
 pub fn default_live_feed_filter() -> String { "all".into() }
 pub fn default_live_feed_font_px() -> f32 { 11.5 }
 pub fn default_popout_opacity() -> f32 { 1.0 }
@@ -857,6 +862,7 @@ impl Default for Profile {
             cohost_volume: 1.0,
             cohost_color: default_cohost_color(),
             cohost_style: default_cohost_style(),
+            cohost_voice: default_cohost_voice(),
         };
         let mut main = Scene {
             name: "Main".into(),

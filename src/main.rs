@@ -116,6 +116,13 @@ fn load_profile() -> Profile {
             if p.record_dir.is_empty() {
                 p.record_dir = default_record_dir();
             }
+            // Bot renamed Adi AI (1.0.22): migrate old stored name.
+            if p.cohost_name.trim().eq_ignore_ascii_case("jarvis") {
+                p.cohost_name = "Adi AI".into();
+            }
+            if p.cohost_persona == "jarvis" {
+                p.cohost_persona = "adi-ai".into();
+            }
             p.active_scene = p.active_scene.min(p.scenes.len() - 1);
             p.normalize_output_preset();
             return p;
@@ -346,6 +353,13 @@ struct AdiStudio {
     cohost_last_event: Instant,
     cohost_speaking_until: Instant,
     cohost_recent: std::collections::VecDeque<(String, String)>,
+    /// Last LiveFeed seq already fed to Adi AI (chat/gift/like/share).
+    cohost_feed_seq: u64,
+    /// Aggregated like burst awaiting one thanks (never spam).
+    cohost_like_burst: u64,
+    cohost_like_user: String,
+    cohost_like_since: Instant,
+    cohost_last_social_thanks: Instant,
 }
 
 
@@ -527,6 +541,11 @@ impl AdiStudio {
             cohost_last_event: Instant::now(),
             cohost_speaking_until: Instant::now(),
             cohost_recent: std::collections::VecDeque::new(),
+            cohost_feed_seq: 0,
+            cohost_like_burst: 0,
+            cohost_like_user: String::new(),
+            cohost_like_since: Instant::now(),
+            cohost_last_social_thanks: Instant::now() - Duration::from_secs(120),
         };
         app.language_id = app.profile.language_id;
         app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
@@ -591,7 +610,7 @@ impl AdiStudio {
         let idx = self.profile.active_scene;
         &mut self.profile.scenes[idx]
     }
-    // ---------- AI Co-host (Jarvis) ----------
+    // ---------- AI Co-host (Adi AI) ----------
     fn cohost_brain(&mut self) -> &mut cohost::Brain {
         if self.cohost_brain.is_none() {
             self.cohost_brain = Some(cohost::Brain::new(
@@ -748,6 +767,7 @@ impl AdiStudio {
             }
             if let Some(tts) = &self.tts {
                 *tts.volume.lock().unwrap() = self.profile.cohost_volume;
+                *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
                 tts.speak(&reply);
             }
         }
@@ -767,8 +787,8 @@ impl AdiStudio {
         if username.trim().is_empty() {
             self.cohost_status = self
                 .tr2(
-                    "Jarvis on (template brain). Sign in first so Jarvis can read your LIVE comments; manual test below works now.",
-                    "Jarvis nyala (otak template). Masuk dulu supaya Jarvis bisa baca komentar LIVE kamu; tes manual di bawah langsung jalan.",
+                    "Adi AI on (template brain). Sign in first so Adi AI can read your LIVE comments; manual test below works now.",
+                    "Adi AI nyala (otak template). Masuk dulu supaya Adi AI bisa baca komentar LIVE kamu; tes manual di bawah langsung jalan.",
                 )
                 .into();
             return;
@@ -778,13 +798,13 @@ impl AdiStudio {
             Ok(_) => {
                 self.cohost_status = self
                     .tr2(
-                        "Jarvis on. Reading comments from your LIVE page in the isolated window.",
-                        "Jarvis nyala. Membaca komentar dari halaman LIVE kamu di jendela terisolasi.",
+                        "Adi AI on. Reading comments from your LIVE page in the isolated window.",
+                        "Adi AI nyala. Membaca komentar dari halaman LIVE kamu di jendela terisolasi.",
                     )
                     .into();
             }
             Err(e) => {
-                self.cohost_status = format!("Jarvis nyala (template). Jendela LIVE gagal dibuka: {e}");
+                self.cohost_status = format!("Adi AI nyala (template). Jendela LIVE gagal dibuka: {e}");
                 return;
             }
         }
@@ -853,22 +873,124 @@ impl AdiStudio {
                 style: self.profile.cohost_style.clone(),
                 ..Default::default()
             });
-            self.cohost_status = self.tr2("Jarvis off.", "Jarvis mati.").into();
+            self.cohost_status = self.tr2("Adi AI off.", "Adi AI mati.").into();
         }
     }
     fn cohost_tick(&mut self) {
         if !self.profile.cohost_enabled {
             return;
         }
-        // DOM comment reader is Jarvis's main chat path (the signed
+        // DOM comment reader is Adi AI's main chat path (the signed
         // im/fetch feed may be refused): auto-connect/retry while
-        // Jarvis is on and signed in, e.g. right after Start Streaming.
+        // Adi AI is on and signed in, e.g. right after Start Streaming.
         if self.cohost_reader_rx.is_none()
             && self.session.as_ref().map(|s| s.is_logged_in()).unwrap_or(false)
             && self.cohost_reader_last_try.elapsed() > Duration::from_secs(15)
         {
             self.cohost_reader_last_try = Instant::now();
             self.cohost_start_reader();
+        }
+        // LiveFeed events (Euler-signed webcast: chat/gift/like/
+        // share/follow/join) feed Adi AI directly; DOM reader is
+        // the backup path. Likes aggregate into one thanks.
+        {
+            let events: Vec<platform::LiveEvent> = {
+                let st = self.live.state.lock().unwrap();
+                st.events
+                    .iter()
+                    .filter(|e| e.seq > self.cohost_feed_seq)
+                    .cloned()
+                    .collect()
+            };
+            for e in events {
+                self.cohost_feed_seq = self.cohost_feed_seq.max(e.seq);
+                let banned = self.profile.cohost_banned.clone();
+                match e.kind.as_str() {
+                    "chat" => {
+                        self.cohost_note_chat(&e.user.clone(), &e.text.clone());
+                        if self.cohost_queue.push(
+                            cohost::Event {
+                                user: e.user.clone(),
+                                text: e.text.clone(),
+                                priority: cohost::Priority::Comment,
+                                gift_name: String::new(),
+                            },
+                            &banned,
+                        ) {
+                            self.cohost_last_event = Instant::now();
+                        }
+                    }
+                    "gift" => {
+                        if self.cohost_queue.push(
+                            cohost::Event {
+                                user: e.user.clone(),
+                                text: e.text.clone(),
+                                priority: cohost::Priority::Gift,
+                                gift_name: String::new(),
+                            },
+                            &banned,
+                        ) {
+                            self.cohost_last_event = Instant::now();
+                        }
+                    }
+                    "share" | "follow" => {
+                        if self.cohost_last_social_thanks.elapsed() > Duration::from_secs(20) {
+                            self.cohost_last_social_thanks = Instant::now();
+                            self.cohost_queue.push(
+                                cohost::Event {
+                                    user: e.user.clone(),
+                                    text: String::new(),
+                                    priority: cohost::Priority::Social,
+                                    gift_name: e.kind.clone(),
+                                },
+                                &banned,
+                            );
+                            self.cohost_last_event = Instant::now();
+                        }
+                    }
+                    "like" => {
+                        let n: u64 = e.text.parse().unwrap_or(1);
+                        if self.cohost_like_burst == 0 {
+                            self.cohost_like_since = Instant::now();
+                        }
+                        self.cohost_like_burst += n;
+                        self.cohost_like_user = e.user.clone();
+                    }
+                    "join" => {
+                        self.cohost_queue.push(
+                            cohost::Event {
+                                user: e.user.clone(),
+                                text: String::new(),
+                                priority: cohost::Priority::NewViewer,
+                                gift_name: String::new(),
+                            },
+                            &banned,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // Flush aggregated likes: one thanks per burst / 30 s.
+            if self.cohost_like_burst >= 15
+                || (self.cohost_like_burst > 0
+                    && self.cohost_like_since.elapsed() > Duration::from_secs(30))
+            {
+                if self.cohost_last_social_thanks.elapsed() > Duration::from_secs(20) {
+                    self.cohost_last_social_thanks = Instant::now();
+                    let user = std::mem::take(&mut self.cohost_like_user);
+                    self.cohost_queue.push(
+                        cohost::Event {
+                            user,
+                            text: String::new(),
+                            priority: cohost::Priority::Social,
+                            gift_name: "like".into(),
+                        },
+                        "",
+                    );
+                    self.cohost_last_event = Instant::now();
+                }
+                self.cohost_like_burst = 0;
+            }
         }
         let mut incoming: Vec<cohost::Event> = Vec::new();
         if let Some(rx) = &self.cohost_reader_rx {
@@ -960,7 +1082,7 @@ impl AdiStudio {
     }
     fn cohost_dialog(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        egui::Window::new(self.tr2("AI Co-host — Jarvis", "AI Co-host — Jarvis"))
+        egui::Window::new(self.tr2("AI Co-host — Adi AI", "AI Co-host — Adi AI"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -976,9 +1098,9 @@ impl AdiStudio {
                 let on = self.profile.cohost_enabled;
                 let btn = egui::Button::new(
                     egui::RichText::new(if on {
-                        self.tr2("Turn Jarvis OFF", "Matikan Jarvis")
+                        self.tr2("Turn Adi AI OFF", "Matikan Adi AI")
                     } else {
-                        self.tr2("Turn Jarvis ON", "Nyalakan Jarvis")
+                        self.tr2("Turn Adi AI ON", "Nyalakan Adi AI")
                     })
                     .color(egui::Color32::WHITE)
                     .strong(),
@@ -1035,6 +1157,21 @@ impl AdiStudio {
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label(self.tr2("Voice", "Suara"));
+                    for (key, en, id) in [
+                        ("ardi", "Ardi (male, natural)", "Ardi (pria, natural)"),
+                        ("gadis", "Gadis (female, natural)", "Gadis (wanita, natural)"),
+                    ] {
+                        let active = self.profile.cohost_voice == key;
+                        if ui.selectable_label(active, self.tr2(en, id)).clicked() && !active {
+                            self.profile.cohost_voice = key.into();
+                            if let Some(tts) = &self.tts {
+                                *tts.voice.lock().unwrap() = key.into();
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
                     if ui
                         .button(self.tr2("Test voice", "Tes suara"))
                         .clicked()
@@ -1044,10 +1181,11 @@ impl AdiStudio {
                         }
                         if let Some(tts) = &self.tts {
                             *tts.volume.lock().unwrap() = self.profile.cohost_volume;
-                            tts.speak("Halo, aku Jarvis. Suaraku harusnya terdengar sekarang.");
+                            *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
+                            tts.speak("Halo, aku Adi AI. Suaraku harusnya terdengar sekarang.");
                         }
                     }
-                    let lbl_vol = self.tr2("Jarvis volume", "Volume Jarvis");
+                    let lbl_vol = self.tr2("Adi AI volume", "Volume Adi AI");
                     ui.add(
                         egui::Slider::new(&mut self.profile.cohost_volume, 0.0..=1.5)
                             .text(lbl_vol),
@@ -1062,8 +1200,8 @@ impl AdiStudio {
                 } else {
                     ui.label(
                         egui::RichText::new(self.tr2(
-                            "Voice: press Test voice - Jarvis speaks on your speaker and into the LIVE mix.",
-                            "Suara: tekan Tes suara - Jarvis bicara di speaker kamu dan masuk mix LIVE.",
+                            "Voice: press Test voice - Adi AI speaks on your speaker and into the LIVE mix.",
+                            "Suara: tekan Tes suara - Adi AI bicara di speaker kamu dan masuk mix LIVE.",
                         ))
                         .color(DIM)
                         .size(11.5),
@@ -1085,8 +1223,8 @@ impl AdiStudio {
                     )
                 });
                 ui.label(self.tr2(
-                    "1. Try the manual test below - Jarvis should speak and the HUD caption should change.",
-                    "1. Coba tes manual di bawah - Jarvis harus bersuara dan caption HUD berubah.",
+                    "1. Try the manual test below - Adi AI should speak and the HUD caption should change.",
+                    "1. Coba tes manual di bawah - Adi AI harus bersuara dan caption HUD berubah.",
                 ));
                 ui.horizontal(|ui| {
                     ui.label(if self.profile.cohost_style != "ring" {
@@ -1119,8 +1257,8 @@ impl AdiStudio {
                     }
                 });
                 ui.label(self.tr2(
-                    "4. Press Start Streaming (red button, bottom right). Jarvis runs the show alone from there; this panel is only mute/stop.",
-                    "4. Tekan Start Streaming (tombol merah kanan bawah). Jarvis jalan sendiri dari situ; panel ini cuma buat mute/stop.",
+                    "4. Press Start Streaming (red button, bottom right). Adi AI runs the show alone from there; this panel is only mute/stop.",
+                    "4. Tekan Start Streaming (tombol merah kanan bawah). Adi AI jalan sendiri dari situ; panel ini cuma buat mute/stop.",
                 ));
                 let reader_stage = self.cohost_reader_status.lock().unwrap().clone();
                 if !reader_stage.is_empty() {
@@ -1134,13 +1272,13 @@ impl AdiStudio {
                         )
                     } else if self.session.is_none() {
                         self.tr2(
-                            "Comment reader: sign in first, then turn Jarvis on.",
-                            "Pembaca komentar: masuk dulu, lalu nyalakan Jarvis.",
+                            "Comment reader: sign in first, then turn Adi AI on.",
+                            "Pembaca komentar: masuk dulu, lalu nyalakan Adi AI.",
                         )
                     } else {
                         self.tr2(
-                            "Comment reader: starts when Jarvis is on and you go LIVE.",
-                            "Pembaca komentar: mulai saat Jarvis nyala dan kamu LIVE.",
+                            "Comment reader: starts when Adi AI is on and you go LIVE.",
+                            "Pembaca komentar: mulai saat Adi AI nyala dan kamu LIVE.",
                         )
                     })
                     .color(DIM)
@@ -1190,8 +1328,8 @@ impl AdiStudio {
                             self.cohost_last_speak = Instant::now() - Duration::from_secs(60);
                             self.cohost_speaking_until = Instant::now();
                             self.cohost_status = self.tr2(
-                                "Test comment sent - Jarvis is answering (voice + HUD caption).",
-                                "Komentar tes terkirim - Jarvis menjawab (suara + caption HUD).",
+                                "Test comment sent - Adi AI is answering (voice + HUD caption).",
+                                "Komentar tes terkirim - Adi AI menjawab (suara + caption HUD).",
                             ).into();
                         }
                         Err("empty") => {
@@ -1202,8 +1340,8 @@ impl AdiStudio {
                         }
                         Err(_) => {
                             self.cohost_status = self.tr2(
-                                "Test comment contains a banned/profane word, so Jarvis skipped it.",
-                                "Komentar tes mengandung kata terlarang/kasar, jadi Jarvis melewatinya.",
+                                "Test comment contains a banned/profane word, so Adi AI skipped it.",
+                                "Komentar tes mengandung kata terlarang/kasar, jadi Adi AI melewatinya.",
                             ).into();
                         }
                     }
@@ -1221,7 +1359,7 @@ impl AdiStudio {
                         .selected_text(current.label())
                         .show_ui(ui, |ui| {
                             for p in [
-                                cohost::Persona::Jarvis,
+                                cohost::Persona::AdiAi,
                                 cohost::Persona::Penyayang,
                                 cohost::Persona::Penjilat,
                                 cohost::Persona::Sarjana,
@@ -1254,8 +1392,8 @@ impl AdiStudio {
                 ui.separator();
                 ui.label(egui::RichText::new(self.tr2("Gemini API key (optional, free quota)", "Gemini API key (opsional, kuota gratis)")).strong());
                 ui.label(egui::RichText::new(self.tr2(
-                    "Jarvis works without a key. With your own free key from Google AI Studio (aistudio.google.com/apikey) replies get smarter; free quota is limited per day, and Jarvis falls back to template automatically. Key is stored DPAPI-local, never shown in full or logged.",
-                    "Jarvis jalan tanpa key. Dengan key gratis milikmu dari Google AI Studio (aistudio.google.com/apikey) jawaban lebih pintar; kuota gratis terbatas per hari, dan Jarvis otomatis balik ke template. Key disimpan DPAPI lokal, tidak pernah ditampilkan utuh/di-log.",
+                    "Adi AI works without a key. With your own free key from Google AI Studio (aistudio.google.com/apikey) replies get smarter; free quota is limited per day, and Adi AI falls back to template automatically. Key is stored DPAPI-local, never shown in full or logged.",
+                    "Adi AI jalan tanpa key. Dengan key gratis milikmu dari Google AI Studio (aistudio.google.com/apikey) jawaban lebih pintar; kuota gratis terbatas per hari, dan Adi AI otomatis balik ke template. Key disimpan DPAPI lokal, tidak pernah ditampilkan utuh/di-log.",
                 )).color(DIM).size(11.5));
                 if let Some(key) = cohost::load_gemini_key() {
                     ui.horizontal(|ui| {
@@ -1403,7 +1541,7 @@ impl AdiStudio {
                     self.live.connect(sess.clone(), sess.username.clone());
                 }
             }
-            // Jarvis DOM reader attaches to the LIVE page automatically.
+            // Adi AI DOM reader attaches to the LIVE page automatically.
             if self.profile.cohost_enabled {
                 self.cohost_reader_last_try = Instant::now() - Duration::from_secs(60);
                 self.cohost_start_reader();
@@ -4628,7 +4766,14 @@ impl AdiStudio {
                                         if p.record_dir.is_empty() {
                                             p.record_dir = default_record_dir();
                                         }
-                                        p.active_scene = p.active_scene.min(p.scenes.len() - 1);
+                                        // Bot renamed Adi AI (1.0.22): migrate old stored name.
+            if p.cohost_name.trim().eq_ignore_ascii_case("jarvis") {
+                p.cohost_name = "Adi AI".into();
+            }
+            if p.cohost_persona == "jarvis" {
+                p.cohost_persona = "adi-ai".into();
+            }
+            p.active_scene = p.active_scene.min(p.scenes.len() - 1);
                                         self.program_scene = p.active_scene;
                                         self.profile = p;
                                         self.selected_source = None;
@@ -7591,7 +7736,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(format!("Plugin entry: {}", src.media_path)).size(11.5).color(DIM));
                     }
                     SourceKind::AiCohost => {
-                        ui.label(egui::RichText::new(self.tr2("Jarvis HUD. Control in AI Co-host panel (top bar).", "HUD Jarvis. Atur di panel AI Co-host (bar atas).")).size(11.5).color(DIM));
+                        ui.label(egui::RichText::new(self.tr2("Adi AI HUD. Control in AI Co-host panel (top bar).", "HUD Adi AI. Atur di panel AI Co-host (bar atas).")).size(11.5).color(DIM));
                     }
                 }
                 ui.add_space(6.0);
@@ -8757,7 +8902,7 @@ fn cli_modes(args: &[String]) -> Option<i32> {
             .to_string();
         cohost::set_hud(cohost::HudState {
             enabled: true,
-            name: "Jarvis".into(),
+            name: "Adi AI".into(),
             caption: "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into(),
             viewer: "Rina".into(),
             question_user: "Rina".into(),
@@ -8804,6 +8949,26 @@ fn cli_modes(args: &[String]) -> Option<i32> {
                 eprintln!("render-cohost failed: {e}");
                 return Some(1);
             }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--tts-test") {
+        // --tts-test <ardi|gadis> <out.wav> <text...>
+        let voice = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("ardi");
+        let out = args.get(pos + 2).cloned().unwrap_or_else(|| "tts-test.wav".into());
+        let text = args[pos + 3..].join(" ");
+        let text = if text.trim().is_empty() {
+            "Halo semuanya, selamat datang! Aku Adi AI, yang nemenin kalian LIVE hari ini.".to_string()
+        } else { text };
+        match extras::synthesize_edge_tts_wav(&text, voice) {
+            Ok(wav) => {
+                let secs = (wav.len().saturating_sub(44)) as f64 / (24000.0 * 2.0);
+                match std::fs::write(&out, &wav) {
+                    Ok(()) => println!("tts-test voice={voice} bytes={} dur~{secs:.1}s wrote {out}", wav.len()),
+                    Err(e) => { eprintln!("tts-test write failed: {e}"); return Some(1); }
+                }
+                return Some(0);
+            }
+            Err(e) => { eprintln!("tts-test failed: {e}"); return Some(1); }
         }
     }
     if args.iter().any(|a| a == "--bench-preview") {

@@ -133,3 +133,19 @@ Unlicense / Unicode). No GPL code is included.
   Unicode; audited 2026-12-26, no copyleft-required packages).
 - Apple Mobile Device Service / Apple Devices is user-installed
   Apple software; AdiStudio does not bundle Apple binaries.
+
+## 1.0.22 additions
+
+- **symphonia** 0.5 (MPL-2.0): MP3 decoding for the natural
+  Indonesian neural voice audio.
+- Chat/gift/like/share event technique (Euler Stream signing with
+  room id only, displayText follow/share split, like aggregation)
+  learned from **klucilla/teddytravolta** (MIT, Copyright (c) 2026
+  klucilla) and its tiktok-live-connector dependency; AdiStudio's
+  implementation is its own Rust code. The account session is never
+  sent to the signing service.
+- Natural voice uses Microsoft Edge Read Aloud neural voices
+  (id-ID-ArdiNeural / id-ID-GadisNeural) via its unofficial service
+  endpoint, free without an API key; it can change or refuse, and
+  AdiStudio falls back to local TTS. No commercial license is
+  claimed for that service.

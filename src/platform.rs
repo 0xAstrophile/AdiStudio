@@ -628,6 +628,28 @@ fn encode_varint(out: &mut Vec<u8>, mut v: u64) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn social_kind_share_vs_follow() {
+        // displayText guidance key mentioning share -> share.
+        let mut body = Vec::new();
+        proto_encode_bytes_field(&mut body, 1, b"pm_mt_guidance_share");
+        assert_eq!(social_kind(&body), "share");
+        let mut body2 = Vec::new();
+        proto_encode_bytes_field(&mut body2, 1, b"pm_mt_guidance_follow");
+        assert_eq!(social_kind(&body2), "follow");
+    }
+
+    #[test]
+    fn euler_fetch_builds_ws_url() {
+        let mut body = Vec::new();
+        proto_encode_bytes_field(&mut body, 2, b"12345");
+        proto_encode_bytes_field(&mut body, 5, b"ext-abc");
+        proto_encode_bytes_field(&mut body, 8, b"wss://webcast-ws.example.com/ws");
+        let url = build_ws_url_from_fetch(&body, "999").unwrap();
+        assert!(url.starts_with("wss://webcast-ws.example.com/ws?room_id=999"), "{url}");
+        assert!(url.contains("cursor=12345") && url.contains("internal_ext=ext-abc"), "{url}");
+    }
+
+    #[test]
     fn live_seq_cursor_survives_ring_cap() {
         let feed = super::LiveFeed::new();
         for i in 0..305 {
@@ -649,7 +671,7 @@ mod tests {
         // Ximena's real LIVE 2026-12-26: HTTP 200, 0 bytes.
         let e = super::im_fetch_refusal("7300000000000000000", 200, "-", &[]);
         assert!(e.contains("im/fetch HTTP 200, 0 bytes"));
-        assert!(e.contains("room 7300000000000000000"));
+        assert!(!e.contains("7300000000000000000"), "room id must never be displayed");
         assert!(e.contains("request signing"));
         assert!(e.contains("LIVE/stream kamu tetap jalan"));
         // Deterministic refusal: no reconnect spam.
@@ -1030,7 +1052,7 @@ impl LiveFeed {
                     {
                         let mut st = feed.state.lock().unwrap();
                         st.room_id = room_id.clone();
-                        st.status = format!("Room {room_id} found, opening event stream...");
+                        st.status = "Room found, opening event stream...".into();
                     }
                     run_webcast_ws(&feed, &session, &room_id)
                 });
@@ -1186,14 +1208,131 @@ pub fn im_fetch_refusal(room_id: &str, status: u16, content_type: &str, body: &[
         format!("body starts: {preview}")
     };
     format!(
-        "Chat Live Feed tidak tersambung: platform menolak membuka stream chat (im/fetch HTTP {status}, {} bytes, content-type {content_type}, room {room_id}; {preview}). Endpoint ini butuh request signing yang tidak bisa dibuat AdiStudio secara clean-room, jadi chat/gift tidak bisa dibaca dari sini dan tidak ditampilkan palsu. LIVE/stream kamu tetap jalan; pantau chat sementara dari HP/app resmi.",
+        "Chat Live Feed tidak tersambung: platform menolak membuka stream chat (im/fetch HTTP {status}, {} bytes, content-type {content_type}, {preview}). Endpoint ini butuh request signing yang tidak bisa dibuat AdiStudio secara clean-room, jadi chat/gift tidak bisa dibaca dari sini dan tidak ditampilkan palsu. LIVE/stream kamu tetap jalan; pantau chat sementara dari HP/app resmi.",
         body.len()
     )
+}
+
+
+/// Technique ported from the MIT teddytravolta project (which uses
+/// tiktok-live-connector): the webcast websocket URL is obtained
+/// from the Euler Stream signing service with ONLY the room id --
+/// the account session is never sent to the third party. The
+/// response is the same ProtoMessageFetchResult protobuf; its
+/// x-set-tt-cookie header carries the cookies for the ws handshake.
+/// Attribution: klucilla/teddytravolta (MIT), isaackogan Euler Stream.
+fn fetch_ws_url_euler(room_id: &str) -> Result<(String, String), String> {
+    let path = format!(
+        "/webcast/fetch/?client=ttlive-node&uuc=1&room_id={room_id}"
+    );
+    let resp = https_request(
+        "GET",
+        "tiktok.eulerstream.com",
+        &path,
+        &[("User-Agent".into(), USER_AGENT.into())],
+        None,
+    )?;
+    if resp.status == 429 {
+        return Err("Sign server rate limit reached. Try again later.".into());
+    }
+    if resp.status != 200 {
+        return Err(format!(
+            "Sign server refused (HTTP {}). Chat/gift cannot connect right now.",
+            resp.status
+        ));
+    }
+    let cookies = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-set-tt-cookie"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let ws_url = build_ws_url_from_fetch(&resp.body, room_id)
+        .ok_or("Sign server response had no websocket URL")?;
+    Ok((ws_url, cookies))
+}
+
+/// Build the webcast ws URL from a ProtoMessageFetchResult body:
+/// pushServer string + cursor/internalExt/routeParams fields, or a
+/// ready-made wss:// URL when the body carries one.
+pub fn build_ws_url_from_fetch(body: &[u8], room_id: &str) -> Option<String> {
+    if let Some(url) = extract_ws_url(body) {
+        if url.contains("room_id=") || url.contains('?') {
+            return Some(url);
+        }
+    }
+    let fields = proto_decode(body);
+    let mut push_server = String::new();
+    let mut cursor = String::new();
+    let mut internal_ext = String::new();
+    let mut route: Vec<(String, String)> = Vec::new();
+    for (f, v) in &fields {
+        match (f, v) {
+            (2, ProtoValue::Bytes(b)) => {
+                cursor = String::from_utf8_lossy(b).to_string();
+            }
+            (5, ProtoValue::Bytes(b)) => {
+                internal_ext = String::from_utf8_lossy(b).to_string();
+            }
+            (7, ProtoValue::Bytes(b)) | (8, ProtoValue::Bytes(b)) => {
+                // routeParams map entry {1=key,2=value} or pushServer.
+                let entry = proto_decode(b);
+                let k = proto_string(&entry, 1).unwrap_or_default();
+                let val = proto_string(&entry, 2).unwrap_or_default();
+                if !k.is_empty() && !val.is_empty() && !k.starts_with("wss://") {
+                    route.push((k, val));
+                } else if let Ok(text) = String::from_utf8(b.clone()) {
+                    if text.starts_with("wss://") {
+                        push_server = text;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if push_server.is_empty() {
+        // Scan every string field for the push server host.
+        for (_, v) in &fields {
+            if let ProtoValue::Bytes(b) = v {
+                if let Ok(text) = String::from_utf8(b.clone()) {
+                    if text.starts_with("wss://") {
+                        push_server = text;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if push_server.is_empty() {
+        return None;
+    }
+    let sep = if push_server.contains('?') { "&" } else { "?" };
+    let mut url = format!(
+        "{push_server}{sep}room_id={room_id}&resp_content_type=protobuf"
+    );
+    if !cursor.is_empty() {
+        url.push_str(&format!("&cursor={}", url_encode(&cursor)));
+    }
+    if !internal_ext.is_empty() {
+        url.push_str(&format!("&internal_ext={}", url_encode(&internal_ext)));
+    }
+    for (k, v) in route {
+        url.push_str(&format!("&{}={}", url_encode(&k), url_encode(&v)));
+    }
+    Some(url)
 }
 
 /// Fetch webcast websocket URL + cursor via im/fetch (publicly
 /// documented webcast protocol shape).
 fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), String> {
+    // Euler signing first (teddytravolta technique, no session sent);
+    // signed im/fetch with own session only as fallback.
+    match fetch_ws_url_euler(room_id) {
+        Ok(pair) => return Ok(pair),
+        Err(euler_err) => {
+            let _ = euler_err;
+        }
+    }
     let path = format!(
         "/webcast/im/fetch/?aid=1988&app_language=en&app_name=tiktok_web&browser_language=en-US&browser_name=Mozilla&browser_platform=Win32&channel=tiktok_web&cookie_enabled=true&device_platform=web_pc&history_comment_count=6&identity=audience&internal_ext=&is_fullscreen=false&is_page_visible=true&language=en&last_rtt=0&live_id=12&os=windows&priority_region=&region=ID&resp_content_type=protobuf&room_id={room_id}&screen_height=1080&screen_width=1920&tz_name=Asia%2FJakarta&webcast_language=en&webcast_sdk_version=1.3.0"
     );
@@ -1243,11 +1382,11 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String), St
             .unwrap_or("-");
         return Err(im_fetch_refusal(room_id, resp.status, ct, &resp.body));
     }
-    Ok((ws_url, internal_ext))
+    Ok((ws_url, session.cookie_header()))
 }
 
 fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(), String> {
-    let (ws_url, _ext) = fetch_ws_url(session, room_id)?;
+    let (ws_url, ws_cookies) = fetch_ws_url(session, room_id)?;
     // parse wss://host/path?query
     let rest = ws_url.trim_start_matches("wss://");
     let (host, path) = match rest.find('/') {
@@ -1270,7 +1409,7 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
     let key = base64_encode(&[7u8; 16]);
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {USER_AGENT}\r\nCookie: {}\r\n\r\n",
-        session.cookie_header()
+        ws_cookies
     );
     io.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     io.flush().ok();
@@ -1336,7 +1475,7 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
     Ok(())
 }
 
-fn ws_read_frame(io: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, String> {
+pub(crate) fn ws_read_frame(io: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, String> {
     let mut h = [0u8; 2];
     match io.read_exact(&mut h) {
         Ok(()) => {}
@@ -1382,7 +1521,7 @@ fn ws_read_frame(io: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, String> {
     Ok(Some((opcode, payload)))
 }
 
-fn ws_write_frame(io: &mut impl Write, opcode: u8, payload: &[u8]) -> Result<(), String> {
+pub(crate) fn ws_write_frame(io: &mut impl Write, opcode: u8, payload: &[u8]) -> Result<(), String> {
     let mut out = vec![0x80 | opcode];
     let mask = [0x12u8, 0x34, 0x56, 0x78];
     if payload.len() < 126 {
@@ -1474,6 +1613,35 @@ fn user_name(body_fields: &[(u32, ProtoValue)], field: u32) -> String {
     "viewer".into()
 }
 
+/// "share" when the social message guidance key mentions sharing,
+/// otherwise "follow" (displayText key technique).
+pub fn social_kind(body: &[u8]) -> &'static str {
+    fn scan(data: &[u8], depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        for (_, v) in proto_decode(data) {
+            if let ProtoValue::Bytes(b) = v {
+                if let Ok(text) = String::from_utf8(b.clone()) {
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("share") && (lower.contains("guidance") || lower.contains("pm_mt") || lower.len() < 40) {
+                        return true;
+                    }
+                }
+                if scan(&b, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    if scan(body, 0) {
+        "share"
+    } else {
+        "follow"
+    }
+}
+
 fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
     let f = proto_decode(body);
     match mtype {
@@ -1493,18 +1661,32 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             feed.push_gift(&user, gift_id, count, 0);
         }
         "WebcastSocialMessage" => {
+            // Follow vs share is decided by common.displayText.key
+            // (tiktok-live-connector dispatcher technique): scan the
+            // message strings for the guidance key.
             let user = user_name(&f, 2);
-            feed.push("follow", &user, "followed / shared the LIVE");
+            let kind = social_kind(body);
+            let text = if kind == "share" {
+                "shared the LIVE"
+            } else {
+                "followed the host"
+            };
+            feed.push(kind, &user, text);
         }
         "WebcastLikeMessage" => {
             let count = proto_varint(&f, 2).unwrap_or(1);
             let total = proto_varint(&f, 3).unwrap_or(0);
-            let mut st = feed.state.lock().unwrap();
-            if total > 0 {
-                st.likes = total;
-            } else {
-                st.likes += count;
+            {
+                let mut st = feed.state.lock().unwrap();
+                if total > 0 {
+                    st.likes = total;
+                } else {
+                    st.likes += count;
+                }
             }
+            // User is field 5; Adi AI aggregates bursts, never spams.
+            let user = user_name(&f, 5);
+            feed.push("like", &user, &count.to_string());
         }
         "WebcastMemberMessage" => {
             let user = user_name(&f, 2);

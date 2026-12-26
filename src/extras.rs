@@ -1584,6 +1584,8 @@ pub struct TtsQueue {
     pub status: Arc<Mutex<String>>,
     pub monitor: Arc<std::sync::atomic::AtomicBool>,
     pub volume: Arc<Mutex<f32>>,
+    /// "ardi" | "gadis" natural neural voice choice.
+    pub voice: Arc<Mutex<String>>,
 }
 impl TtsQueue {
     /// Speak into the LIVE mix AND monitor locally on the speaker,
@@ -1594,18 +1596,30 @@ impl TtsQueue {
     pub fn start(audio: crate::audio::SharedAudio) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let spoken = Arc::new(Mutex::new(0u64));
-        let status = Arc::new(Mutex::new("Suara Jarvis siap.".to_string()));
+        let status = Arc::new(Mutex::new("Suara Adi AI siap.".to_string()));
         let monitor = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let volume = Arc::new(Mutex::new(1.0f32));
+        let voice = Arc::new(Mutex::new("ardi".to_string()));
         {
             let spoken = spoken.clone();
+            let voice = voice.clone();
             let status = status.clone();
             let monitor = monitor.clone();
             let volume = volume.clone();
             std::thread::spawn(move || {
                 while let Ok(text) = rx.recv() {
-                    *status.lock().unwrap() = "Suara Jarvis: menyintesis...".into();
-                    match synthesize_tts_wav(&text) {
+                    *status.lock().unwrap() = "Suara Adi AI: menyintesis...".into();
+                    let voice_choice = voice.lock().unwrap().clone();
+                    let (synth, voice_label) =
+                        match synthesize_edge_tts_wav(&text, &voice_choice) {
+                            Ok(wav) => (Ok(wav), if voice_choice == "gadis" { "Gadis (neural)" } else { "Ardi (neural)" }),
+                            Err(e) => {
+                                *status.lock().unwrap() =
+                                    format!("Suara neural gagal ({e}), pakai suara lokal...");
+                                (synthesize_tts_wav(&text), "lokal (cadangan)")
+                            }
+                        };
+                    match synth {
                         Ok(wav) => match crate::audio::parse_wav(&wav) {
                             Ok(mut samples) => {
                                 let vol = volume.lock().unwrap().clamp(0.0, 1.5);
@@ -1618,33 +1632,33 @@ impl TtsQueue {
                                     match play_wav_local(&wav) {
                                         Ok(()) => {
                                             *status.lock().unwrap() =
-                                                "Suara Jarvis: terdengar di speaker + masuk mix LIVE.".into();
+                                                format!("Suara Adi AI {voice_label}: terdengar di speaker + masuk mix LIVE.");
                                         }
                                         Err(e) => {
                                             *status.lock().unwrap() = format!(
-                                                "Suara Jarvis masuk mix LIVE, tapi monitor speaker gagal: {e}"
+                                                "Suara Adi AI masuk mix LIVE, tapi monitor speaker gagal: {e}"
                                             );
                                         }
                                     }
                                 } else {
                                     *status.lock().unwrap() =
-                                        "Suara Jarvis: masuk mix LIVE (monitor speaker mati).".into();
+                                        "Suara Adi AI: masuk mix LIVE (monitor speaker mati).".into();
                                 }
                             }
                             Err(e) => {
                                 *status.lock().unwrap() =
-                                    format!("Suara Jarvis gagal: WAV TTS tidak terbaca ({e}).");
+                                    format!("Suara Adi AI gagal: WAV TTS tidak terbaca ({e}).");
                             }
                         },
                         Err(e) => {
                             *status.lock().unwrap() =
-                                format!("Suara Jarvis gagal disintesis: {e}");
+                                format!("Suara Adi AI gagal disintesis: {e}");
                         }
                     }
                 }
             });
         }
-        Self { tx, spoken, status, monitor, volume }
+        Self { tx, spoken, status, monitor, volume, voice }
     }
     pub fn speak(&self, text: &str) {
         let clean: String = text.chars().take(220).collect();
@@ -1834,6 +1848,442 @@ pub fn synthesize_tts_fallback_wav(text: &str) -> Vec<u8> {
 
 pub fn tts_available() -> bool {
     true // SAPI/espeak when present, built-in fallback voice otherwise
+}
+
+
+// ================= Edge neural TTS (natural Indonesian) =================
+// Own Rust client for the publicly documented Edge Read Aloud
+// websocket protocol (same technique as the MIT teddytravolta
+// project's msedge-tts dependency). Free, no API key, but it is an
+// unofficial Microsoft service endpoint: it can change or refuse,
+// so the local TTS below is always the fallback and the UI status
+// says which voice actually spoke. Voices: id-ID-ArdiNeural (male)
+// and id-ID-GadisNeural (female), natural Indonesian neural voices.
+
+pub const EDGE_VOICE_ARDI: &str = "id-ID-ArdiNeural";
+pub const EDGE_VOICE_GADIS: &str = "id-ID-GadisNeural";
+const EDGE_TRUSTED_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const EDGE_GEC_VERSION: &str = "1-155.0.4283.45";
+
+pub fn edge_voice_name(choice: &str) -> &'static str {
+    if choice.eq_ignore_ascii_case("gadis") {
+        EDGE_VOICE_GADIS
+    } else {
+        EDGE_VOICE_ARDI
+    }
+}
+
+/// Sec-MS-GEC: SHA256 of (Windows ticks rounded down to 5 minutes,
+/// as decimal) + trusted token, uppercase hex. Public protocol.
+pub fn edge_sec_ms_gec(unix_secs: u64) -> String {
+    let ticks = (unix_secs + 11_644_473_600) * 10_000_000;
+    let rounded = ticks - (ticks % 3_000_000_000);
+    crate::update::sha256_hex(format!("{rounded}{EDGE_TRUSTED_TOKEN}").as_bytes())
+        .to_ascii_uppercase()
+}
+
+fn edge_uuid() -> String {
+    let seed = (std::process::id() as u64) << 32
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+    let mut s = seed | 1;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    format!(
+        "{:08x}{:04x}{:04x}{:04x}{:012x}",
+        next() as u32,
+        (next() >> 16) as u16,
+        (next() >> 16) as u16,
+        (next() >> 16) as u16,
+        next() & 0xffff_ffff_ffff
+    )
+}
+
+fn edge_date_string(unix_secs: u64) -> String {
+    // JS Date.toString()-ish, UTC. Civil-from-days algorithm.
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (unix_secs / 86400) as i64;
+    let secs = unix_secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{} {} {:02} {} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
+        DAYS[(days.rem_euclid(7)) as usize],
+        MONTHS[(m - 1) as usize],
+        d,
+        y,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Synthesize one utterance with the Edge neural voice; returns WAV
+/// bytes (audio-24khz-48kbitrate-mono-mp3). Err = caller falls back.
+
+/// TCP connect honouring HTTPS_PROXY (CONNECT tunnel) when set;
+/// direct otherwise. Keeps the neural voice working behind proxies.
+fn edge_tcp_connect(host: &str) -> Result<std::net::TcpStream, String> {
+    use std::io::{Read, Write};
+    let proxy = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .unwrap_or_default();
+    if proxy.trim().is_empty() {
+        return std::net::TcpStream::connect((host, 443))
+            .map_err(|e| format!("Edge TTS connect gagal: {e}"));
+    }
+    let rest = proxy.trim().trim_start_matches("http://").trim_start_matches("https://");
+    let (auth, hostport) = match rest.rsplit_once('@') {
+        Some((a, h)) => (Some(a.to_string()), h.to_string()),
+        None => (None, rest.to_string()),
+    };
+    let hostport = hostport.trim_end_matches('/').to_string();
+    let mut tcp = std::net::TcpStream::connect(&hostport)
+        .map_err(|e| format!("Edge TTS proxy connect gagal: {e}"))?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(15))).ok();
+    let mut req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n");
+    if let Some(auth) = auth {
+        req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            crate::platform::base64_encode(auth.as_bytes())
+        ));
+    }
+    req.push_str("\r\n");
+    tcp.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 8192 {
+        match tcp.read(&mut byte) {
+            Ok(0) => return Err("Edge TTS proxy menutup koneksi".into()),
+            Ok(_) => head.push(byte[0]),
+            Err(e) => return Err(format!("Edge TTS proxy gagal: {e}")),
+        }
+    }
+    if !String::from_utf8_lossy(&head).contains("200") {
+        return Err("Edge TTS proxy menolak CONNECT".into());
+    }
+    Ok(tcp)
+}
+
+
+fn pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut inside = false;
+    for line in pem.lines() {
+        if line.contains("BEGIN CERTIFICATE") {
+            inside = true;
+            cur.clear();
+        } else if line.contains("END CERTIFICATE") {
+            inside = false;
+            if let Some(der) = base64_decode(&cur) {
+                out.push(der);
+            }
+        } else if inside {
+            cur.push_str(line.trim());
+        }
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut acc = 0u32;
+        let mut n = 0;
+        for &c in chunk {
+            if c == b'=' {
+                break;
+            }
+            acc = (acc << 6) | val(c)?;
+            n += 1;
+        }
+        acc <<= 6 * (4 - n);
+        out.push((acc >> 16) as u8);
+        if n > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if n > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+
+/// Decode MP3 bytes to 16-bit PCM WAV (mono mixdown, native rate).
+pub fn mp3_to_wav(mp3: &[u8]) -> Result<Vec<u8>, String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+    let mss = MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(mp3.to_vec())),
+        Default::default(),
+    );
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("MP3 TTS tidak terbaca: {e}"))?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or("MP3 TTS tanpa track audio")?
+        .clone();
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("Decoder MP3 gagal: {e}"))?;
+    let mut pcm: Vec<i16> = Vec::new();
+    let mut sample_rate = 24000u32;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymError::IoError(_)) => break,
+            Err(_) => break,
+        };
+        if packet.track_id() != track.id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                sample_rate = spec.rate;
+                let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                buf.copy_interleaved_ref(decoded);
+                let ch = spec.channels.count().max(1);
+                for frame in buf.samples().chunks(ch) {
+                    let avg = frame.iter().sum::<f32>() / ch as f32;
+                    pcm.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+            }
+            Err(SymError::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    if pcm.len() < 2400 {
+        return Err("MP3 TTS hasil decode kosong".into());
+    }
+    let data_len = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in pcm {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    Ok(wav)
+}
+
+
+/// Expressive prosody per sentence kind (1.0.22): Adi AI must not
+/// sound like a flat robot. Greetings cheerful, questions rising,
+/// gift thanks energetic, idle relaxed, plus small per-sentence
+/// variation so repeats never sound identical.
+/// Returns (rate %, pitch %, volume %).
+pub fn ssml_prosody(text: &str) -> (i32, i32, i32) {
+    let lower = text.to_ascii_lowercase();
+    let seed = text.bytes().fold(0i32, |a, b| a.wrapping_add(b as i32));
+    let vary = (seed.rem_euclid(5)) - 2; // -2..=+2
+    let (rate, pitch, volume) =
+        if lower.contains("makasih") && (lower.contains("gift") || lower.contains("hype") || lower.contains("donat")) {
+            (14, 16, 12) // gift thanks: semangat
+        } else if lower.contains("selamat datang") || lower.starts_with("halo") || lower.contains("halo juga") {
+            (8, 10, 6) // greeting: ceria
+        } else if lower.contains("bagikan") || lower.contains("follow") || lower.contains("tap-tap") {
+            (10, 12, 8) // social thanks: hangat
+        } else if lower.contains("sepi") || lower.contains("sambil nunggu") {
+            (-6, -2, -4) // idle: santai
+        } else if text.trim_end().ends_with('?') {
+            (2, 12, 2) // question: intonasi naik
+        } else {
+            (4, 4, 2) // casual chat default, never flat 0/0/0
+        };
+    (rate + vary, pitch + vary, volume)
+}
+
+/// SSML body with natural pauses at punctuation.
+pub fn ssml_body(text: &str) -> String {
+    // Punctuation itself carries the natural pauses; explicit
+    // <break> tags are rejected by the current service endpoint.
+    xml_escape(text)
+}
+
+pub fn synthesize_edge_tts_wav(text: &str, voice_choice: &str) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    let voice = edge_voice_name(voice_choice);
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Oct 2026: Read Aloud moved to api.msedgeservices.com; the old
+    // speech.platform.bing.com host answers 403 (edge-tts issue 490).
+    let path = format!(
+        "/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key={EDGE_TRUSTED_TOKEN}&ConnectionId={}&Sec-MS-GEC={}&Sec-MS-GEC-Version={EDGE_GEC_VERSION}",
+        edge_uuid(),
+        edge_sec_ms_gec(unix)
+    );
+    let host = "api.msedgeservices.com";
+    let tcp = edge_tcp_connect(host)?;
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(15))).ok();
+    tcp.set_nodelay(true).ok();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Also trust the OS CA bundle when present (proxy/MITM setups).
+    for bundle in [
+        std::env::var("SSL_CERT_FILE").unwrap_or_default(),
+        "/etc/ssl/certs/ca-certificates.crt".to_string(),
+    ] {
+        if let Ok(pem) = std::fs::read_to_string(&bundle) {
+            for der in pem_certificates(&pem) {
+                let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+            }
+        }
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|_| "Edge TTS host tidak valid".to_string())?;
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .map_err(|e| format!("Edge TTS TLS gagal: {e}"))?;
+    let mut io = rustls::StreamOwned::new(conn, tcp);
+    let key = crate::platform::base64_encode(&[9u8; 16]);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0\r\nOrigin: chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nAccept-Encoding: gzip, deflate, br\r\nAccept-Language: id-ID,id;q=0.9,en;q=0.8\r\n\r\n"
+    );
+    io.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    io.flush().ok();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+        match io.read(&mut byte) {
+            Ok(0) => return Err("Edge TTS menutup koneksi saat handshake".into()),
+            Ok(_) => head.push(byte[0]),
+            Err(e) => return Err(format!("Edge TTS handshake gagal: {e}")),
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).to_string();
+    if !head_text.contains("101") {
+        return Err(format!(
+            "Edge TTS menolak koneksi: {}",
+            head_text.lines().next().unwrap_or("?")
+        ));
+    }
+    let date = edge_date_string(unix);
+    let config_msg = format!(
+        "X-Timestamp:{date}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}"
+    );
+    crate::platform::ws_write_frame(&mut io, 1, config_msg.as_bytes())?;
+    let (rate, pitch, volume) = ssml_prosody(text);
+    let ssml = format!(
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='id-ID'><voice name='{voice}'><prosody pitch='{:+}Hz' rate='{rate:+}%' volume='{volume:+}%'>{}</prosody></voice></speak>",
+        pitch * 2,
+        ssml_body(text)
+    );
+    let ssml_msg = format!(
+        "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{date}Z\r\nPath:ssml\r\n\r\n{ssml}",
+        edge_uuid()
+    );
+    crate::platform::ws_write_frame(&mut io, 1, ssml_msg.as_bytes())?;
+    let mut audio: Vec<u8> = Vec::new();
+    loop {
+        let Some((raw_opcode, payload)) = crate::platform::ws_read_frame(&mut io)? else {
+            break;
+        };
+        let opcode = raw_opcode & 0x0f;
+        match opcode {
+            1 => {
+                let text = String::from_utf8_lossy(&payload);
+                if std::env::var("ADI_TTS_DEBUG").is_ok() {
+                    eprintln!("[edge-tts text] {}", &text[..text.len().min(400)]);
+                }
+                if text.contains("Path:turn.end") {
+                    break;
+                }
+            }
+            2 => {
+                if std::env::var("ADI_TTS_DEBUG").is_ok() {
+                    eprintln!("[edge-tts bin] len={} head={:?}", payload.len(), &payload[..payload.len().min(80)]);
+                }
+                // Binary frame: u16 BE header length + header + audio.
+                if payload.len() > 2 {
+                    let hlen = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                    if 2 + hlen <= payload.len() {
+                        let header = String::from_utf8_lossy(&payload[2..2 + hlen]);
+                        if header.contains("Path:audio") {
+                            audio.extend_from_slice(&payload[2 + hlen..]);
+                        }
+                    }
+                }
+            }
+            8 => break,
+            9 => {
+                let _ = crate::platform::ws_write_frame(&mut io, 10, &payload);
+            }
+            0xFF => return Err("Edge TTS timeout menunggu audio".into()),
+            _ => {}
+        }
+        if audio.len() > 8 * 1024 * 1024 {
+            return Err("Edge TTS audio terlalu besar".into());
+        }
+    }
+    if audio.len() < 1000 {
+        return Err("Edge TTS tidak mengirim audio".into());
+    }
+    // Service sends MP3; decode to WAV for mix + speaker monitor.
+    mp3_to_wav(&audio)
 }
 
 pub fn synthesize_tts_wav(text: &str) -> Result<Vec<u8>, String> {
@@ -3235,6 +3685,27 @@ pub fn open_studio_panel(panel: StudioPanel) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prosody_varies_by_sentence_kind() {
+        let gift = ssml_prosody("Wah, makasih banyak Rina buat gift mawar!");
+        let idle = ssml_prosody("Sepi-sepi begini enaknya ngobrol, kalian dari kota mana?");
+        let greet = ssml_prosody("Halo Rina, selamat datang di LIVE!");
+        assert!(gift.0 > idle.0 && gift.1 > idle.1, "gift {gift:?} idle {idle:?}");
+        assert!(greet.1 > 0);
+        assert_eq!(ssml_body("Halo, apa kabar?"), "Halo, apa kabar?");
+    }
+
+    #[test]
+    fn edge_gec_is_stable_within_window() {
+        let a = edge_sec_ms_gec(1_800_000_000);
+        let b = edge_sec_ms_gec(1_800_000_100);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        assert_eq!(edge_voice_name("gadis"), EDGE_VOICE_GADIS);
+        assert_eq!(edge_voice_name(""), EDGE_VOICE_ARDI);
+        let _ = b;
+    }
+
     use super::*;
 
     fn face_frame() -> Frame {

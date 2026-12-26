@@ -911,16 +911,18 @@ fn lighten(base: [u8; 3], amt: f32, alpha: u8) -> [u8; 4] {
 /// points, smoothstep-interpolated.
 fn head_profile(v: f32) -> f32 {
     const PTS: &[(f32, f32)] = &[
-        (-1.0, 0.10),
-        (-0.94, 0.48),
+        (-1.0, 0.06),
+        (-0.97, 0.34),
+        (-0.94, 0.52),
         (-0.82, 0.76),
         (-0.55, 0.94),
         (-0.15, 1.0),
         (0.25, 0.95),
-        (0.55, 0.78),
-        (0.82, 0.52),
-        (0.96, 0.30),
-        (1.0, 0.20),
+        (0.55, 0.84),
+        (0.82, 0.60),
+        (0.93, 0.40),
+        (0.985, 0.20),
+        (1.0, 0.06),
     ];
     for w in PTS.windows(2) {
         let (v0, f0) = w[0];
@@ -959,138 +961,160 @@ fn draw_wireframe_head(
     t_ms: f32,
     opacity: f32,
 ) {
-    let yaw = (t_ms / 2600.0).sin() * 0.05; // gentle sway
+    // Per-pixel smooth shading (1.0.22): the old flat-shaded mesh
+    // looked harsh/scary. Analytic surface + diffuse/specular/rim
+    // lighting + thin elegant wireframe lines, like a soft glowing
+    // render. Still own code, no reference asset.
+    let yaw = (t_ms / 2600.0).sin() * 0.05;
     let pitch = (t_ms / 3400.0).cos() * 0.02;
     let bob = (t_ms / 1100.0).sin() * hh * 0.006;
     let cy = cy + bob;
-    // Ears first (behind the face mesh).
-    for sgn in [-1.0f32, 1.0] {
-        let ex = cx + sgn * hw * 0.99;
-        let ey = cy + hh * 0.02;
-        fill_ellipse(dst, ex, ey, hw * 0.11, hh * 0.115, shade(base, 0.55, 235));
-        for ring in 0..3 {
-            let k = 1.0 - ring as f32 * 0.28;
-            let steps = 28;
-            let mut prev: Option<(f32, f32)> = None;
-            for i in 0..=steps {
-                let a = i as f32 / steps as f32 * std::f32::consts::TAU;
-                let p = (
-                    ex + hw * 0.11 * k * a.cos(),
-                    ey + hh * 0.115 * k * a.sin(),
-                );
-                if let Some(pr) = prev {
-                    draw_line(dst, pr, p, shade(base, 0.75, 200), 2);
+    let cx = cx + yaw * hw * 0.35;
+    // Smooth radial halo (continuous falloff, no banding).
+    let halo_rx = hw * 1.55;
+    let halo_ry = hh * 0.78;
+    let x0 = (cx - halo_rx).max(0.0) as i32;
+    let x1 = (cx + halo_rx).min(dst.width as f32) as i32;
+    let y0 = (cy - halo_ry).max(0.0) as i32;
+    let y1 = (cy + halo_ry).min(dst.height as f32) as i32;
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let q = ((xx as f32 - cx) / halo_rx).powi(2)
+                + ((yy as f32 - cy) / halo_ry).powi(2);
+            if q < 1.0 {
+                let a = (42.0 * (1.0 - q).powf(1.8) * opacity) as u8;
+                if a > 0 {
+                    put_px(dst, xx, yy, shade(base, 0.9, a));
                 }
-                prev = Some(p);
             }
         }
     }
-    // Mesh grid.
-    let cols = 30usize;
-    let rows = 38usize;
-    let mut verts: Vec<(f32, f32, f32)> = Vec::with_capacity((cols + 1) * (rows + 1));
-    for r in 0..=rows {
-        let v = -1.0 + 2.0 * r as f32 / rows as f32;
-        let prof = head_profile(v);
-        for c in 0..=cols {
-            let u = -1.0 + 2.0 * c as f32 / cols as f32;
-            let z = face_z(u * prof, v);
-            let x = cx + u * hw * prof + yaw * hw * z;
-            let y = cy + v * hh / 2.0 + pitch * hh * z;
-            verts.push((x, y, z));
-        }
-    }
-    let at = |r: usize, c: usize| verts[r * (cols + 1) + c];
-    // Shaded triangles.
-    for r in 0..rows {
-        for c in 0..cols {
-            let (a, b, d, e) = (at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1));
-            for tri in [[a, b, d], [b, e, d]] {
-                let z = (tri[0].2 + tri[1].2 + tri[2].2) / 3.0;
-                let u_mid = ((c as f32 + 0.5) / cols as f32) * 2.0 - 1.0;
-                let rim_t = ((u_mid.abs() - 0.72) / 0.28).clamp(0.0, 1.0);
-                let rim = rim_t * rim_t * 0.45;
-                let k = 0.34 + 0.72 * z + rim;
-                fill_tri(
-                    dst,
-                    [(tri[0].0, tri[0].1), (tri[1].0, tri[1].1), (tri[2].0, tri[2].1)],
-                    shade(base, k, (222.0 * opacity) as u8),
-                );
-            }
-        }
-    }
-    // Wireframe lines over the shading (the signature look).
-    let wire = lighten(base, 0.70, (205.0 * opacity) as u8);
-    let wire_diag = lighten(base, 0.50, (95.0 * opacity) as u8);
-    for r in 0..=rows {
-        for c in 0..cols {
-            let a = at(r, c);
-            let b = at(r, c + 1);
-            draw_line(dst, (a.0, a.1), (b.0, b.1), wire, 1);
-        }
-    }
-    for c in 0..=cols {
-        for r in 0..rows {
-            let a = at(r, c);
-            let b = at(r + 1, c);
-            draw_line(dst, (a.0, a.1), (b.0, b.1), wire, 1);
-            if c < cols {
-                let d = at(r + 1, c + 1);
-                draw_line(dst, (a.0, a.1), (d.0, d.1), wire_diag, 1);
-                let e = at(r, c + 1);
-                draw_line(dst, (e.0, e.1), (b.0, b.1), wire_diag, 1);
-            }
-        }
-    }
-    // Bright silhouette.
-    for sgn_c in [0usize, cols] {
-        for r in 0..rows {
-            let a = at(r, sgn_c);
-            let b = at(r + 1, sgn_c);
-            draw_line(dst, (a.0, a.1), (b.0, b.1), lighten(base, 0.55, 255), 2);
-        }
-    }
-    let face_x = |u: f32| cx + u * hw + yaw * hw * 0.9;
-    let face_y = |v: f32| cy + v * hh / 2.0 + pitch * hh * 0.9;
-    // Brows.
+    // Ears (soft, behind face).
     for sgn in [-1.0f32, 1.0] {
-        let bx = face_x(sgn * 0.40);
-        let by = face_y(-0.34);
-        let steps = 16;
+        let ex = cx + sgn * hw * 0.97;
+        let ey = cy + hh * 0.03;
+        fill_ellipse(dst, ex, ey, hw * 0.10, hh * 0.105, shade(base, 0.62, 235));
+        fill_ellipse(dst, ex, ey, hw * 0.055, hh * 0.06, shade(base, 0.45, 200));
+    }
+    // Face surface, per pixel.
+    let fx0 = (cx - hw * 1.05).max(0.0) as i32;
+    let fx1 = (cx + hw * 1.05).min(dst.width as f32) as i32;
+    let fy0 = (cy - hh * 0.52).max(0.0) as i32;
+    let fy1 = (cy + hh * 0.52).min(dst.height as f32) as i32;
+    let light = (-0.35f32, -0.55f32, 0.76f32); // upper-left-front
+    for yy in fy0..fy1 {
+        let v = (yy as f32 - cy) / (hh / 2.0) - pitch;
+        if !(-1.0..=1.0).contains(&v) {
+            continue;
+        }
+        let prof = head_profile(v);
+        for xx in fx0..fx1 {
+            let u = (xx as f32 - cx) / hw;
+            if u.abs() > prof {
+                continue;
+            }
+            let uu = u / prof.max(0.001); // -1..1 across face
+            let z = face_z(uu * prof, v);
+            // Surface normal from analytic gradient (finite diff).
+            let e = 0.02;
+            let dzdx = (face_z((uu + e) * prof, v) - face_z((uu - e) * prof, v)) / (2.0 * e);
+            let dzdy = (face_z(uu * prof, v + e) - face_z(uu * prof, v - e)) / (2.0 * e);
+            let mut n = (-dzdx * 0.55, -dzdy * 0.55, 1.0f32);
+            let nl = (n.0 * n.0 + n.1 * n.1 + n.2 * n.2).sqrt().max(0.001);
+            n = (n.0 / nl, n.1 / nl, n.2 / nl);
+            let diffuse = (n.0 * light.0 + n.1 * light.1 + n.2 * light.2).clamp(0.0, 1.0);
+            // Specular highlight (half-vector approx).
+            let spec = ((n.2 * 0.85 + diffuse * 0.35).clamp(0.0, 1.0)).powf(14.0) * 0.35;
+            // Fresnel rim: bright glowing silhouette like the video.
+            let rim = (1.0 - n.2).powf(2.2) * 0.85;
+            let edge_fade = ((prof - u.abs()) / 0.035).clamp(0.0, 1.0);
+            let mut k = 0.26 + 0.58 * diffuse + spec * 0.6 + rim;
+            // Thin elegant wireframe: grid lines in u/v space.
+            let gu = (uu * 23.0).rem_euclid(1.0);
+            let gv = (v * 29.0).rem_euclid(1.0);
+            let line_u = gu.min(1.0 - gu);
+            let line_v = gv.min(1.0 - gv);
+            let diag = (uu * 23.0 + v * 29.0).rem_euclid(1.0);
+            let line_d = diag.min(1.0 - diag);
+            let wire = if line_u < 0.045 || line_v < 0.045 {
+                0.34
+            } else if line_d < 0.03 {
+                0.16
+            } else {
+                0.0
+            };
+            k += wire * (0.35 + 0.65 * diffuse);
+            let alpha = (255.0 * opacity * edge_fade) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            // Warm gradient: deep edges -> bright peach centre.
+            let warm = (diffuse * 0.5 + z * 0.28).clamp(0.0, 1.0);
+            let col = [
+                (base[0] as f32 * k + 34.0 * warm).clamp(0.0, 255.0) as u8,
+                (base[1] as f32 * k + 16.0 * warm).clamp(0.0, 255.0) as u8,
+                (base[2] as f32 * k + 8.0 * warm).clamp(0.0, 255.0) as u8,
+                alpha,
+            ];
+            put_px(dst, xx, yy, col);
+        }
+    }
+    let face_x = |u: f32| cx + u * hw + yaw * hw * 0.55;
+    let face_y = |v: f32| cy + v * hh / 2.0 + pitch * hh * 0.9;
+    // Eye sockets: soft shadow so eyes sit in the face, not on it.
+    for sgn in [-1.0f32, 1.0] {
+        fill_ellipse(
+            dst,
+            face_x(sgn * 0.38),
+            face_y(-0.16),
+            hw * 0.20,
+            hh * 0.045,
+            shade(base, 0.52, 110),
+        );
+    }
+    // Brows: soft thick arcs.
+    for sgn in [-1.0f32, 1.0] {
+        let bx = face_x(sgn * 0.38);
+        let by = face_y(-0.32);
+        let steps = 20;
         let mut prev: Option<(f32, f32)> = None;
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             let p = (
-                bx + (t - 0.5) * hw * 0.42,
-                by - (t * std::f32::consts::PI).sin() * hh * 0.018,
+                bx + (t - 0.5) * hw * 0.40,
+                by - (t * std::f32::consts::PI).sin() * hh * 0.016 + (t - 0.5).abs() * hh * 0.012,
             );
             if let Some(pr) = prev {
-                draw_line(dst, pr, p, shade(base, 0.45, 255), 3);
+                draw_line(dst, pr, p, shade(base, 0.38, 235), 4);
             }
             prev = Some(p);
         }
     }
-    // Eyes: white almond, iris, pupil, highlight; gaze wanders,
-    // lids blink shut briefly every ~4 s.
+    // Eyes: almond white, iris, pupil, highlight; gaze + blink.
     let speaking = level > 0.02;
-    let blinking = (t_ms % 4300.0) < 150.0;
-    let gaze_x = (t_ms / 1900.0).sin() * 0.35;
-    let gaze_y = (t_ms / 2700.0).cos() * 0.18;
+    let blink_phase = t_ms % 4300.0;
+    let blink = if blink_phase < 160.0 {
+        (blink_phase / 160.0 * std::f32::consts::PI).sin()
+    } else {
+        0.0
+    };
+    let gaze_x = (t_ms / 1900.0).sin() * 0.30;
+    let gaze_y = (t_ms / 2700.0).cos() * 0.15;
     for sgn in [-1.0f32, 1.0] {
-        let ex = face_x(sgn * 0.40);
-        let ey = face_y(-0.17);
-        let ew = hw * 0.17;
-        let eh = hh * 0.030 * if blinking { 0.12 } else { 1.0 };
-        fill_ellipse(dst, ex, ey, ew, eh.max(1.5), [245, 248, 250, 255]);
-        if !blinking {
-            let ix = ex + gaze_x * ew * 0.55;
+        let ex = face_x(sgn * 0.38);
+        let ey = face_y(-0.16);
+        let ew = hw * 0.135;
+        let eh = hh * 0.026 * (1.0 - blink * 0.92);
+        fill_ellipse(dst, ex, ey, ew, eh.max(1.2), [248, 246, 242, 255]);
+        if blink < 0.7 {
+            let ix = ex + gaze_x * ew * 0.5;
             let iy = ey + gaze_y * eh;
-            fill_ellipse(dst, ix, iy, ew * 0.34, eh * 0.92, shade(base, 0.55, 255));
-            fill_ellipse(dst, ix, iy, ew * 0.17, eh * 0.55, [12, 12, 16, 255]);
+            fill_ellipse(dst, ix, iy, ew * 0.36, eh * 0.95, [74, 44, 28, 255]);
+            fill_ellipse(dst, ix, iy, ew * 0.18, eh * 0.58, [10, 10, 14, 255]);
             fill_ellipse(
                 dst,
-                ix + ew * 0.10,
-                iy - eh * 0.30,
+                ix + ew * 0.11,
+                iy - eh * 0.32,
                 (ew * 0.07).max(1.2),
                 (eh * 0.22).max(1.0),
                 [255, 255, 255, 255],
@@ -1103,78 +1127,63 @@ fn draw_wireframe_head(
             let t = i as f32 / steps as f32;
             let p = (
                 ex + (t - 0.5) * 2.0 * ew,
-                ey - (t * std::f32::consts::PI).sin() * eh * 1.15,
+                ey - (t * std::f32::consts::PI).sin() * eh.max(2.0) * 1.2,
             );
             if let Some(pr) = prev {
-                draw_line(dst, pr, p, shade(base, 0.5, 255), 2);
+                draw_line(dst, pr, p, shade(base, 0.42, 255), 2);
             }
             prev = Some(p);
         }
     }
-    // Nose bridge shading lines + tip highlight.
+    // Nose: soft shadow sides + tip light + nostrils.
     for sgn in [-1.0f32, 1.0] {
         draw_line(
             dst,
-            (face_x(sgn * 0.07), face_y(-0.02)),
-            (face_x(sgn * 0.13), face_y(0.24)),
-            shade(base, 0.42, 130),
-            2,
+            (face_x(sgn * 0.06), face_y(0.02)),
+            (face_x(sgn * 0.12), face_y(0.25)),
+            shade(base, 0.55, 90),
+            3,
         );
-        draw_line(
-            dst,
-            (face_x(sgn * 0.13), face_y(0.24)),
-            (face_x(sgn * 0.17), face_y(0.31)),
-            shade(base, 0.42, 130),
-            2,
-        );
-    }
-    fill_ellipse(dst, face_x(0.0), face_y(0.22), hw * 0.07, hh * 0.016, lighten(base, 0.35, 160));
-    // Nostrils.
-    for sgn in [-1.0f32, 1.0] {
         fill_ellipse(
             dst,
-            face_x(sgn * 0.10),
+            face_x(sgn * 0.09),
             face_y(0.30),
-            hw * 0.035,
-            hh * 0.010,
-            shade(base, 0.35, 255),
+            hw * 0.032,
+            hh * 0.009,
+            shade(base, 0.34, 235),
         );
     }
-    // Mouth: lip-sync opening from speech level, teeth when open,
-    // gentle closed smile while idle.
+    fill_ellipse(dst, face_x(0.0), face_y(0.24), hw * 0.06, hh * 0.014, lighten(base, 0.4, 130));
+    // Mouth: full lips, lip-sync opening, teeth when open.
     let mx = face_x(0.0);
     let my = face_y(0.52);
-    let mw = hw * 0.27;
+    let mw = hw * 0.22;
     let open = if speaking { 0.25 + level * 0.75 } else { 0.0 };
-    let mh = hh * 0.010 + open * hh * 0.034;
+    let mh = hh * 0.008 + open * hh * 0.030;
+    // Lip body (soft, darker warm).
+    fill_ellipse(dst, mx, my, mw, mh + hh * 0.016, shade(base, 0.58, 235));
     if open > 0.05 {
-        fill_ellipse(dst, mx, my, mw * 0.92, mh, [46, 10, 12, 255]);
-        // Upper teeth strip.
-        let teeth_h = (mh * 0.50).max(2.0);
+        fill_ellipse(dst, mx, my, mw * 0.88, mh, [52, 14, 16, 255]);
+        let teeth_h = (mh * 0.48).max(2.0);
         fill_rounded_rect(
             dst,
-            (mx - mw * 0.45, my - mh, mw * 0.90, teeth_h),
+            (mx - mw * 0.42, my - mh, mw * 0.84, teeth_h),
             teeth_h * 0.4,
-            [250, 250, 246, 255],
+            [252, 252, 248, 255],
         );
-        // Tongue hint at the bottom of the cavity.
-        fill_ellipse(dst, mx, my + mh * 0.55, mw * 0.45, mh * 0.42, [150, 52, 58, 255]);
-    }
-    // Lip outline arcs (upper + lower), lighter than the mesh.
-    let lip = lighten(base, 0.30, 255);
-    for (sign, depth) in [(-1.0f32, 0.55f32), (1.0, 1.0)] {
+        fill_ellipse(dst, mx, my + mh * 0.55, mw * 0.42, mh * 0.40, [158, 58, 64, 255]);
+    } else {
+        // Closed gentle smile line.
         let steps = 24;
         let mut prev: Option<(f32, f32)> = None;
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
-            let curve = (t * std::f32::consts::PI).sin();
             let p = (
-                mx + (t - 0.5) * 2.0 * mw,
-                my + sign * (mh * depth * curve)
-                    - if sign < 0.0 { curve * hh * 0.006 } else { 0.0 },
+                mx + (t - 0.5) * 2.0 * mw * 0.92,
+                my + (t * std::f32::consts::PI).sin() * hh * 0.008,
             );
             if let Some(pr) = prev {
-                draw_line(dst, pr, p, lip, 3);
+                draw_line(dst, pr, p, shade(base, 0.36, 255), 3);
             }
             prev = Some(p);
         }
@@ -1407,20 +1416,8 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
         draw_donut(dst, gx, dy + dh * 0.575, dw * 0.040);
         draw_text_center_px(dst, "HYPE ME UP", gx, dy + dh * 0.640, px, [255, 255, 255], opacity);
     }
-    // Honest AI badge, bottom-right.
-    let name = if hud.name.is_empty() { "Jarvis".to_string() } else { hud.name.clone() };
-    let badge = format!("[AI] {name}");
-    let bpx = (dh * 0.017).clamp(10.0, 22.0);
-    let bw = text_width_px(bpx, &badge);
-    draw_text_px(
-        dst,
-        &badge,
-        dx + dw - bw - dw * 0.03,
-        dy + dh * 0.985,
-        bpx,
-        [150, 158, 172],
-        opacity,
-    );
+    // No watermark/badge on the streamed stage (1.0.22): AI honesty
+    // lives in the app panel, not burned into the video.
 }
 
 /// AI Co-host display dispatch: full-screen wireframe head host
@@ -1531,9 +1528,9 @@ fn draw_cohost_ring(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
         }
     }
     // name + AI badge + caption
-    let name = if hud.name.is_empty() { "Jarvis".to_string() } else { hud.name.clone() };
+    let name = if hud.name.is_empty() { "Adi AI".to_string() } else { hud.name.clone() };
     let mut title = Source::new(0, SourceKind::Text, 0);
-    title.text = format!("{name}  [AI]");
+    title.text = name.clone();
     title.font_size = (dh * 0.09).clamp(14.0, 30.0);
     title.text_color = [140, 230, 255];
     title.opacity = src.opacity;
@@ -1776,7 +1773,7 @@ mod tests {
     fn cohost_head_portrait_renders_wireframe() {
         crate::cohost::set_hud(crate::cohost::HudState {
             enabled: true,
-            name: "Jarvis".into(),
+            name: "Adi AI".into(),
             caption: "Halo Rina host lagi jalanin LIVE-nya".into(),
             viewer: "Rina".into(),
             question_user: "Rina".into(),

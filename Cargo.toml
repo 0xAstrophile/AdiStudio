@@ -1,6 +1,6 @@
 [package]
 name = "adistudio"
-version = "1.0.21"
+version = "1.0.22"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "AdiStudio - lightweight native Rust live studio for Windows"
@@ -36,6 +36,8 @@ idevice = { version = "=0.1.68", default-features = false, features = ["usbmuxd"
 tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
 uuid = { version = "1", features = ["v4"] }
 futures = "0.3"
+# MP3 decode for Edge neural TTS audio (MPL-2.0)
+symphonia = { version = "0.5", default-features = false, features = ["mp3"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "2"

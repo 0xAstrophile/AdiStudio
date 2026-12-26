@@ -1,4 +1,4 @@
-//! AI Co-host ("Jarvis"): free template brain + optional user Gemini
+//! AI Co-host ("Adi AI"): free template brain + optional user Gemini
 //! key. Clean-room: behaviour modelled on the reference feature list
 //! (reply mentioning viewer name, gift > comment > new viewer > idle
 //! talk, spam/profanity filter, risky names masked as "kak", gift
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Persona {
-    Jarvis,
+    AdiAi,
     Penyayang,
     Penjilat,
     Sarjana,
@@ -20,7 +20,7 @@ pub enum Persona {
 impl Persona {
     pub fn label(self) -> &'static str {
         match self {
-            Persona::Jarvis => "Jarvis (kasual, percaya diri, suka bercanda)",
+            Persona::AdiAi => "Adi AI (kasual, percaya diri, suka bercanda)",
             Persona::Penyayang => "Penyayang",
             Persona::Penjilat => "Penjilat",
             Persona::Sarjana => "Sarjana",
@@ -33,12 +33,12 @@ impl Persona {
             "penjilat" => Persona::Penjilat,
             "sarjana" => Persona::Sarjana,
             "peramal" => Persona::Peramal,
-            _ => Persona::Jarvis,
+            _ => Persona::AdiAi,
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
-            Persona::Jarvis => "jarvis",
+            Persona::AdiAi => "adi-ai",
             Persona::Penyayang => "penyayang",
             Persona::Penjilat => "penjilat",
             Persona::Sarjana => "sarjana",
@@ -47,7 +47,7 @@ impl Persona {
     }
     fn tone(self) -> &'static str {
         match self {
-            Persona::Jarvis => "kasual, percaya diri, suka bercanda ringan",
+            Persona::AdiAi => "kasual, percaya diri, suka bercanda ringan",
             Persona::Penyayang => "lembut, perhatian, menyemangati",
             Persona::Penjilat => "memuji penonton habis-habisan tapi tetap sopan",
             Persona::Sarjana => "pintar, suka fakta singkat, tetap santai",
@@ -60,8 +60,10 @@ impl Persona {
 pub enum Priority {
     Idle = 0,
     NewViewer = 1,
-    Comment = 2,
-    Gift = 3,
+    /// Like burst / share / follow thanks (aggregated, never spam).
+    Social = 2,
+    Comment = 3,
+    Gift = 4,
 }
 
 #[derive(Clone, Debug)]
@@ -175,7 +177,7 @@ impl Brain {
         Self {
             persona,
             name: if name.trim().is_empty() {
-                "Jarvis".into()
+                "Adi AI".into()
             } else {
                 name.trim().into()
             },
@@ -253,6 +255,21 @@ impl Brain {
                 format!("{core} Sekarang kamu boleh minta !khodam atau !zodiak, tulis saja di komentar.")
             } else {
                 core
+            };
+            return Some(self.style_wrap(core, seed));
+        }
+        if ev.priority == Priority::Social {
+            // gift_name carries the social kind: like/share/follow.
+            let core = match ev.gift_name.as_str() {
+                "share" => format!(
+                    "Makasih banyak {who} sudah bagikan LIVE ini! Semoga yang kamu ajak ikut seru-seruan di sini."
+                ),
+                "follow" => format!(
+                    "{who} baru follow nih, makasih banyak! Selamat bergabung, jangan lupa nyalakan notif LIVE-nya."
+                ),
+                _ => format!(
+                    "Makasih {who} dan teman-teman yang sudah tap-tap layar! Like kalian bikin LIVE ini makin ramai."
+                ),
             };
             return Some(self.style_wrap(core, seed));
         }
@@ -665,6 +682,21 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn social_like_share_follow_thanks() {
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
+        for (kind, needle) in [("like", "tap-tap"), ("share", "bagikan"), ("follow", "follow")] {
+            let ev = Event {
+                user: "Rina".into(),
+                text: String::new(),
+                priority: Priority::Social,
+                gift_name: kind.into(),
+            };
+            let r = b.reply(&ev).unwrap();
+            assert!(r.contains("Rina") && r.contains(needle), "{kind}: {r}");
+        }
+    }
+
     use super::*;
     fn ev(user: &str, text: &str, p: Priority) -> Event {
         Event {
@@ -676,7 +708,7 @@ mod tests {
     }
     #[test]
     fn template_mentions_viewer_and_filters_bad() {
-        let mut b = Brain::new(Persona::Jarvis, "Jarvis", "game bola", "");
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "game bola", "");
         let r = b.reply(&ev("Rina", "halo bang", Priority::Comment)).unwrap();
         assert!(r.contains("Rina"), "{r}");
         assert!(b.reply(&ev("x", "anjing lu", Priority::Comment)).is_none());
@@ -707,7 +739,7 @@ mod tests {
     }
     #[test]
     fn manual_test_sentences_answered_on_topic_not_lag() {
-        let mut b = Brain::new(Persona::Jarvis, "Jarvis", "game bola", "");
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "game bola", "");
         for text in ["halo bang, lagi main apa?", "hallo bro lagi ngapain nih"] {
             let r = b.reply(&ev("Rina", text, Priority::Comment)).unwrap();
             assert!(r.contains("Rina"), "{r}");
@@ -754,9 +786,9 @@ mod tests {
     }
     #[test]
     fn opening_greeting_and_donut_hype() {
-        let mut b = Brain::new(Persona::Jarvis, "Jarvis", "game bola", "");
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "game bola", "");
         let r = b.reply(&ev("", "__opening__", Priority::Idle)).unwrap();
-        assert!(r.contains("Jarvis") && r.contains("selamat datang"), "{r}");
+        assert!(r.contains("Adi AI") && r.contains("selamat datang"), "{r}");
         let hype = b
             .reply(&Event {
                 gift_name: "Donat".into(),
@@ -778,7 +810,7 @@ mod tests {
     }
     #[test]
     fn peramal_commands_after_gift_persona() {
-        let mut b = Brain::new(Persona::Peramal, "Jarvis", "", "");
+        let mut b = Brain::new(Persona::Peramal, "Adi AI", "", "");
         let r = b.reply(&ev("Sari", "!khodam", Priority::Comment)).unwrap();
         assert!(r.contains("Sari") && r.contains("hiburan"));
     }
