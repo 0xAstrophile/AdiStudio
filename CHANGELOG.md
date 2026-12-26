@@ -3,6 +3,24 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.35
+- Greetings vary naturally, no more template repeats: large banks
+  (24 join / 12 returning / 12 follow / 10 share / 10 like /
+  16 gift), last spoken phrases remembered so the same greeting
+  never repeats back-to-back. Gemini prompt forbids repeating
+  recent greetings and gets new/returning/multi-join context.
+  Local bank collects Gemini greeting skeletons (persisted);
+  key-failure fallback serves a fresh learned greeting instead of
+  repeating the last answer verbatim.
+- Idle talk OFF: silent + LISTENING when nobody interacts; only
+  join/comment/gift/follow/share/like and the opening greeting.
+- New Guru teacher persona preset (SD/SMP/SMA, all subjects,
+  playful science) added in Persona & settings; existing personas
+  kept, preset text fills only when unedited, small offline
+  science bank for template mode. Guru name is automatically
+  PAK GURU AI on stage and in self-introduction; older personas
+  stay ADI AI.
+
 ## 1.0.34
 - LIVE audio chop fixed: TTS ring was capped at 2 s like live
   capture, cutting the start of longer utterances. Queued speech

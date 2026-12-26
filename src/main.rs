@@ -356,7 +356,6 @@ struct AdiStudio {
     cohost_gemini_rx: Option<mpsc::Receiver<Result<(String, String, usize, usize), String>>>,
     cohost_brain_detail: String,
     cohost_gemini_answers: u64,
-    cohost_learned: Vec<String>,
     cohost_key_test_rx: Option<mpsc::Receiver<String>>,
     cohost_gemini_event: Option<cohost::Event>,
     cohost_last_speak: Instant,
@@ -565,7 +564,6 @@ impl AdiStudio {
             cohost_gemini_rx: None,
             cohost_brain_detail: String::new(),
             cohost_gemini_answers: 0,
-            cohost_learned: Vec::new(),
             cohost_key_test_rx: None,
             cohost_gemini_event: None,
             cohost_last_speak: Instant::now() - Duration::from_secs(60),
@@ -676,6 +674,12 @@ impl AdiStudio {
         &mut self.profile.scenes[idx]
     }
     // ---------- AI Co-host (Adi AI) ----------
+    fn cohost_display_name(&self) -> String {
+        cohost::display_name(
+            cohost::Persona::from_str(&self.profile.cohost_persona),
+            &self.profile.cohost_name,
+        )
+    }
     fn cohost_brain(&mut self) -> &mut cohost::Brain {
         if self.cohost_brain.is_none() {
             let mut brain = cohost::Brain::new(
@@ -685,19 +689,21 @@ impl AdiStudio {
                 &self.profile.cohost_banned.clone(),
             );
             brain.set_persona_text(&self.profile.cohost_persona_text.clone());
+            brain.load_learned();
             self.cohost_brain = Some(brain);
         }
         self.cohost_brain.as_mut().unwrap()
     }
     fn cohost_refresh_brain(&mut self) {
         // Settings edits must not wipe the bounded chat context.
-        let history = self
-            .cohost_brain
-            .as_mut()
-            .map(|b| b.take_history())
-            .unwrap_or_default();
+        let (history, variation) = match self.cohost_brain.as_mut() {
+            Some(b) => (b.take_history(), b.take_variation_state()),
+            None => (Default::default(), Default::default()),
+        };
         self.cohost_brain = None;
-        self.cohost_brain().restore_history(history);
+        let brain = self.cohost_brain();
+        brain.restore_history(history);
+        brain.restore_variation_state(variation);
     }
     fn cohost_ensure_hud(&mut self) {
         // Head style = the AI is the show: full-screen portrait host
@@ -742,7 +748,7 @@ impl AdiStudio {
             .any(|s| s.kind == SourceKind::AiCohost);
         if !exists {
             let mut src = self.profile.new_source(SourceKind::AiCohost);
-            src.name = format!("{} HUD", self.profile.cohost_name);
+            src.name = format!("{} HUD", self.cohost_display_name());
             src.x = tx;
             src.y = ty;
             src.w = tw;
@@ -768,7 +774,7 @@ impl AdiStudio {
         hud.enabled = self.profile.cohost_enabled;
         hud.color = self.profile.cohost_color.clone();
         hud.style = self.profile.cohost_style.clone();
-        hud.name = self.profile.cohost_name.clone();
+        hud.name = self.cohost_display_name();
         hud.gift_goal_current = self.cohost_gift_coins;
         hud.gift_goal_target = self.profile.cohost_gift_goal;
         // Head-browser status: her file's frame arriving = empty;
@@ -842,7 +848,7 @@ impl AdiStudio {
         let prev = cohost::hud();
         cohost::set_hud(cohost::HudState {
             enabled: true,
-            name: self.profile.cohost_name.clone(),
+            name: self.cohost_display_name(),
             caption: reply.clone(),
             viewer: cohost::safe_name(&ev.user),
             speaking_until: Some(Instant::now() + dur),
@@ -903,7 +909,7 @@ impl AdiStudio {
         }
         self.cohost_last_speak = Instant::now();
         self.cohost_speaking_until = Instant::now() + dur;
-        self.cohost_status = format!("{}: {reply}", self.profile.cohost_name);
+        self.cohost_status = format!("{}: {reply}", self.cohost_display_name());
     }
     fn cohost_start_reader(&mut self) {
         if self.cohost_reader_rx.is_some() {
@@ -1001,7 +1007,7 @@ impl AdiStudio {
             self.cohost_pending = None;
             cohost::set_hud(cohost::HudState {
                 enabled: false,
-                name: self.profile.cohost_name.clone(),
+                name: self.cohost_display_name(),
                 color: self.profile.cohost_color.clone(),
                 style: self.profile.cohost_style.clone(),
                 ..Default::default()
@@ -1139,12 +1145,10 @@ impl AdiStudio {
                         {
                             self.cohost_brain_label = "Gemini".into();
                             self.cohost_gemini_answers += 1;
-                            if !self.cohost_learned.contains(&reply) {
-                                self.cohost_learned.push(reply.clone());
-                                if self.cohost_learned.len() > 40 {
-                                    self.cohost_learned.remove(0);
-                                }
-                            }
+                            // Local bank collects Gemini's own
+                            // greeting phrasing (names blanked) so
+                            // variation keeps growing over time.
+                            self.cohost_brain().learn_from_gemini(&ev, &reply);
                             self.cohost_brain_detail = format!(
                                 "Jawaban terakhir dari Gemini, key {n}/{total} ({masked}). Total {} jawaban Gemini sesi ini.",
                                 self.cohost_gemini_answers
@@ -1169,9 +1173,9 @@ impl AdiStudio {
                                 if let Some(reply) = self.cohost_brain().reply(&ev) {
                                     self.deliver_cohost_reply(ev, reply);
                                 }
-                            } else if let Some(reply) = self.cohost_learned.last().cloned() {
+                            } else if let Some(reply) = self.cohost_brain().learned_reply(&ev) {
                                 self.cohost_brain_detail = format!(
-                                    "Semua key Gemini gagal ({e}); mengulang jawaban Gemini sebelumnya (ingatan), bukan template."
+                                    "Semua key Gemini gagal ({e}); memakai sapaan Gemini sebelumnya yang belum baru diucapkan (ingatan), bukan template."
                                 );
                                 self.deliver_cohost_reply(ev, reply);
                             } else {
@@ -1190,7 +1194,7 @@ impl AdiStudio {
             return;
         }
         // Latency (1.0.32): real comments/gifts never wait out the
-        // idle cooldown; it only paces idle/social talk.
+        // cooldown; it only paces social greetings.
         let urgent = self.cohost_queue.peek_priority()
             .map(|p| p >= cohost::Priority::Comment)
             .unwrap_or(false);
@@ -1200,19 +1204,15 @@ impl AdiStudio {
         {
             return;
         }
-        // Idle talk when quiet for 45 s.
-        if self.cohost_queue.len() == 0
-            && now.duration_since(self.cohost_last_event) > Duration::from_secs(45)
-        {
-            self.cohost_last_event = now;
-            self.cohost_queue.push(
-                cohost::Event::new("", "", cohost::Priority::Idle),
-                "",
-            );
-        }
+        // No idle talk (Ximena 02:55): quiet = silent + LISTENING.
+        // Adi AI only speaks for join/comment/gift/follow/share/
+        // like and the LIVE opening greeting.
         let Some(ev) = self.cohost_queue.pop() else {
             return;
         };
+        if ev.priority == cohost::Priority::Idle && ev.text != "__opening__" {
+            return; // never monologue into an empty room
+        }
         // Gemini for real comments/gifts, rotating over ALL saved
         // keys (previously only the first key was ever tried, so a
         // limited/dead first key silently meant template answers).
@@ -1224,12 +1224,7 @@ impl AdiStudio {
             if !self.profile.cohost_muted
                 && matches!(ev.priority, cohost::Priority::Comment | cohost::Priority::Gift)
             {
-                let phrase = if ev.priority == cohost::Priority::Gift {
-                    let g = if ev.gift_name.trim().is_empty() { "gift" } else { ev.gift_name.trim() };
-                    format!("{} kirim {g}.", cohost::safe_name(&ev.user))
-                } else {
-                    format!("Komentar dari {}: {}.", cohost::safe_name(&ev.user), ev.text.trim())
-                };
+                let phrase = self.cohost_brain().preread_phrase(&ev);
                 if self.tts.is_none() {
                     self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
                 }
@@ -1242,7 +1237,7 @@ impl AdiStudio {
                 self.cohost_last_speak = Instant::now();
             }
             let prompt = self.cohost_brain().gemini_prompt(&ev);
-            let (_, max_chars, max_tokens) = cohost::Brain::reply_budget(&ev);
+            let (_, max_chars, max_tokens) = self.cohost_brain().budget_for(&ev);
             let (tx, rx) = mpsc::channel();
             self.cohost_gemini_rx = Some(rx);
             self.cohost_gemini_event = Some(ev);
@@ -1289,8 +1284,8 @@ impl AdiStudio {
               egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_min_width(320.0);
                 ui.label(self.tr2(
-                    "Free, no API key needed. The AI is the show: full-screen wireframe head, it greets viewers, answers comments/gifts and talks when quiet by itself - you stay behind the screen. Voice goes into your LIVE mix.",
-                    "Gratis, tanpa API key. AI yang jadi tontonan: kepala wireframe full-screen, dia menyapa, membalas komentar/gift dan ngobrol saat sepi sendiri - kamu di balik layar saja. Suara masuk mix LIVE.",
+                    "Free, no API key needed. The AI is the show: full-screen wireframe head, it greets viewers and answers comments/gifts/follows - silent while nobody interacts, you stay behind the screen. Voice goes into your LIVE mix.",
+                    "Gratis, tanpa API key. AI yang jadi tontonan: kepala wireframe full-screen, dia menyapa dan membalas komentar/gift/follow - diam saat tidak ada interaksi, kamu di balik layar saja. Suara masuk mix LIVE.",
                 ));
                 ui.add_space(6.0);
                 let on = self.profile.cohost_enabled;
@@ -1591,9 +1586,18 @@ impl AdiStudio {
                                 cohost::Persona::Penjilat,
                                 cohost::Persona::Sarjana,
                                 cohost::Persona::Peramal,
+                                cohost::Persona::Guru,
                             ] {
                                 if ui.selectable_label(current == p, p.label()).clicked() {
                                     self.profile.cohost_persona = p.as_str().into();
+                                    // Fill the preset text only when
+                                    // she has not edited it herself.
+                                    if cohost::Persona::is_known_default_text(
+                                        &self.profile.cohost_persona_text,
+                                    ) {
+                                        self.profile.cohost_persona_text =
+                                            p.default_text().into();
+                                    }
                                     self.cohost_refresh_brain();
                                 }
                             }
@@ -1611,7 +1615,7 @@ impl AdiStudio {
                     }
                     if ui.button(self.tr2("Reset persona", "Reset persona")).clicked() {
                         self.profile.cohost_persona_text =
-                            cohost::DEFAULT_PERSONA_TEXT.into();
+                            current.default_text().into();
                         self.cohost_refresh_brain();
                     }
                     ui.horizontal_wrapped(|ui| {

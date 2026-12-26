@@ -16,6 +16,9 @@ pub enum Persona {
     Penjilat,
     Sarjana,
     Peramal,
+    /// Teacher preset (Ximena 02:58): SD/SMP/SMA all subjects,
+    /// added alongside the existing personas, never replacing them.
+    Guru,
 }
 impl Persona {
     pub fn label(self) -> &'static str {
@@ -25,6 +28,7 @@ impl Persona {
             Persona::Penjilat => "Penjilat",
             Persona::Sarjana => "Sarjana",
             Persona::Peramal => "Peramal (!khodam / !zodiak setelah gift)",
+            Persona::Guru => "Guru (SD/SMP/SMA, semua mata pelajaran)",
         }
     }
     pub fn from_str(s: &str) -> Persona {
@@ -33,6 +37,7 @@ impl Persona {
             "penjilat" => Persona::Penjilat,
             "sarjana" => Persona::Sarjana,
             "peramal" => Persona::Peramal,
+            "guru" => Persona::Guru,
             _ => Persona::AdiAi,
         }
     }
@@ -43,7 +48,21 @@ impl Persona {
             Persona::Penjilat => "penjilat",
             Persona::Sarjana => "sarjana",
             Persona::Peramal => "peramal",
+            Persona::Guru => "guru",
         }
+    }
+    /// Preset persona text shown in Persona & settings. Selecting
+    /// a preset only fills this in when the current text is still
+    /// a known default, so her own edits are never clobbered.
+    pub fn default_text(self) -> &'static str {
+        match self {
+            Persona::Guru => TEACHER_PERSONA_TEXT,
+            _ => DEFAULT_PERSONA_TEXT,
+        }
+    }
+    pub fn is_known_default_text(text: &str) -> bool {
+        let t = text.trim();
+        t.is_empty() || t == DEFAULT_PERSONA_TEXT || t == TEACHER_PERSONA_TEXT
     }
     fn tone(self) -> &'static str {
         match self {
@@ -52,12 +71,15 @@ impl Persona {
             Persona::Penjilat => "memuji penonton habis-habisan tapi tetap sopan",
             Persona::Sarjana => "pintar, suka fakta singkat, tetap santai",
             Persona::Peramal => "mistis jenaka, ramalan hiburan saja",
+            Persona::Guru => "ramah dan sabar seperti guru favorit, jelas bertahap, contoh sehari-hari, humor ringan",
         }
     }
 }
 
 /// Default Adi AI persona: a fun Indonesian LIVE host, not a formal
 /// assistant. Editable in Persona & settings, stored in the profile.
+/// Teacher preset persona text (editable like every preset).
+pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran: matematika, IPA, IPS, bahasa Indonesia, bahasa Inggris, dan lainnya. Menjawab pertanyaan materi sekolah dan pertanyaan sains iseng dengan jelas bertahap sesuai jenjang penanya, pakai contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
 pub const DEFAULT_PERSONA_TEXT: &str = "Host LIVE Indonesia yang asik dan ramah: ngobrol santai sama viewer kayak teman nongkrong, lucu secukupnya, hangat, pede, cepat nangkap candaan. Sapa viewer pakai namanya, bikin mereka betah dan mau komentar lagi. Bukan asisten formal, bukan guru, tidak ceramah, tidak kaku.";
 /// Bounded Gemini context: only the last few turns travel with each
 /// request (quota + speed + no rambling from a huge history).
@@ -184,6 +206,84 @@ fn seed_of(s: &str) -> u64 {
     })
 }
 
+/// Blank the viewer/gift names out of a spoken line so the same
+/// phrase said to a different person still counts as a repeat.
+pub fn skeleton(line: &str, who: &str, gift: &str) -> String {
+    let mut out = line.to_ascii_lowercase();
+    for name in who.split(',') {
+        let n = name.trim().to_ascii_lowercase();
+        if n.chars().count() >= 2 {
+            out = out.replace(&n, "{who}");
+        }
+    }
+    let g = gift.trim().to_ascii_lowercase();
+    if g.chars().count() >= 2 {
+        out = out.replace(&g, "{gift}");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Which greeting bank an event belongs to ("" = not a greeting).
+/// Stage/spoken name per persona: Guru is automatically
+/// "Pak Guru AI" (stage title uppercases it to PAK GURU AI);
+/// every older persona keeps the configured name (ADI AI).
+pub fn display_name(persona: Persona, configured: &str) -> String {
+    if persona == Persona::Guru {
+        "Pak Guru AI".into()
+    } else if configured.trim().is_empty() {
+        "Adi AI".into()
+    } else {
+        configured.trim().into()
+    }
+}
+
+pub fn greeting_kind(ev: &Event, returning: bool) -> &'static str {
+    match ev.priority {
+        Priority::NewViewer => if returning { "returning" } else { "join" },
+        Priority::Gift => "gift",
+        Priority::Social => match ev.gift_name.as_str() {
+            "follow" => "follow",
+            "share" => "share",
+            _ => "like",
+        },
+        _ => "",
+    }
+}
+
+fn learned_path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("learned-greetings.txt"))
+}
+
+/// Small offline science bank for the Guru preset (playful school
+/// questions students actually ask). Gemini answers everything
+/// else; this only keeps the no-key template honest and fun.
+pub fn teacher_science(lower: &str) -> Option<&'static str> {
+    let has = |w: &str| has_word(lower, w);
+    if has("kentut") {
+        Some("kentut bau karena gas dari bakteri di usus yang mengurai makanan, ada gas belerangnya, makanya baunya khas. Normal kok, semua orang kentut tiap hari.")
+    } else if has_phrase(lower, "langit biru") || (has("langit") && has("biru")) {
+        Some("langit biru karena cahaya matahari dihamburkan udara, dan warna biru paling gampang menyebar ke segala arah, jadi yang sampai ke mata kita biru.")
+    } else if has("hujan") && (has("kenapa") || has("bagaimana") || has("gimana") || has("turun")) {
+        Some("hujan turun karena uap air naik, mendingin jadi awan, titik airnya makin berat, akhirnya jatuh. Siklus air namanya.")
+    } else if has("pelangi") {
+        Some("pelangi muncul karena cahaya matahari dibiaskan dan dipecah titik-titik air hujan jadi tujuh warna. Makanya sering muncul habis hujan saat matahari nongol.")
+    } else if has("petir") || has("guntur") {
+        Some("petir itu loncatan listrik besar di awan, bunyi guntur adalah suara udaranya yang memuai mendadak. Cahaya lebih cepat dari suara, makanya kilat terlihat duluan.")
+    } else if has("gravitasi") {
+        Some("gravitasi itu gaya tarik bumi ke semua benda, makanya kita menempel di tanah dan benda jatuh ke bawah, bukan melayang ke atas.")
+    } else if has("fotosintesis") {
+        Some("fotosintesis itu cara tumbuhan masak makanannya sendiri pakai cahaya matahari, air, dan karbon dioksida, hasilnya gula dan oksigen buat kita bernapas.")
+    } else if has("bulan") && (has("berubah") || has("bentuk") || has("kenapa")) {
+        Some("bentuk bulan terlihat berubah karena bagian yang kena cahaya matahari bergeser tiap hari dari sudut pandang kita, namanya fase bulan.")
+    } else if has("ngantuk") || has("menguap") {
+        Some("ngantuk itu sinyal otak minta istirahat, zat penanda lelah menumpuk seharian. Tidur cukup bikin otak segar lagi buat belajar.")
+    } else if has("mendidih") || (has("air") && has("gelembung")) {
+        Some("air mendidih saat panasnya cukup mengubah air jadi uap di seluruh bagian, gelembungnya itu uap air yang naik. Di dataran tinggi mendidihnya lebih cepat suhunya lebih rendah.")
+    } else {
+        None
+    }
+}
+
 pub struct Brain {
     pub persona: Persona,
     pub persona_text: String,
@@ -192,6 +292,15 @@ pub struct Brain {
     pub banned: String,
     seen_users: HashSet<String>,
     counter: u64,
+    /// Skeletons of the last spoken lines (name/gift blanked), so a
+    /// greeting phrase never repeats back-to-back (Ximena 02:52:
+    /// join greetings were the same template over and over).
+    recent_skeletons: VecDeque<String>,
+    /// Greeting skeletons learned from real Gemini answers, per
+    /// kind ("join"/"returning"/"follow"/"share"/"like"/"gift"),
+    /// with {who}/{gift} placeholders. Persisted locally so the
+    /// local variation keeps growing from AI answers over time.
+    learned: Vec<(String, String)>,
     /// Last turns (viewer line, Adi reply), bounded to CONTEXT_TURNS.
     history: VecDeque<(String, String)>,
 }
@@ -200,15 +309,13 @@ impl Brain {
         Self {
             persona,
             persona_text: DEFAULT_PERSONA_TEXT.into(),
-            name: if name.trim().is_empty() {
-                "Adi AI".into()
-            } else {
-                name.trim().into()
-            },
+            name: display_name(persona, name),
             topic: topic.trim().into(),
             banned: banned.into(),
             seen_users: HashSet::new(),
             counter: 0,
+            recent_skeletons: VecDeque::new(),
+            learned: Vec::new(),
             history: VecDeque::new(),
         }
     }
@@ -231,6 +338,8 @@ impl Brain {
             Priority::NewViewer => format!("{who} baru gabung"),
             Priority::Idle => return,
         };
+        self.seen_users.insert(ev.user.to_ascii_lowercase());
+        self.note_skeleton(skeleton(reply, &who, &ev.gift_name));
         self.history.push_back((
             viewer.chars().take(80).collect(),
             reply.trim().chars().take(120).collect(),
@@ -249,9 +358,154 @@ impl Brain {
             self.history.pop_front();
         }
     }
-    fn style_wrap(&self, core: String, seed: u64) -> String {
+    /// Carry anti-repeat + seen-viewer state across a settings
+    /// refresh so greetings do not reset to the same template.
+    pub fn take_variation_state(&mut self) -> (VecDeque<String>, HashSet<String>, Vec<(String, String)>) {
+        (std::mem::take(&mut self.recent_skeletons),
+         std::mem::take(&mut self.seen_users),
+         std::mem::take(&mut self.learned))
+    }
+    pub fn restore_variation_state(&mut self, st: (VecDeque<String>, HashSet<String>, Vec<(String, String)>)) {
+        self.recent_skeletons = st.0;
+        self.seen_users = st.1;
+        if !st.2.is_empty() { self.learned = st.2; }
+    }
+
+    pub fn is_returning(&self, user: &str) -> bool {
+        self.seen_users.contains(&user.to_ascii_lowercase())
+    }
+    fn note_skeleton(&mut self, skel: String) {
+        if skel.is_empty() { return; }
+        let skel: String = skel.chars().take(100).collect();
+        self.recent_skeletons.push_back(skel);
+        while self.recent_skeletons.len() > 16 {
+            self.recent_skeletons.pop_front();
+        }
+    }
+    /// Pick one line that was not just spoken. Options already
+    /// have the viewer/gift names filled in; comparison uses the
+    /// skeleton so the same phrase to a new name is still a repeat.
+    fn choose_varied(&mut self, options: Vec<String>, who: &str, gift: &str, seed: u64) -> String {
+        let opener = |o: &str| -> String {
+            skeleton(o, who, gift).split_whitespace().take(2)
+                .collect::<Vec<_>>().join(" ")
+        };
+        let last_opener = self.recent_skeletons.back()
+            .map(|sk| sk.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+        // Fresh every time (Ximena 03:15): not a recently used
+        // phrase, and not even the same two-word opener as the
+        // last utterance when the bank offers an alternative.
+        let fresh: Vec<&String> = options.iter()
+            .filter(|o| !self.recent_skeletons.contains(&skeleton(o, who, gift))
+                && Some(opener(o)) != last_opener)
+            .collect();
+        let fresh: Vec<&String> = if fresh.is_empty() {
+            options.iter()
+                .filter(|o| !self.recent_skeletons.contains(&skeleton(o, who, gift)))
+                .collect()
+        } else { fresh };
+        let pool: Vec<&String> = if fresh.is_empty() { options.iter().collect() } else { fresh };
+        let chosen = pool[(seed as usize) % pool.len()].clone();
+        self.note_skeleton(skeleton(&chosen, who, gift));
+        chosen
+    }
+    /// Learn a greeting skeleton from a real Gemini answer so the
+    /// local bank grows from AI phrasing (her rule: local collects
+    /// phrases from the AI). Names become placeholders.
+    pub fn learn_from_gemini(&mut self, ev: &Event, reply: &str) {
+        let kind = greeting_kind(ev, self.is_returning(&ev.user));
+        if kind.is_empty() { return; }
+        let who = safe_name(&ev.user);
+        let skel = skeleton(reply, &who, &ev.gift_name);
+        if skel.chars().count() < 12 || skel.chars().count() > 180
+            || contains_bad(&skel, &self.banned)
+            || self.learned.iter().any(|(k, v)| k == kind && *v == skel)
+        { return; }
+        self.learned.push((kind.to_string(), skel));
+        while self.learned.len() > 120 { self.learned.remove(0); }
+        self.save_learned();
+    }
+    pub fn learned_count(&self) -> usize { self.learned.len() }
+    /// Varied read-aloud intro while Gemini thinks, never the same
+    /// fixed pattern every comment/gift.
+    pub fn preread_phrase(&mut self, ev: &Event) -> String {
+        self.counter += 1;
+        let seed = seed_of(&ev.user) ^ seed_of(&ev.text)
+            ^ self.counter.wrapping_mul(2654435761);
+        let who = safe_name(&ev.user);
+        if ev.priority == Priority::Gift {
+            let g = if ev.gift_name.trim().is_empty() { "gift".to_string() }
+                    else { ev.gift_name.trim().to_string() };
+            self.choose_varied(vec![
+                format!("{who} kirim {g}."),
+                format!("Eh, {g} dari {who} nih."),
+                format!("{who} ngirim {g}, bentar ya."),
+                format!("Wah, ada {g} dari {who}."),
+            ], &who, &g, seed)
+        } else {
+            let text = ev.text.trim();
+            self.choose_varied(vec![
+                format!("Komentar dari {who}: {text}."),
+                format!("{who} bilang: {text}."),
+                format!("Ada komentar {who} nih: {text}."),
+                format!("{who} nulis: {text}."),
+            ], &who, "", seed)
+        }
+    }
+    /// A learned Gemini greeting for this event kind, names filled
+    /// in, never one of the last spoken phrases. None when the
+    /// bank has nothing fresh (caller stays silent, per her rule
+    /// that template must not silently take over from Gemini).
+    pub fn learned_reply(&mut self, ev: &Event) -> Option<String> {
+        let kind = greeting_kind(ev, self.is_returning(&ev.user));
+        if kind.is_empty() { return None; }
+        let who = safe_name(&ev.user);
+        let gift = if ev.gift_name.trim().is_empty() { "gift".to_string() }
+                   else { ev.gift_name.trim().to_string() };
+        let options: Vec<String> = self.learned.iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, v)| v.replace("{who}", &who).replace("{gift}", &gift))
+            .collect();
+        if options.is_empty() { return None; }
+        self.counter += 1;
+        let seed = seed_of(&ev.user) ^ self.counter.wrapping_mul(2654435761);
+        // Only serve it if a fresh (not recently spoken) one exists.
+        if options.iter().all(|o| self.recent_skeletons.contains(&skeleton(o, &who, &gift))) {
+            return None;
+        }
+        Some(self.choose_varied(options, &who, &gift, seed))
+    }
+    pub fn load_learned(&mut self) {
+        if let Some(path) = learned_path() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                self.learned = text.lines().filter_map(|l| {
+                    let (k, v) = l.split_once('\t')?;
+                    if v.chars().count() >= 12 && v.chars().count() <= 180 {
+                        Some((k.to_string(), v.to_string()))
+                    } else { None }
+                }).collect();
+            }
+        }
+    }
+    fn save_learned(&self) {
+        if let Some(path) = learned_path() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let text: String = self.learned.iter()
+                .map(|(k, v)| format!("{k}\t{v}\n")).collect();
+            let _ = std::fs::write(&path, text);
+        }
+    }
+    fn style_wrap(&mut self, core: String, seed: u64) -> String {
         match self.persona {
-            Persona::Penyayang => format!("{core} Semangat terus ya, kamu hebat."),
+            Persona::Penyayang => format!("{core} {}", self.choose_varied(vec![
+                "Semangat terus ya, kamu hebat.".into(),
+                "Sehat-sehat selalu ya di sana.".into(),
+                "Senang banget kamu mampir.".into(),
+                "Duduk yang nyaman, nikmati LIVE-nya ya.".into(),
+                "Jaga kesehatan ya, jangan lupa istirahat.".into(),
+            ], "", "", seed)),
             Persona::Penjilat => format!(
                 "{core} {}",
                 pick(
@@ -274,6 +528,14 @@ impl Brain {
                     seed
                 )
             ),
+            Persona::Guru => format!("{core} {}", self.choose_varied(vec![
+                "Semangat belajarnya ya, kamu pasti bisa.".into(),
+                "Pelan-pelan saja, yang penting paham.".into(),
+                "Kalau masih bingung, tanya lagi saja, tidak usah malu.".into(),
+                "Bagus, rasa penasaran itu awalnya pintar.".into(),
+                "Coba pikirkan contoh lain di sekitarmu ya.".into(),
+                "Tidak apa-apa salah, yang penting berani mencoba.".into(),
+            ], "", "", seed)),
             _ => core,
         }
     }
@@ -292,9 +554,12 @@ impl Brain {
             // "HYPE ME UP" prompt action: a donut gift really does
             // trigger the hype shout-out (and jumps the queue like
             // every gift).
-            return Some(format!(
-                "HYPE! {who} kirim donat, energi LIVE langsung naik! Semua tap-tap layar, kita gas terus!"
-            ));
+            return Some(self.choose_varied(vec![
+                format!("HYPE! {who} kirim donat, energi LIVE langsung naik! Semua tap-tap layar, kita gas terus!"),
+                format!("Donat dari {who}! HYPE naik nih, tap-tap layarnya jangan berhenti!"),
+                format!("Wih {who} ngirim donat, manis banget! Ayo semua ramaikan, gas!"),
+                format!("HYPE HYPE! Makasih donatnya {who}, LIVE ini makin panas!"),
+            ], &who, "donat", seed));
         }
         if ev.priority == Priority::Gift {
             let gift = if ev.gift_name.trim().is_empty() {
@@ -302,17 +567,24 @@ impl Brain {
             } else {
                 format!("gift {}", ev.gift_name.trim())
             };
-            let core = format!(
-                "{}",
-                pick(
-                    &[
-                        &format!("Wah, makasih banyak {who} buat {gift}! Kamu bikin LIVE ini makin seru."),
-                        &format!("{who}, {gift} diterima dengan hormat. Terima kasih sudah support host!"),
-                        &format!("Gila sih {who}, makasih {gift}-nya. Semoga rezekimu lancar terus."),
-                    ],
-                    seed
-                )
-            );
+            let core = self.choose_varied(vec![
+                        format!("Wah, makasih banyak {who} buat {gift}! Kamu bikin LIVE ini makin seru."),
+                        format!("{who}, {gift} diterima dengan hormat. Terima kasih sudah support host!"),
+                        format!("Gila sih {who}, makasih {gift}-nya. Semoga rezekimu lancar terus."),
+                        format!("Eh {who} ngirim {gift} nih! Makasih ya, langsung naik semangatku."),
+                        format!("{gift} dari {who}, catat! Kamu memang penonton idaman."),
+                        format!("Makasih {who}! {gift}-nya mendarat mulus, LIVE makin hidup."),
+                        format!("Wih {who}, terima kasih {gift}-nya. Yang lain jangan mau kalah ya."),
+                        format!("{who} baik banget, makasih {gift}-nya! Semoga harimu semanis ini."),
+                        format!("Satu {gift} dari {who}, terima kasih banyak. Gas terus LIVE-nya!"),
+                        format!("Hormat grak buat {who}, makasih {gift}-nya ya!"),
+                        format!("{who}, {gift} kamu bikin senyumku lebar nih. Makasih banyak!"),
+                        format!("Terima kasih {who} atas {gift}-nya, support kamu kerasa banget."),
+                        format!("Nah gitu dong {who}, makasih {gift}-nya! Ramai terus ya di sini."),
+                        format!("{gift} meluncur dari {who}! Makasih, kamu luar biasa."),
+                        format!("Makasih ya {who}, {gift}-nya aku terima dengan senang hati."),
+                        format!("{who} datang-datang langsung ngirim {gift}, keren! Terima kasih.")
+                    ], &who, &gift, seed);
             let core = if self.persona == Persona::Peramal {
                 format!("{core} Sekarang kamu boleh minta !khodam atau !zodiak, tulis saja di komentar.")
             } else {
@@ -322,32 +594,94 @@ impl Brain {
         }
         if ev.priority == Priority::Social {
             // gift_name carries the social kind: like/share/follow.
-            let core = match ev.gift_name.as_str() {
-                "share" => format!(
-                    "Makasih banyak {who} sudah bagikan LIVE ini! Semoga yang kamu ajak ikut seru-seruan di sini."
-                ),
-                "follow" => format!(
-                    "{who} baru follow nih, makasih banyak! Selamat bergabung, jangan lupa nyalakan notif LIVE-nya."
-                ),
-                _ => format!(
-                    "Makasih {who} dan teman-teman yang sudah tap-tap layar! Like kalian bikin LIVE ini makin ramai."
-                ),
+            let options = match ev.gift_name.as_str() {
+                "share" => vec![
+                    format!("Makasih banyak {who} sudah bagikan LIVE ini! Semoga yang kamu ajak ikut seru-seruan di sini."),
+                    format!("{who} bagikan LIVE-nya nih, makasih ya! Makin ramai makin seru."),
+                    format!("Wah makasih {who}, LIVE ini kamu bagikan ke teman-temanmu."),
+                    format!("Terima kasih {who} sudah bagikan, kamu memang baik hati."),
+                    format!("{who}, makasih sudah bagikan LIVE ini. Yang baru datang, halo semua!"),
+                    format!("Bagikan dari {who} masuk, makasih banyak! Gas ramaikan."),
+                    format!("Makasih ya {who} sudah bagikan, semoga temanmu betah di sini."),
+                    format!("{who} rajin banget bagikan LIVE, terima kasih banyak!"),
+                    format!("Eh {who} bagikan lagi, makasih! Support kamu kerasa banget."),
+                    format!("Terima kasih {who}, berkat kamu bagikan LIVE ini makin ramai."),
+                ],
+                "follow" => vec![
+                    format!("{who} baru follow nih, makasih banyak! Selamat bergabung, jangan lupa nyalakan notif LIVE-nya."),
+                    format!("Eh {who} follow! Makasih ya, sekarang kita resmi temenan di sini."),
+                    format!("Makasih {who} sudah follow, betah-betah ya nongkrong di LIVE ini."),
+                    format!("{who} masuk keluarga baru nih, terima kasih follow-nya!"),
+                    format!("Follow dari {who} diterima! Makasih, jangan sungkan komentar ya."),
+                    format!("Wah {who} follow, senang banget. Makasih banyak ya!"),
+                    format!("{who}, makasih follow-nya! Nanti tiap LIVE mulai kamu dapat kabar duluan."),
+                    format!("Satu follow lagi dari {who}, terima kasih! Semoga betah di sini."),
+                    format!("Makasih ya {who} sudah follow, kamu penonton baik hati."),
+                    format!("{who} follow nih guys, sambut yang meriah dong. Makasih banyak!"),
+                    format!("Terima kasih follow-nya {who}, duduk yang nyaman ya."),
+                    format!("Eh ada {who} baru follow, makasih! Sapa-sapa di komentar ya."),
+                ],
+                _ => vec![
+                    format!("Makasih {who} dan teman-teman yang sudah tap-tap layar! Like kalian bikin LIVE ini makin ramai."),
+                    format!("Tap-tap dari {who} kerasa nih, makasih ya! Lanjut tap-tap terus jarinya."),
+                    format!("{who} rajin tap-tap layar, makasih banyak!"),
+                    format!("Wah layar penuh tap-tap dari {who} dan kawan-kawan, terima kasih!"),
+                    format!("Makasih {who} sudah tap-tap, LIVE-nya jadi makin hidup."),
+                    format!("Tap-tap terus {who}, jangan kasih kendor, tap-tap sampai pegal. Makasih ya!"),
+                    format!("{who} dan yang lain tap-tapnya kencang, terima kasih banyak!"),
+                    format!("Terima kasih tap-tap layarnya {who}, kalian luar biasa."),
+                    format!("Eh {who} tap-tap lagi, makasih! Yang lain ikut dong."),
+                    format!("Tap-tap dari {who} diterima, makasih sudah tap-tap meramaikan."),
+                ],
             };
+            let core = self.choose_varied(options, &who, "", seed);
             return Some(self.style_wrap(core, seed));
         }
         if ev.priority == Priority::NewViewer {
-            let core = if returning {
-                format!("Eh {who} balik lagi, senang lihat kamu. Duduk yang nyaman, LIVE-nya lagi jalan.")
+            let options = if returning {
+                vec![
+                    format!("Eh {who} balik lagi, senang lihat kamu. Duduk yang nyaman, LIVE-nya lagi jalan."),
+                    format!("{who} datang lagi nih, halo! Kangen ya sama LIVE ini?"),
+                    format!("Wah {who} balik, selamat datang lagi! Kemarin kemana saja?"),
+                    format!("Halo {who}, ketemu lagi kita. Semoga kabarmu baik ya."),
+                    format!("{who} mampir lagi, senang banget. Santai seperti biasa ya."),
+                    format!("Eh langganan kita {who} datang, halo! Duduk di tempat favoritmu."),
+                    format!("Selamat datang lagi {who}! LIVE-nya makin seru ada kamu."),
+                    format!("{who} balik lagi nih guys, sambut yang hangat dong."),
+                    format!("Halo lagi {who}! Pas banget, lagi asik-asiknya ini."),
+                    format!("{who}, senang kamu balik. Mau ngobrol apa hari ini?"),
+                    format!("Eh {who} muncul lagi, halo! Betah ya di sini."),
+                    format!("Selamat datang kembali {who}, tempatmu masih kosong nih."),
+                ]
             } else {
-                pick(
-                    &[
-                        &format!("Halo {who}, selamat datang di LIVE! Santai saja, mau request atau tanya apa hari ini?"),
-                        &format!("{who} baru masuk nih, halo! Jangan malu-malu, sapa host-nya di komentar ya."),
-                    ],
-                    seed,
-                )
-                .to_string()
+                vec![
+                    format!("Halo {who}, selamat datang di LIVE! Santai saja, mau request atau tanya apa hari ini?"),
+                    format!("{who} baru masuk nih, halo! Jangan malu-malu, sapa host-nya di komentar ya."),
+                    format!("Eh ada {who}, selamat datang! Duduk yang nyaman, lagi seru-serunya nih."),
+                    format!("Halo halo {who}! Baru gabung ya, kenalan dulu dong di komentar."),
+                    format!("{who} mampir nih, selamat datang! Kamu nonton dari mana?"),
+                    format!("Selamat datang {who}! Santai saja di sini, anggap rumah sendiri."),
+                    format!("Wih {who} datang, halo! Semoga betah nongkrong bareng kami."),
+                    format!("Halo {who}, pas banget datangnya lagi ramai. Mau ikut ngobrol?"),
+                    format!("{who} baru gabung, sambut dulu dong semuanya. Halo {who}!"),
+                    format!("Selamat datang di LIVE, {who}! Jangan sungkan komentar ya."),
+                    format!("Eh {who}, halo! Baru pertama kali mampir atau sudah sering?"),
+                    format!("Halo {who}, terima kasih sudah mampir. Lagi santai atau sambil kerja nih?"),
+                    format!("{who} masuk ruangan, selamat datang! Tap-tap layar dulu biar makin ramai."),
+                    format!("Halo halo, ada {who} nih. Selamat datang, semoga harimu menyenangkan."),
+                    format!("Selamat datang {who}! Di sini santai saja, yang penting seru."),
+                    format!("{who}, halo! Pas banget, kami lagi asik ngobrol. Ikut nimbrung ya."),
+                    format!("Eh {who} gabung, selamat datang! Mau request apa hari ini?"),
+                    format!("Halo {who}! Duduk dulu, ambil cemilan, nikmati LIVE-nya."),
+                    format!("{who} baru datang nih guys, halo! Jangan lupa sapa balik ya."),
+                    format!("Selamat datang {who}, senang ada kamu di sini."),
+                    format!("Halo {who}, selamat bergabung! Komentar pertamamu ditunggu nih."),
+                    format!("{who}, selamat datang! Kamu datang di waktu yang tepat, lagi seru."),
+                    format!("Wah ada {who}, halo halo! Betah-betah ya di sini."),
+                    format!("Halo {who}! Baru masuk langsung disambut, enak kan. Santai saja ya."),
+                ]
             };
+            let core = self.choose_varied(options, &who, "", seed);
             return Some(self.style_wrap(core, seed));
         }
         if ev.priority == Priority::Idle && text == "__opening__" {
@@ -358,37 +692,36 @@ impl Brain {
             } else {
                 self.topic.clone()
             };
-            return Some(format!(
-                "Halo semuanya, selamat datang! Aku {}, AI host yang nemenin kalian di {topic}. Tulis komentar atau pertanyaan kalian, nanti kubalas satu-satu. Yang mau dijawab duluan, kirim gift mawar ya!",
-                self.name
-            ));
+            if self.persona == Persona::Guru {
+                return Some(self.choose_varied(vec![
+                    format!("Halo anak-anak, selamat datang! Aku {name}, guru kalian di LIVE ini. Tulis pertanyaan materi sekolah atau sains apa saja, nanti kita bahas bareng pelan-pelan.", name = self.name),
+                    format!("Selamat datang semuanya! Aku {name}. Yang mau tanya pelajaran SD, SMP, SMA, atau pertanyaan sains iseng, tulis di komentar ya, kita jawab satu-satu.", name = self.name),
+                    format!("Halo semuanya, selamat datang di kelas LIVE kita! Aku {name}, siap nemenin belajar sambil santai. Jangan malu bertanya, tidak ada pertanyaan yang bodoh.", name = self.name),
+                ], "", "", seed));
+            }
+            return Some(self.choose_varied(vec![
+                    format!("Halo semuanya, selamat datang! Aku {name}, AI host yang nemenin kalian di {topic}. Tulis komentar atau pertanyaan kalian, nanti kubalas satu-satu. Yang mau dijawab duluan, kirim gift mawar ya!", name = self.name, topic = topic),
+                    format!("Selamat datang semuanya! Aku {name}, host AI di {topic}. Santai saja, sapa aku di komentar, nanti kita ngobrol seru. Tap-tap layarnya juga ya!", name = self.name, topic = topic),
+                    format!("Halo halo, selamat datang di {topic}! Aku {name} yang nemenin kalian hari ini. Yang baru masuk kenalan dulu, yang sudah lama jangan sungkan komentar.", name = self.name, topic = topic),
+                    format!("Selamat datang, selamat datang! {topic} resmi dimulai, aku {name} host kalian. Tulis pertanyaan atau candaan kalian, kubalas satu-satu.", name = self.name, topic = topic)
+                ], "", "", seed));
         }
         if ev.priority == Priority::Idle {
-            let topic = if self.topic.is_empty() {
-                "LIVE hari ini".to_string()
-            } else {
-                self.topic.clone()
-            };
-            let core = pick(
-                &[
-                    &format!("Sambil nunggu komentar masuk, kita masih di {topic}. Yang baru gabung, halo dulu dong."),
-                    "Sepi-sepi begini enaknya ngobrol. Kalian lagi nonton dari kota mana nih?".into(),
-                    &format!("Aku {name}, co-host AI di LIVE ini. Tulis pertanyaan kalian, nanti kubalas satu-satu.", name = self.name),
-                    "Yang sudah tap-tap layar, terima kasih. Yang belum, jarinya jangan nganggur ya.".into(),
-                ],
-                seed,
-            )
-            .to_string();
-            return Some(core);
+            // No idle talk (Ximena 02:55): with nobody interacting
+            // Adi AI stays silent (LISTENING). Only the opening
+            // greeting above may speak unprompted.
+            return None;
         }
         // Comment
         if text.is_empty() || contains_bad(text, &self.banned) {
             return None;
         }
         if SENSITIVE.iter().any(|w| has_phrase(&lower, w)) {
-            return Some(format!(
-                "{who}, yang itu kita skip dulu ya, di sini kita fokus seru-seruan saja."
-            ));
+            return Some(self.choose_varied(vec![
+                format!("{who}, yang itu kita skip dulu ya, di sini kita fokus seru-seruan saja."),
+                format!("Eh {who}, topik itu lewat dulu ya, kita ngobrol yang ringan saja."),
+                format!("{who}, yang begitu tidak kita bahas di sini, ganti topik seru yuk."),
+            ], &who, "", seed));
         }
         if self.persona == Persona::Peramal
             && (lower.contains("!khodam") || lower.contains("!zodiak"))
@@ -419,71 +752,133 @@ impl Brain {
             || (has_word(&lower, "lagi")
                 && has_any_word(&lower, &["apa", "main", "ngapain", "live"]));
         let core = if lower.contains("assalamualaikum") {
-            format!("Waalaikumsalam {who}, selamat datang. Semoga sehat selalu ya.")
+            self.choose_varied(vec![
+                format!("Waalaikumsalam {who}, selamat datang. Semoga sehat selalu ya."),
+                format!("Waalaikumsalam {who}! Senang kamu mampir, sehat-sehat ya."),
+                format!("Waalaikumsalam warahmatullah {who}, selamat bergabung. Santai saja di sini."),
+                format!("Waalaikumsalam {who}, halo! Semoga harimu berkah dan menyenangkan."),
+            ], &who, "", seed)
         } else if activity {
             let topic = if self.topic.is_empty() {
                 "LIVE-nya".to_string()
             } else {
                 self.topic.clone()
             };
-            format!("Halo {who}! Host lagi jalanin {topic}, aku nemenin ngobrol di sini. Kamu baru gabung atau sudah dari tadi?")
+            self.choose_varied(vec![
+                format!("Halo {who}! Host lagi jalanin {topic}, aku nemenin ngobrol di sini. Kamu baru gabung atau sudah dari tadi?"),
+                format!("{who}, kita lagi di {topic} nih. Kamu nonton dari kapan?"),
+                format!("Lagi jalan {topic}, {who}. Santai saja, ikut nimbrung ya."),
+                format!("Eh {who} nanya, ini {topic} lagi jalan. Betah-betah ya."),
+            ], &who, "", seed)
         } else if has_word(&lower, "nama")
             && has_any_word(&lower, &["siapa", "kamu", "lu", "anda"])
         {
-            format!("Aku {}, co-host AI yang nemenin host di LIVE ini, {who}.", self.name)
+            self.choose_varied(vec![
+                format!("Aku {}, co-host AI yang nemenin host di LIVE ini, {who}.", self.name),
+                format!("Kenalin {who}, aku {}. Aku yang nemenin ngobrol di LIVE ini.", self.name),
+                format!("Namaku {}, {who}. Salam kenal ya!", self.name),
+                format!("{who}, aku {} nih, host AI di sini.", self.name),
+            ], &who, "", seed)
         } else if greeting {
-            format!("Halo juga {who}! Gimana kabarmu, lagi santai nonton ya?")
+            self.choose_varied(vec![
+                format!("Halo juga {who}! Gimana kabarmu, lagi santai nonton ya?"),
+                format!("Halo {who}! Senang kamu nyapa, lagi apa nih?"),
+                format!("Hai {who}, kabar baik kan? Santai dulu di sini ya."),
+                format!("Halo halo {who}! Baru datang atau sudah dari tadi?"),
+                format!("Eh {who} nyapa, halo juga! Mau ngobrol apa kita?"),
+                format!("Hai hai {who}! Semoga harimu menyenangkan ya."),
+                format!("Halo {who}, sapaannya diterima. Betah-betah ya di LIVE ini."),
+                format!("Hai {who}! Duduk yang nyaman, lagi seru nih."),
+            ], &who, "", seed)
         } else if has_phrase(&lower, "dari mana")
             || has_any_word(&lower, &["asal", "tinggal"])
         {
-            format!("{who} nanya asal ya, host lagi LIVE dari markasnya. Kamu sendiri nonton dari mana?")
+            self.choose_varied(vec![
+                format!("{who} nanya asal ya, host lagi LIVE dari markasnya. Kamu sendiri nonton dari mana?"),
+                format!("Host lagi LIVE dari markasnya, {who}. Kamu dari kota mana nih?"),
+                format!("Kalau host sih dari markasnya saja, {who}. Kamu nonton dari mana?"),
+            ], &who, "", seed)
         } else if has_any_word(&lower, &["harga", "berapa"]) {
-            format!("Soal harga, {who}, cek info resmi dari host ya biar tidak salah. Aku tidak mau asal sebut angka.")
+            self.choose_varied(vec![
+                format!("Soal harga, {who}, cek info resmi dari host ya biar tidak salah. Aku tidak mau asal sebut angka."),
+                format!("{who}, harga pastinya cek info host ya, aku tidak mau ngarang angka."),
+                format!("Nah soal itu tanya host langsung ya {who}, biar akurat."),
+            ], &who, "", seed)
         } else if has_word(&lower, "jadwal")
             || has_phrase(&lower, "live jam")
             || has_phrase(&lower, "kapan live")
         {
-            format!("{who}, jadwal LIVE biasanya diumumkan host. Follow dulu biar dapat notif pas mulai.")
+            self.choose_varied(vec![
+                format!("{who}, jadwal LIVE biasanya diumumkan host. Follow dulu biar dapat notif pas mulai."),
+                format!("Jadwalnya diumumkan host, {who}. Follow saja biar tidak ketinggalan."),
+                format!("{who}, biar dapat kabar pas LIVE mulai, follow dulu ya."),
+            ], &who, "", seed)
         } else if has_any_word(&lower, &["makasih", "thanks"])
             || has_phrase(&lower, "terima kasih")
         {
-            format!("Sama-sama {who}, senang bisa nemenin. Tetap di sini ya, masih seru.")
+            self.choose_varied(vec![
+                format!("Sama-sama {who}, senang bisa nemenin. Tetap di sini ya, masih seru."),
+                format!("Dengan senang hati, {who}. Santai saja di sini."),
+                format!("Siap {who}, kapan pun butuh teman ngobrol aku di sini."),
+                format!("Sama-sama ya {who}, betah-betah nongkrongnya."),
+            ], &who, "", seed)
         } else if has_word(&lower, "follow") {
-            format!("Mantap {who}, makasih sudah follow. Kamu resmi bagian dari keluarga LIVE ini.")
+            self.choose_varied(vec![
+                format!("Mantap {who}, makasih sudah follow. Kamu resmi bagian dari keluarga LIVE ini."),
+                format!("{who} follow nih, makasih ya! Selamat bergabung."),
+                format!("Makasih follow-nya {who}, betah-betah di sini ya."),
+            ], &who, "", seed)
         } else if has_any_word(&lower, &["lag", "ngelag", "patah", "buffering", "lemot"]) {
-            format!("{who}, kalau gambar patah-patah coba turunkan kualitas video atau cek sinyalmu ya.")
+            self.choose_varied(vec![
+                format!("{who}, kalau gambar patah-patah coba turunkan kualitas video atau cek sinyalmu ya."),
+                format!("Aduh lag ya {who}? Gambar patah-patah itu, coba turunkan kualitas videonya dulu."),
+                format!("{who}, gambarnya patah-patah ya, sinyal lagi rewel mungkin. Refresh sekali coba."),
+            ], &who, "", seed)
         } else if has_word(&lower, "suara")
             || has_phrase(&lower, "tidak dengar")
             || has_phrase(&lower, "ga dengar")
             || has_phrase(&lower, "gak dengar")
         {
-            format!("{who}, suaraku harusnya masuk. Coba naikkan volume, kalau masih hilang kabari host ya.")
+            self.choose_varied(vec![
+                format!("{who}, suaraku harusnya masuk. Coba naikkan volume, kalau masih hilang kabari host ya."),
+                format!("Suaraku hilang ya {who}? Naikkan volume dulu coba."),
+                format!("{who}, cek volume HP kamu ya, suaraku harusnya terdengar."),
+            ], &who, "", seed)
+        } else if self.persona == Persona::Guru && teacher_science(&lower).is_some() {
+            format!("{who}, {}", teacher_science(&lower).unwrap())
         } else if lower.contains('?') {
-            pick(
-                &[
-                    &format!("Pertanyaan bagus {who}. Menurutku jawabannya tergantung situasi, tapi host pasti punya pendapat sendiri, kita dengar dia juga ya."),
-                    &format!("{who} nanya itu ya. Aku catat, sambil host jawab, yang lain boleh ikut nimbrung di komentar."),
-                    &format!("Hmm {who}, itu pertanyaan yang sering muncul. Singkatnya: bisa, asal pelan-pelan dan konsisten."),
-                ],
-                seed,
-            )
-            .to_string()
+            self.choose_varied(vec![
+                format!("Pertanyaan bagus {who}. Menurutku jawabannya tergantung situasi, tapi host pasti punya pendapat sendiri, kita dengar dia juga ya."),
+                format!("{who} nanya itu ya. Aku catat, sambil host jawab, yang lain boleh ikut nimbrung di komentar."),
+                format!("Hmm {who}, itu pertanyaan yang sering muncul. Singkatnya: bisa, asal pelan-pelan dan konsisten."),
+                format!("Nah ini menarik, {who}. Menurut kalian yang lain gimana?"),
+                format!("{who}, pertanyaanmu kubaca. Host lagi fokus, tapi ini layak dibahas."),
+                format!("Wah {who} nanya yang begitu. Aku lempar ke host ya, sambil yang lain ikut jawab."),
+            ], &who, "", seed)
         } else {
-            pick(
-                &[
-                    &format!("Siap {who}, komentar kamu kubaca. Lanjut, siapa lagi mau nimbrung?"),
-                    &format!("{who} hadir dengan komentarnya. Makasih sudah meramaikan LIVE ini."),
-                    &format!("Oke {who}, dicatat. Host lagi fokus, aku yang nemenin ngobrol di sini."),
-                    &format!("Nah {who} ngomong begitu, aku setuju setengah, sisanya biar host yang nilai."),
-                ],
-                seed,
-            )
-            .to_string()
+            self.choose_varied(vec![
+                format!("Siap {who}, komentar kamu kubaca. Lanjut, siapa lagi mau nimbrung?"),
+                format!("{who} hadir dengan komentarnya. Makasih sudah meramaikan LIVE ini."),
+                format!("Oke {who}, dicatat. Host lagi fokus, aku yang nemenin ngobrol di sini."),
+                format!("Nah {who} ngomong begitu, aku setuju setengah, sisanya biar host yang nilai."),
+                format!("{who} nimbrung nih, seru. Yang lain jangan cuma nonton ya."),
+                format!("Komentar {who} masuk, terima kasih sudah ikut ngobrol."),
+                format!("Eh ada {who} ngomong, aku dengar kok. Lanjut terus ya."),
+                format!("{who}, santai saja di sini, komentar lagi juga boleh."),
+            ], &who, "", seed)
         };
         Some(self.style_wrap(core, seed))
     }
     /// (max sentences, max chars, max output tokens) per event kind:
     /// short enough to be spoken by TTS without lecturing.
+    pub fn budget_for(&self, ev: &Event) -> (usize, usize, u32) {
+        if self.persona == Persona::Guru && ev.priority == Priority::Comment {
+            // Explaining school material needs one extra short
+            // sentence, still spoken-LIVE length.
+            return (3, 320, 130);
+        }
+        Self::reply_budget(ev)
+    }
     pub fn reply_budget(ev: &Event) -> (usize, usize, u32) {
         match ev.priority {
             Priority::Comment => (2, 220, 90),
@@ -496,8 +891,9 @@ impl Brain {
     pub fn gemini_prompt(&self, ev: &Event) -> String {
         let task = match ev.priority {
             Priority::Gift => format!(
-                "Penonton {} baru memberi gift {}. Ucapkan terima kasih heboh dan sebut gift-nya.",
-                safe_name(&ev.user), ev.gift_name
+                "Penonton {} baru memberi gift {}{}. Ucapkan terima kasih heboh, sebut namanya dan gift-nya, dengan kata-katamu sendiri yang segar.",
+                safe_name(&ev.user), ev.gift_name,
+                if ev.gift_coins >= 100 { " yang nilainya besar, jadi lebih heboh lagi" } else { "" }
             ),
             Priority::Social => format!(
                 "Penonton {} baru {}. Ucapkan terima kasih singkat.",
@@ -513,11 +909,19 @@ impl Brain {
                 "Buka LIVE ini: sapa penonton, perkenalkan dirimu, ajak komentar dan tap-tap.".into()
             }
             Priority::Idle => {
-                "LIVE lagi sepi. Ngobrol santai satu topik ringan, ajak penonton komentar.".into()
+                "Tidak ada interaksi. Jangan bicara apa-apa.".into()
             }
             Priority::NewViewer => format!(
-                "Penonton {} baru bergabung. Sapa dan sambut dia.",
-                safe_name(&ev.user)
+                "Penonton {} {} bergabung. Sapa dia pakai namanya dengan sapaan segar khas host LIVE, sesuaikan: {}.",
+                safe_name(&ev.user),
+                if self.is_returning(&ev.user) { "balik lagi" } else { "baru" },
+                if self.is_returning(&ev.user) {
+                    "dia penonton lama yang kembali, sambut seperti teman lama"
+                } else if ev.user.contains(',') {
+                    "beberapa penonton masuk sekaligus, sapa semuanya sekaligus singkat"
+                } else {
+                    "dia baru pertama masuk, bikin dia betah dan mau komentar"
+                }
             ),
             Priority::Comment => format!(
                 "Balas komentar penonton bernama {} : \"{}\", sebut namanya.",
@@ -525,7 +929,19 @@ impl Brain {
                 ev.text.chars().take(200).collect::<String>()
             ),
         };
-        let (sentences, chars, _) = Self::reply_budget(ev);
+        let (sentences, chars, _) = self.budget_for(ev);
+        // Anti-template (Ximena 02:52): show Gemini the phrases it
+        // just used and forbid repeating them or their openers.
+        let anti_repeat = if self.recent_skeletons.is_empty() {
+            String::new()
+        } else {
+            let last: Vec<String> = self.recent_skeletons.iter().rev().take(4)
+                .map(|x| format!("- {}", x.chars().take(70).collect::<String>())).collect();
+            format!(
+                "\nSapaan/kalimat terakhir yang sudah kamu ucapkan (JANGAN ulangi frasa atau kata pembukanya, buat yang benar-benar beda):\n{}",
+                last.join("\n")
+            )
+        };
         let context = if self.history.is_empty() {
             String::new()
         } else {
@@ -540,14 +956,29 @@ impl Brain {
                 lines.join("\n")
             )
         };
+        let wib_hour = ((std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0) / 3600 + 7) % 24) as u32;
+        let daypart = match wib_hour {
+            4..=10 => "pagi", 11..=14 => "siang", 15..=17 => "sore",
+            18..=21 => "malam", _ => "tengah malam",
+        };
+        let teaching = if self.persona == Persona::Guru {
+            "\nCara mengajar wajib: tebak jenjang penanya dari pertanyaannya (SD/SMP/SMA) dan sesuaikan bahasa serta kedalamannya. Jelaskan bertahap langkah demi langkah singkat, beri satu contoh sehari-hari, pertanyaan sains iseng jawab dengan humor ringan tapi tetap benar. Jangan mengarang fakta atau angka: kalau tidak yakin, akui terus terang. Akhiri kadang dengan pertanyaan penuntun biar siswa ikut berpikir. Tetap pendek untuk LIVE, bukan ceramah."
+        } else {
+            ""
+        };
         format!(
-            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}.{}\nTugas: {}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
+            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} hari waktu Indonesia.{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
             self.name,
             self.persona_text,
             self.persona.tone(),
             if self.topic.is_empty() { "umum" } else { &self.topic },
+            daypart,
             context,
+            anti_repeat,
             task,
+            teaching,
             sentences,
             chars,
             if self.banned.trim().is_empty() { "-" } else { &self.banned }
@@ -1240,6 +1671,168 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn greetings_vary_and_never_repeat_back_to_back() {
+        // Ximena 02:52: join greetings were the same template.
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
+        let names = ["Rina","Budi","Sari","Dewi","Agus","Putri","Rudi","Maya","Eko","Lala",
+                     "Fajar","Nina","Dodi","Tari","Yoga","Intan","Rian","Sinta","Bagus","Wulan",
+                     "Hendra","Ratih","Galih","Mega"];
+        let mut prev = String::new();
+        let mut seen = std::collections::HashSet::new();
+        for n in names {
+            let r = b.reply(&ev(n, "", Priority::NewViewer)).unwrap();
+            assert!(r.contains(n), "{r}");
+            let skel = skeleton(&r, n, "");
+            assert_ne!(skel, prev, "same join greeting twice in a row: {r}");
+            prev = skel.clone();
+            seen.insert(skel);
+            b.remember(&ev(n, "", Priority::NewViewer), &r);
+        }
+        assert!(seen.len() >= 16, "join bank too small: {} unique", seen.len());
+        // Returning viewer gets returning lines, also varied.
+        let mut prev = String::new();
+        for _ in 0..6 {
+            let r = b.reply(&ev("Rina", "", Priority::NewViewer)).unwrap();
+            let skel = skeleton(&r, "Rina", "");
+            assert_ne!(skel, prev, "returning greeting repeated: {r}");
+            prev = skel;
+            b.remember(&ev("Rina", "", Priority::NewViewer), &r);
+        }
+        // Follow/share/like/gift: no back-to-back repeats either.
+        for kind in ["follow", "share", "like"] {
+            let mut prev = String::new();
+            let mut uniq = std::collections::HashSet::new();
+            for n in ["Ani","Bambang","Citra","Dedi","Eka","Fitri","Gilang","Hani"] {
+                let e = Event { gift_name: kind.into(), ..ev(n, "", Priority::Social) };
+                let r = b.reply(&e).unwrap();
+                let skel = skeleton(&r, n, "");
+                assert_ne!(skel, prev, "{kind} repeated: {r}");
+                prev = skel.clone(); uniq.insert(skel);
+                b.remember(&e, &r);
+            }
+            assert!(uniq.len() >= 6, "{kind} bank too small: {}", uniq.len());
+        }
+        let mut prev = String::new();
+        let mut uniq = std::collections::HashSet::new();
+        for n in ["Ani","Bambang","Citra","Dedi","Eka","Fitri","Gilang","Hani"] {
+            let e = Event { gift_name: "Rose".into(), ..ev(n, "", Priority::Gift) };
+            let r = b.reply(&e).unwrap();
+            assert!(r.contains(n) && r.contains("Rose"), "{r}");
+            let skel = skeleton(&r, n, "Rose");
+            assert_ne!(skel, prev, "gift thanks repeated: {r}");
+            prev = skel.clone(); uniq.insert(skel);
+            b.remember(&e, &r);
+        }
+        assert!(uniq.len() >= 6, "gift bank too small: {}", uniq.len());
+    }
+    #[test]
+    fn learned_gemini_greetings_grow_local_bank() {
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
+        let join = ev("Rina", "", Priority::NewViewer);
+        b.learn_from_gemini(&join, "Wih Rina nongol nih, duduk sini, ceritain harimu dong!");
+        assert_eq!(b.learned_count(), 1);
+        // Same skeleton learned twice is not duplicated.
+        b.learn_from_gemini(&ev("Budi", "", Priority::NewViewer),
+                            "Wih Budi nongol nih, duduk sini, ceritain harimu dong!");
+        assert_eq!(b.learned_count(), 1);
+        // Served to a new viewer with their name filled in.
+        let r = b.learned_reply(&ev("Sari", "", Priority::NewViewer)).unwrap();
+        assert!(r.contains("Sari") && !r.contains("Rina"), "{r}");
+        // Not served again immediately (anti-repeat), and never for
+        // a kind with nothing learned.
+        assert!(b.learned_reply(&ev("Dewi", "", Priority::NewViewer)).is_none());
+        assert!(b.learned_reply(&ev("Dewi", "halo", Priority::Comment)).is_none());
+    }
+    #[test]
+    fn gemini_prompt_forbids_repeating_greetings() {
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
+        let e1 = ev("Rina", "", Priority::NewViewer);
+        b.remember(&e1, "Halo Rina, selamat datang di LIVE!");
+        let p = b.gemini_prompt(&ev("Budi", "", Priority::NewViewer));
+        assert!(p.contains("JANGAN ulangi"), "{p}");
+        assert!(p.contains("tidak template"), "{p}");
+        assert!(p.contains("baru pertama masuk"), "{p}");
+        // Returning viewer context reaches the prompt.
+        let p2 = b.gemini_prompt(&e1);
+        assert!(p2.contains("balik lagi") && p2.contains("teman lama"), "{p2}");
+    }
+
+    #[test]
+    fn guru_persona_added_old_personas_kept() {
+        // Teacher preset joins, existing personas untouched.
+        for (p, key) in [(Persona::AdiAi, "adi-ai"), (Persona::Penyayang, "penyayang"),
+                         (Persona::Penjilat, "penjilat"), (Persona::Sarjana, "sarjana"),
+                         (Persona::Peramal, "peramal"), (Persona::Guru, "guru")] {
+            assert_eq!(p.as_str(), key);
+            assert_eq!(Persona::from_str(key), p);
+        }
+        assert!(Persona::Guru.label().contains("Guru"));
+        assert!(Persona::Guru.default_text().contains("SD, SMP, dan SMA"));
+        assert_eq!(Persona::AdiAi.default_text(), DEFAULT_PERSONA_TEXT);
+        assert!(Persona::is_known_default_text(DEFAULT_PERSONA_TEXT));
+        assert!(Persona::is_known_default_text(TEACHER_PERSONA_TEXT));
+        assert!(!Persona::is_known_default_text("persona editan sendiri"));
+        // Prompt carries the teaching rules + a bit more room.
+        let mut b = Brain::new(Persona::Guru, "Adi AI", "", "");
+        b.set_persona_text(TEACHER_PERSONA_TEXT);
+        let q = ev("Rina", "kak kenapa kentut bau?", Priority::Comment);
+        let p = b.gemini_prompt(&q);
+        assert!(p.contains("Cara mengajar wajib"), "{p}");
+        assert!(p.contains("Jangan mengarang"), "{p}");
+        assert!(p.contains("MAKSIMAL 3 kalimat pendek dan 320 karakter"), "{p}");
+        // Offline template still answers playful science honestly.
+        let r = b.reply(&q).unwrap();
+        assert!(r.contains("Rina") && r.contains("bakteri"), "{r}");
+        let r2 = b.reply(&ev("Budi", "kenapa langit biru?", Priority::Comment)).unwrap();
+        assert!(r2.contains("dihamburkan"), "{r2}");
+        // Guru name is automatic; older personas keep ADI AI.
+        assert_eq!(b.name, "Pak Guru AI");
+        assert_eq!(display_name(Persona::Guru, "Adi AI"), "Pak Guru AI");
+        assert_eq!(display_name(Persona::AdiAi, "Adi AI"), "Adi AI");
+        let opening = b.reply(&ev("", "__opening__", Priority::Idle)).unwrap();
+        assert!(opening.contains("Pak Guru AI") && opening.contains("selamat datang"), "{opening}");
+    }
+
+    #[test]
+    fn speech_stays_fresh_no_same_opener_back_to_back() {
+        // Ximena 03:15: everything fresh, no fixed sentence pattern.
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
+        let mut events: Vec<Event> = Vec::new();
+        for n in ["Rina","Budi","Sari","Dewi","Agus","Putri","Rudi","Maya"] {
+            events.push(ev(n, "", Priority::NewViewer));
+            events.push(Event { gift_name: "follow".into(), ..ev(n, "", Priority::Social) });
+            events.push(ev(n, "halo bang", Priority::Comment));
+            events.push(Event { gift_name: "Rose".into(), ..ev(n, "", Priority::Gift) });
+            events.push(ev(n, "makasih ya", Priority::Comment));
+            events.push(ev(n, "lagi main apa?", Priority::Comment));
+        }
+        let opener = |line: &str, who: &str| skeleton(line, who, "Rose")
+            .split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        let mut prev_opener = String::new();
+        let mut uniq = std::collections::HashSet::new();
+        for e in &events {
+            let r = b.reply(e).unwrap();
+            let op = opener(&r, &safe_name(&e.user));
+            assert_ne!(op, prev_opener, "same opener back-to-back: {r}");
+            prev_opener = op;
+            uniq.insert(skeleton(&r, &safe_name(&e.user), "Rose"));
+            b.remember(e, &r);
+        }
+        assert!(uniq.len() >= 30, "too repetitive: {} unique of {}", uniq.len(), events.len());
+        // Preread intros vary too.
+        let mut prev = String::new();
+        for n in ["Ani","Bambang","Citra","Dedi"] {
+            let phrase = b.preread_phrase(&ev(n, "halo", Priority::Comment));
+            assert_ne!(skeleton(&phrase, n, ""), prev);
+            prev = skeleton(&phrase, n, "");
+        }
+        // Gemini prompt: anti-repeat now covers comments as well.
+        let p = b.gemini_prompt(&ev("Rina", "halo", Priority::Comment));
+        assert!(p.contains("JANGAN ulangi") && p.contains("fresh"), "{p}");
+        assert!(p.contains("waktu Indonesia"), "{p}");
+    }
     #[test]
     fn queue_dedupes_websocket_and_dom_copies() {
         let mut q = Queue::new();
@@ -1311,8 +1904,9 @@ mod tests {
             })
             .unwrap();
         assert!(g.contains("Budi") && g.contains("Mawar"));
-        let idle = b.reply(&ev("", "", Priority::Idle)).unwrap();
-        assert!(!idle.is_empty());
+        // No idle talk: quiet LIVE = silence, only opening speaks.
+        assert!(b.reply(&ev("", "", Priority::Idle)).is_none());
+        assert!(b.reply(&ev("", "__opening__", Priority::Idle)).is_some());
     }
     #[test]
     fn risky_names_masked() {
@@ -1467,7 +2061,7 @@ mod tests {
         let p = b.gemini_prompt(&comment_ev);
         assert!(p.contains("8 giliran terakhir"), "{p}");
         assert!(p.contains("user19") && !p.contains("user0:"), "{p}");
-        assert!(p.chars().count() < 2600, "prompt bounded: {}", p.chars().count());
+        assert!(p.chars().count() < 3200, "prompt bounded: {}", p.chars().count());
         // Budgets: social shorter than comment, opening longest.
         assert!(Brain::reply_budget(&ev("a", "", Priority::Social)).1
             < Brain::reply_budget(&comment_ev).1);
