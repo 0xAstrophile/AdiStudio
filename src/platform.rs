@@ -969,6 +969,10 @@ pub struct LiveEvent {
     /// Coin/diamond value per gift when known from the room gift
     /// catalog (0 = unknown; never invented).
     pub diamond_count: u64,
+    /// Viewer profile-photo URL when the event carries one.
+    pub avatar_url: String,
+    /// Real gift name when known ("" = unknown, never invented).
+    pub gift_name: String,
 }
 
 #[derive(Default)]
@@ -1004,14 +1008,34 @@ impl LiveFeed {
             gift_id: 0,
             gift_count: 0,
             diamond_count: 0,
+            avatar_url: String::new(),
+            gift_name: String::new(),
         });
         if st.events.len() > 300 {
             let excess = st.events.len() - 300;
             st.events.drain(..excess);
         }
     }
+    pub fn push_with_avatar(&self, kind: &str, user: &str, text: &str, avatar_url: &str) {
+        self.push(kind, user, text);
+        if !avatar_url.is_empty() {
+            if let Some(e) = self.state.lock().unwrap().events.last_mut() {
+                e.avatar_url = avatar_url.to_string();
+            }
+        }
+    }
     /// Record a real gift event with its platform gift id/count so
     /// Viewer Wishes and Alert Box can match on ids, not text.
+    pub fn push_gift_full(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64, gift_name: &str, avatar_url: &str) {
+        self.push_gift(user, gift_id, gift_count, diamond_count);
+        if let Some(e) = self.state.lock().unwrap().events.last_mut() {
+            e.gift_name = gift_name.to_string();
+            e.avatar_url = avatar_url.to_string();
+            if !gift_name.is_empty() {
+                e.text = format!("sent {gift_name} x{}", gift_count.max(1));
+            }
+        }
+    }
     pub fn push_gift(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64) {
         let mut st = self.state.lock().unwrap();
         st.next_seq += 1;
@@ -1024,6 +1048,8 @@ impl LiveFeed {
             gift_id,
             gift_count: gift_count.max(1),
             diamond_count,
+            avatar_url: String::new(),
+            gift_name: String::new(),
         });
         if st.events.len() > 300 {
             let excess = st.events.len() - 300;
@@ -1823,6 +1849,49 @@ pub fn social_kind(body: &[u8]) -> &'static str {
     }
 }
 
+/// Viewer profile-photo URL inside a User message: scan nested
+/// strings for an https avatar CDN URL (avatarThumb url_list).
+fn user_avatar(body_fields: &[(u32, ProtoValue)], field: u32) -> String {
+    fn scan(data: &[u8], depth: usize) -> Option<String> {
+        if depth > 5 { return None; }
+        for (_, v) in proto_decode(data) {
+            if let ProtoValue::Bytes(b) = v {
+                if let Ok(t) = String::from_utf8(b.clone()) {
+                    let t = t.trim();
+                    if t.starts_with("https://") && (t.contains("avatar") || t.contains("tiktokcdn") || t.contains("muscdn")) {
+                        return Some(t.to_string());
+                    }
+                }
+                if let Some(u) = scan(&b, depth + 1) { return Some(u); }
+            }
+        }
+        None
+    }
+    proto_bytes(body_fields, field).and_then(|u| scan(u, 0)).unwrap_or_default()
+}
+
+/// Known gift display names scanned from the gift message body
+/// (giftDetails struct). Unknown gifts stay "" - never invented.
+fn gift_name_scan(body: &[u8]) -> String {
+    const NAMES: &[&str] = &["Rose","Finger Heart","Heart Me","Doughnut","Donut","Paper Crane","Galaxy","Lion","TikTok Universe","Castle","Sports Car","Rocket","Perfume","Hand Hearts","GG","Ice Cream Cone","Cap","Sunglasses","Coral","Whale Diving","Drama Queen"];
+    fn scan(data: &[u8], depth: usize) -> Option<String> {
+        if depth > 5 { return None; }
+        for (_, v) in proto_decode(data) {
+            if let ProtoValue::Bytes(b) = v {
+                if let Ok(t) = String::from_utf8(b.clone()) {
+                    let t = t.trim();
+                    if NAMES.iter().any(|n| n.eq_ignore_ascii_case(t)) {
+                        return Some(t.to_string());
+                    }
+                }
+                if let Some(n) = scan(&b, depth + 1) { return Some(n); }
+            }
+        }
+        None
+    }
+    scan(body, 0).unwrap_or_default()
+}
+
 fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
     let f = proto_decode(body);
     match mtype {
@@ -1830,7 +1899,7 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             let user = user_name(&f, 2);
             let text = proto_string(&f, 3).unwrap_or_default();
             if !text.is_empty() {
-                feed.push("chat", &user, &text);
+                feed.push_with_avatar("chat", &user, &text, &user_avatar(&f, 2));
             }
         }
         "WebcastGiftMessage" => {
@@ -1839,7 +1908,7 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             let count = proto_varint(&f, 5).unwrap_or(1);
             // diamond_count stays 0 here: the value comes from the
             // room gift catalog (fetch_gift_catalog), not a guess.
-            feed.push_gift(&user, gift_id, count, 0);
+            feed.push_gift_full(&user, gift_id, count, 0, &gift_name_scan(body), &user_avatar(&f, 7));
         }
         "WebcastSocialMessage" => {
             // Follow vs share is decided by common.displayText.key
@@ -1852,7 +1921,7 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             } else {
                 "followed the host"
             };
-            feed.push(kind, &user, text);
+            feed.push_with_avatar(kind, &user, text, &user_avatar(&f, 2));
         }
         "WebcastLikeMessage" => {
             let count = proto_varint(&f, 2).unwrap_or(1);
@@ -1871,7 +1940,7 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
         }
         "WebcastMemberMessage" => {
             let user = user_name(&f, 2);
-            feed.push("join", &user, "joined");
+            feed.push_with_avatar("join", &user, "joined", &user_avatar(&f, 2));
         }
         "WebcastRoomUserSeqMessage" => {
             if let Some(viewers) = proto_varint(&f, 3).or_else(|| proto_varint(&f, 2)) {

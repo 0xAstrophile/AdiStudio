@@ -1325,6 +1325,84 @@ fn draw_avatar(dst: &mut Frame, cx: f32, cy: f32, r: f32, user: &str) {
     draw_text_center_px(dst, &initial, cx, cy + r * 0.38, r * 1.05, [20, 20, 28], 1.0);
 }
 
+/// Viewer profile-photo cache: URL -> decoded frame (None = failed,
+/// fall back to initial). Downloads run on a side thread, capped,
+/// https avatar CDN only; compositor never blocks on network.
+fn avatar_photo(url: &str) -> Option<Arc<Frame>> {
+    use std::sync::Mutex as M;
+    static CACHE: M<Option<HashMap<String, Option<Arc<Frame>>>>> = M::new(None);
+    if url.is_empty() || !url.starts_with("https://") {
+        return None;
+    }
+    {
+        let mut g = CACHE.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        if let Some(v) = map.get(url) {
+            return v.clone();
+        }
+        if map.len() > 200 {
+            map.clear();
+        }
+        map.insert(url.to_string(), None); // in-flight / fallback
+    }
+    let u = url.to_string();
+    std::thread::spawn(move || {
+        let parsed = u.strip_prefix("https://").and_then(|rest| {
+            let (host, path) = rest.split_once('/')?;
+            Some((host.to_string(), format!("/{path}")))
+        });
+        let frame = parsed.and_then(|(host, path)| {
+            let resp = crate::platform::https_request(
+                "GET", &host, &path,
+                &[("User-Agent".into(), "Mozilla/5.0".into())], None,
+            ).ok()?;
+            if resp.status != 200 || resp.body.len() > 2_000_000 {
+                return None;
+            }
+            let img = image::load_from_memory(&resp.body).ok()?.to_rgba8();
+            let (w, h) = img.dimensions();
+            if w == 0 || h == 0 || w > 1024 || h > 1024 {
+                return None;
+            }
+            Some(Arc::new(Frame { width: w, height: h, rgba: img.into_raw() }))
+        });
+        if let Some(f) = frame {
+            let mut g = CACHE.lock().unwrap();
+            if let Some(map) = g.as_mut() {
+                map.insert(u, Some(f));
+            }
+        }
+    });
+    None
+}
+
+/// Circular avatar: real profile photo when available, else the
+/// coloured initial. `alpha` fades the whole avatar.
+fn draw_avatar_photo(dst: &mut Frame, cx: f32, cy: f32, r: f32, user: &str, url: &str, alpha: f32) {
+    if let Some(img) = avatar_photo(url) {
+        let (iw, ih) = (img.width as f32, img.height as f32);
+        let side = iw.min(ih);
+        let ox = (iw - side) / 2.0;
+        let oy = (ih - side) / 2.0;
+        for yy in (cy - r) as i32..=(cy + r) as i32 {
+            for xx in (cx - r) as i32..=(cx + r) as i32 {
+                let q = ((xx as f32 + 0.5 - cx) / r).powi(2) + ((yy as f32 + 0.5 - cy) / r).powi(2);
+                if q > 1.0 { continue; }
+                let sx = (ox + (xx as f32 + 0.5 - (cx - r)) / (2.0 * r) * side) as i32;
+                let sy = (oy + (yy as f32 + 0.5 - (cy - r)) / (2.0 * r) * side) as i32;
+                if sx < 0 || sy < 0 || sx >= img.width as i32 || sy >= img.height as i32 { continue; }
+                let si = ((sy as u32 * img.width + sx as u32) * 4) as usize;
+                put_px(dst, xx, yy, [img.rgba[si], img.rgba[si + 1], img.rgba[si + 2], (255.0 * alpha) as u8]);
+            }
+        }
+        return;
+    }
+    let col = avatar_color(user);
+    fill_ellipse(dst, cx, cy, r, r, [col[0], col[1], col[2], (255.0 * alpha) as u8]);
+    let initial = user.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_ascii_uppercase().to_string();
+    draw_text_center_px(dst, &initial, cx, cy + r * 0.38, r * 1.05, [20, 20, 28], alpha);
+}
+
 /// Full-screen AI host display: black portrait stage, question/gift
 /// card on top, giant wireframe head, karaoke caption, recent chat
 /// bottom-left, real gift prompts on the right while the comment
@@ -1336,172 +1414,220 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         return;
     }
     let opacity = src.opacity.clamp(0.0, 1.0);
-    // Ximena's own head page frame is the stage when the browser
-    // provider is running; native mesh below is fallback only.
-    if let Some(img) = frame {
-        blit(dst, img, rect, src);
-    } else {
-    fill_rect_px(
-        dst,
-        dx as i32,
-        dy as i32,
-        (dx + dw) as i32,
-        (dy + dh) as i32,
-        [4, 5, 8, (255.0 * opacity) as u8],
-    );
-    }
-    let base = crate::cohost::head_color(&hud.color);
     let t_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f32)
         .unwrap_or(0.0);
-    // Question / gift card.
-    if !hud.question_text.is_empty() {
-        let card_h = dh * 0.105;
-        let card = (dx + dw * 0.04, dy + dh * 0.025, dw * 0.92, card_h);
-        fill_rounded_rect(dst, card, card_h * 0.22, [22, 24, 31, 242]);
-        let ar = card_h * 0.34;
-        draw_avatar(
-            dst,
-            card.0 + card_h * 0.52,
-            card.1 + card_h / 2.0,
-            ar,
-            &hud.question_user,
-        );
-        let tx = card.0 + card_h * 1.05;
-        let name_px = (dh * 0.020).clamp(11.0, 26.0);
-        draw_text_px(
-            dst,
-            &hud.question_user,
-            tx,
-            card.1 + card_h * 0.36,
-            name_px,
-            [168, 175, 188],
-            opacity,
-        );
-        let q_px = (dh * 0.031).clamp(15.0, 42.0);
-        let lines = wrap_px(&hud.question_text, q_px, card.2 - card_h * 1.25, 2);
-        for (i, line) in lines.iter().enumerate() {
-            draw_text_px(
-                dst,
-                line,
-                tx,
-                card.1 + card_h * (0.72 + i as f32 * 0.34),
-                q_px,
-                [255, 255, 255],
-                opacity,
-            );
-        }
-        if !hud.gift_name.is_empty() {
-            // Gold gift badge on the card's right edge.
-            let gx = card.0 + card.2 - card_h * 0.52;
-            let gy = card.1 + card_h / 2.0;
-            fill_ellipse(dst, gx, gy, ar * 0.92, ar * 0.92, [255, 196, 64, 255]);
-            draw_rose(dst, gx, gy - ar * 0.18, ar * 0.52);
-        }
+    let effect = if hud.gift_active() { hud.gift_effect.as_str() } else { "" };
+    // Donut gift = dance sway: the whole head stage rocks gently.
+    let sway = if effect == "donut" || effect == "crown" {
+        (t_ms / 280.0).sin() * dw * 0.012
+    } else {
+        0.0
+    };
+    if let Some(img) = frame {
+        blit(dst, img, (dx + sway, dy, dw, dh), src);
+    } else {
+        fill_rect_px(dst, dx as i32, dy as i32, (dx + dw) as i32, (dy + dh) as i32,
+                     [4, 5, 8, (255.0 * opacity) as u8]);
+        let base = crate::cohost::head_color(&hud.color);
+        draw_wireframe_head(dst, dx + dw / 2.0 + sway, dy + dh * 0.42,
+                            (dw * 0.335).min(dh * 0.21), dh * 0.50, base,
+                            hud.level(), t_ms, opacity);
     }
-    // Giant wireframe head fallback (browser frame unavailable).
-    if frame.is_none() {
-    let head_h = dh * 0.50;
-    let head_w = (dw * 0.335).min(head_h * 0.42);
-    if hud.gift_active() {
-        // Gold burst halo behind the head on gift.
-        for ring in 0..2 {
-            let rr = head_w * (1.25 + ring as f32 * 0.16);
-            let steps = 72;
-            let mut prev: Option<(f32, f32)> = None;
-            for i in 0..=steps {
-                let a = i as f32 / steps as f32 * std::f32::consts::TAU;
-                let p = (
-                    dx + dw / 2.0 + rr * a.cos(),
-                    dy + dh * 0.44 + rr * 1.35 * a.sin(),
-                );
-                if let Some(pr) = prev {
-                    draw_line(dst, pr, p, [255, 196, 64, 170 - ring * 60], 3);
+    // ---- gift effects over the head ----
+    let hx = dx + dw / 2.0 + sway;
+    let hy = dy + dh * 0.42;
+    let hr = dw * 0.30;
+    match effect {
+        "rose" => {
+            // Neon pink pulse rings.
+            for ring in 0..3 {
+                let ph = ((t_ms / 900.0) + ring as f32 / 3.0) % 1.0;
+                let rr = hr * (0.75 + ph * 0.85);
+                let a = ((1.0 - ph) * 190.0) as u8;
+                let steps = 64;
+                let mut prev = None;
+                for i in 0..=steps {
+                    let ang = i as f32 / steps as f32 * std::f32::consts::TAU;
+                    let pt = (hx + rr * ang.cos(), hy + rr * 1.28 * ang.sin());
+                    if let Some(pr) = prev { draw_line(dst, pr, pt, [255, 64, 160, a], 3); }
+                    prev = Some(pt);
                 }
-                prev = Some(p);
             }
         }
-    }
-    draw_wireframe_head(
-        dst,
-        dx + dw / 2.0,
-        dy + dh * 0.44,
-        head_w,
-        head_h,
-        base,
-        hud.level(),
-        t_ms,
-        opacity,
-    );
-    }
-    // Karaoke caption: big bold chunks following the voice. While
-    // idle after speaking, keep the last chunk briefly, then clear.
-    if !hud.caption.is_empty() {
-        let progress = hud.speak_progress();
-        let show = hud.speaking() || progress < 1.0;
-        if show {
-            let chunk = crate::cohost::karaoke_chunk(&hud.caption, progress);
-            if !chunk.is_empty() {
-                let px = (dw * 0.082).clamp(20.0, 84.0);
-                draw_text_center_px(
-                    dst,
-                    &chunk,
-                    dx + dw / 2.0,
-                    dy + dh * 0.795,
-                    px,
-                    [255, 255, 255],
-                    opacity,
-                );
+        "heart" => {
+            // Cyber-blue glasses + headset over the head.
+            let cy = hy + dh * 0.055;
+            for sgn in [-1.0f32, 1.0] {
+                let ex = hx + sgn * dw * 0.115;
+                for i in 0..=40 {
+                    let a = i as f32 / 40.0 * std::f32::consts::TAU;
+                    let pt = (ex + dw * 0.085 * a.cos(), cy + dh * 0.030 * a.sin());
+                    fill_ellipse(dst, pt.0, pt.1, 3.0, 3.0, [64, 200, 255, 255]);
+                }
+                // Headset ear cup + band.
+                fill_rounded_rect(dst, (hx + sgn * dw * 0.30 - dw * 0.035, hy - dh * 0.055, dw * 0.07, dh * 0.11),
+                                  dw * 0.03, [30, 90, 160, 255]);
+                // Headset band arc over the crown.
+                for i in 0..=24 {
+                    let a = std::f32::consts::PI * (0.08 + 0.84 * i as f32 / 24.0);
+                    let pt = (hx + dw * 0.315 * a.cos(), hy - dh * 0.02 - dh * 0.235 * a.sin());
+                    fill_ellipse(dst, pt.0, pt.1, 3.0, 3.0, [64, 200, 255, 255]);
+                }
+            }
+            draw_line(dst, (hx - dw * 0.03, cy), (hx + dw * 0.03, cy), [64, 200, 255, 255], 4);
+            // Mic boom to the mouth.
+            draw_line(dst, (hx + dw * 0.30, hy + dh * 0.05), (hx + dw * 0.10, hy + dh * 0.115), [64, 200, 255, 255], 3);
+            fill_ellipse(dst, hx + dw * 0.09, hy + dh * 0.118, dw * 0.018, dw * 0.018, [255, 170, 60, 255]);
+        }
+        "donut" => {
+            // Solar flare rays.
+            for i in 0..16 {
+                let a = i as f32 / 16.0 * std::f32::consts::TAU + t_ms / 2400.0;
+                let r1 = hr * 1.02;
+                let r2 = hr * (1.30 + 0.16 * ((t_ms / 300.0) + i as f32).sin().abs());
+                draw_line(dst, (hx + r1 * a.cos(), hy + r1 * 1.25 * a.sin()),
+                          (hx + r2 * a.cos(), hy + r2 * 1.25 * a.sin()), [255, 176, 32, 210], 3);
             }
         }
-    }
-    // Recent real chat, bottom-left.
-    let chat: Vec<&(String, String)> = hud.recent_chat.iter().rev().take(4).collect();
-    let row_h = dh * 0.034;
-    let chat_px = (dh * 0.019).clamp(11.0, 24.0);
-    for (i, (user, text)) in chat.iter().rev().enumerate() {
-        let y = dy + dh * 0.845 + i as f32 * row_h;
-        if y + row_h > dy + dh * 0.995 {
-            break;
+        "plasma" | "crown" => {
+            // Void-plasma lightning bolts around the head.
+            for bolt in 0..5 {
+                let seed = (bolt as f32) * 2.39996 + (t_ms / 700.0).floor() * 1.7;
+                let mut x = hx + hr * 1.15 * seed.cos();
+                let mut y = hy - dh * 0.24 + (bolt as f32) * dh * 0.09;
+                for seg in 0..6 {
+                    let nx = x + ((seg * 37 + bolt * 13) % 40) as f32 - 20.0;
+                    let ny = y + dh * 0.045;
+                    draw_line(dst, (x, y), (nx, ny), [170, 110, 255, 235], 3);
+                    draw_line(dst, (x, y), (nx, ny), [235, 220, 255, 255], 1);
+                    x = nx; y = ny;
+                }
+            }
+            if effect == "crown" {
+                // Gold crown above the head.
+                let cw = dw * 0.34;
+                let cx0 = hx - cw / 2.0;
+                let cy0 = hy - dh * 0.285;
+                let ch = dh * 0.075;
+                for i in 0..5 {
+                    let x0 = cx0 + cw * i as f32 / 5.0;
+                    let peak = if i % 2 == 0 { ch } else { ch * 0.55 };
+                    fill_tri(dst, [(x0, cy0 + ch), (x0 + cw / 10.0, cy0 + ch - peak), (x0 + cw / 5.0, cy0 + ch)],
+                             [255, 196, 64, 255]);
+                    fill_ellipse(dst, x0 + cw / 10.0, cy0 + ch - peak, dw * 0.012, dw * 0.012, [255, 230, 140, 255]);
+                }
+                fill_rounded_rect(dst, (cx0, cy0 + ch * 0.82, cw, ch * 0.30), ch * 0.12, [240, 170, 40, 255]);
+            }
         }
-        draw_avatar(dst, dx + dw * 0.045, y + row_h * 0.42, row_h * 0.36, user);
-        let name_w = draw_text_px(
-            dst,
-            user,
-            dx + dw * 0.085,
-            y + row_h * 0.62,
-            chat_px * 0.92,
-            [150, 158, 172],
-            opacity,
-        );
-        let mut msg = text.clone();
-        while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 {
-            msg.pop();
-        }
-        draw_text_px(
-            dst,
-            &msg,
-            dx + dw * 0.085 + name_w + dw * 0.015,
-            y + row_h * 0.62,
-            chat_px,
-            [235, 238, 244],
-            opacity,
-        );
+        _ => {}
     }
-    // Gift prompts: only while the reader is really connected.
-    // Rose = gift jumps the queue (answered first); donut = hype
-    // shout-out. Both are real queue/brain actions.
+    // ---- gift goal bar (real coins only) ----
+    if hud.gift_goal_target > 0 && hud.reader_live {
+        let bw = dw * 0.62;
+        let bx = dx + (dw - bw) / 2.0;
+        let by = dy + dh * 0.022;
+        let label = format!("Gift goal {}/{}", hud.gift_goal_current, hud.gift_goal_target);
+        draw_text_center_px(dst, &label, dx + dw / 2.0, by, (dh * 0.016).clamp(10.0, 20.0), [210, 220, 235], opacity);
+        fill_rounded_rect(dst, (bx, by + dh * 0.008, bw, dh * 0.016), dh * 0.008, [40, 46, 58, 235]);
+        let frac = (hud.gift_goal_current as f32 / hud.gift_goal_target as f32).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            fill_rounded_rect(dst, (bx, by + dh * 0.008, bw * frac, dh * 0.016), dh * 0.008, [64, 220, 230, 255]);
+        }
+    }
+    // ---- gift menu (right): every row is a real effect ----
     if hud.reader_live {
-        let px = (dw * 0.016).clamp(9.0, 17.0);
-        let gx = dx + dw * 0.90;
-        draw_rose(dst, gx, dy + dh * 0.455, dw * 0.038);
-        draw_text_center_px(dst, "ANSWER ME FIRST", gx, dy + dh * 0.525, px, [255, 255, 255], opacity);
-        draw_donut(dst, gx, dy + dh * 0.575, dw * 0.040);
-        draw_text_center_px(dst, "HYPE ME UP", gx, dy + dh * 0.640, px, [255, 255, 255], opacity);
+        let rows: [(&str, &str); 5] = [
+            ("rose", "NEON PINK & PULSE"),
+            ("heart", "CYBER BLUE + KACAMATA"),
+            ("donut", "SOLAR FLARE + JOGET"),
+            ("plasma", "VOID PLASMA + PETIR"),
+            ("crown", "MAHKOTA + SEMUA!"),
+        ];
+        let px = (dw * 0.018).clamp(9.0, 17.0);
+        let gx = dx + dw * 0.965;
+        for (i, (kind, label)) in rows.iter().enumerate() {
+            let y = dy + dh * (0.30 + i as f32 * 0.062);
+            let active = effect == *kind;
+            match *kind {
+                "rose" => draw_rose(dst, gx - dw * 0.035, y - px * 0.35, dw * 0.026),
+                "donut" => draw_donut(dst, gx - dw * 0.035, y - px * 0.35, dw * 0.028),
+                "heart" => {
+                    fill_ellipse(dst, gx - dw * 0.045, y - px * 0.55, dw * 0.016, dw * 0.016, [244, 114, 182, 255]);
+                    fill_ellipse(dst, gx - dw * 0.025, y - px * 0.55, dw * 0.016, dw * 0.016, [244, 114, 182, 255]);
+                    fill_tri(dst, [(gx - dw * 0.060, y - px * 0.42), (gx - dw * 0.010, y - px * 0.42), (gx - dw * 0.035, y + px * 0.15)], [244, 114, 182, 255]);
+                }
+                "plasma" => {
+                    draw_line(dst, (gx - dw * 0.030, y - px * 0.9), (gx - dw * 0.045, y - px * 0.2), [170, 110, 255, 255], 3);
+                    draw_line(dst, (gx - dw * 0.045, y - px * 0.2), (gx - dw * 0.025, y + px * 0.3), [170, 110, 255, 255], 3);
+                }
+                _ => {
+                    fill_tri(dst, [(gx - dw * 0.060, y), (gx - dw * 0.035, y - px * 0.9), (gx - dw * 0.010, y)], [255, 196, 64, 255]);
+                }
+            }
+            let w = text_width_px(px, label);
+            draw_text_px(dst, label, gx - dw * 0.075 - w, y, px,
+                         if active { [255, 220, 120] } else { [235, 238, 244] }, opacity);
+        }
     }
-    // No watermark/badge on the streamed stage (1.0.22): AI honesty
-    // lives in the app panel, not burned into the video.
+    // ---- recent chat (fades away once answered) ----
+    let row_h = dh * 0.032;
+    let chat_px = (dh * 0.0175).clamp(11.0, 22.0);
+    let visible: Vec<&crate::cohost::ChatRow> = hud.recent_chat.iter().filter(|r| r.alpha() > 0.02).collect();
+    for (i, row) in visible.iter().rev().take(4).collect::<Vec<_>>().iter().rev().enumerate() {
+        let y = dy + dh * 0.700 + i as f32 * row_h;
+        let a = row.alpha() * opacity;
+        draw_avatar_photo(dst, dx + dw * 0.045, y + row_h * 0.42, row_h * 0.36, &row.user, &row.avatar_url, a);
+        let name_w = draw_text_px(dst, &row.user, dx + dw * 0.085, y + row_h * 0.62, chat_px * 0.92, [150, 158, 172], a);
+        let mut msg = row.text.clone();
+        while text_width_px(chat_px, &msg) > dw * 0.50 && msg.chars().count() > 4 { msg.pop(); }
+        draw_text_px(dst, &msg, dx + dw * 0.085 + name_w + dw * 0.015, y + row_h * 0.62, chat_px, [235, 238, 244], a);
+    }
+    // ---- narration box: comment read aloud, then the answer ----
+    let speaking = hud.speaking();
+    let progress = hud.speak_progress();
+    let reading = speaking && !hud.read_text.is_empty() && progress < hud.read_frac;
+    let (box_label, box_text, box_avatar) = if reading {
+        (hud.question_user.clone(), hud.read_text.clone(), hud.question_avatar.clone())
+    } else if speaking || progress < 1.0 {
+        (hud.name.clone(), hud.caption.clone(), String::new())
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    if !box_text.is_empty() {
+        let bw = dw * 0.92;
+        let bx = dx + dw * 0.04;
+        let bh = dh * 0.118;
+        let by = dy + dh - bh - dh * 0.028;
+        fill_rounded_rect(dst, (bx, by, bw, bh), bh * 0.16, [10, 12, 18, 232]);
+        // Thin accent line on top of the box.
+        fill_rounded_rect(dst, (bx + bw * 0.04, by, bw * 0.92, 3.0), 1.5, [255, 140, 60, 255]);
+        let ar = bh * 0.20;
+        if reading {
+            draw_avatar_photo(dst, bx + bh * 0.34, by + bh * 0.34, ar, &box_label, &box_avatar, opacity);
+        }
+        let tx = bx + if reading { bh * 0.66 } else { bw * 0.045 };
+        let label_px = (dh * 0.0155).clamp(10.0, 19.0);
+        draw_text_px(dst, &box_label, tx, by + bh * 0.30, label_px, [255, 176, 102], opacity);
+        let text_px = (dh * 0.0235).clamp(14.0, 30.0);
+        let lines = wrap_px(&box_text, text_px, bx + bw - tx - bw * 0.04, 2);
+        for (i, line) in lines.iter().enumerate() {
+            draw_text_px(dst, line, tx, by + bh * (0.58 + i as f32 * 0.27), text_px, [245, 247, 250], opacity);
+        }
+        if speaking {
+            // Small SPEAKING waveform, bottom-right of the box.
+            let wy = by + bh * 0.86;
+            let lvl = hud.level();
+            for i in 0..18 {
+                let x = bx + bw - bw * 0.30 + i as f32 * bw * 0.014;
+                let h = (0.25 + 0.75 * ((i as f32 * 1.7 + t_ms / 90.0).sin().abs())) * lvl.max(0.12) * bh * 0.16;
+                draw_line(dst, (x, wy - h / 2.0), (x, wy + h / 2.0), [255, 140, 60, 255], 2);
+            }
+            draw_text_px(dst, "SPEAKING", bx + bw * 0.045, wy + label_px * 0.35, label_px * 0.8, [255, 140, 60], opacity * 0.9);
+        }
+    }
+    // No watermark/badge on the streamed stage.
 }
 
 /// AI Co-host display dispatch: full-screen wireframe head host
@@ -1869,7 +1995,7 @@ mod tests {
             ),
             speak_started: Some(std::time::Instant::now()),
             speak_dur: std::time::Duration::from_secs(5),
-            recent_chat: vec![("Rina".into(), "halo bang".into())],
+            recent_chat: vec![crate::cohost::ChatRow { user: "Rina".into(), text: "halo bang".into(), ..Default::default() }],
             reader_live: true,
             ..Default::default()
         });

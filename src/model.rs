@@ -771,6 +771,9 @@ pub struct Profile {
     /// "gadis" (female), via Edge Read Aloud; local TTS fallback.
     #[serde(default = "default_cohost_voice")]
     pub cohost_voice: String,
+    /// Gift-goal bar target in coins (0 = hide the bar).
+    #[serde(default = "default_cohost_gift_goal")]
+    pub cohost_gift_goal: u64,
 }
 pub fn default_cohost_name() -> String { "Adi AI".into() }
 pub fn default_cohost_persona() -> String { "adi-ai".into() }
@@ -779,6 +782,7 @@ pub fn default_cohost_volume() -> f32 { 1.0 }
 pub fn default_cohost_color() -> String { "orange".into() }
 pub fn default_cohost_style() -> String { "head".into() }
 pub fn default_cohost_voice() -> String { "ardi".into() }
+pub fn default_cohost_gift_goal() -> u64 { 1000 }
 pub fn default_live_feed_filter() -> String { "all".into() }
 pub fn default_live_feed_font_px() -> f32 { 11.5 }
 pub fn default_popout_opacity() -> f32 { 1.0 }
@@ -884,6 +888,7 @@ impl Default for Profile {
             cohost_color: default_cohost_color(),
             cohost_style: default_cohost_style(),
             cohost_voice: default_cohost_voice(),
+            cohost_gift_goal: default_cohost_gift_goal(),
         };
         let mut main = Scene {
             name: "Main".into(),

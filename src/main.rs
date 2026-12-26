@@ -357,7 +357,8 @@ struct AdiStudio {
     cohost_last_speak: Instant,
     cohost_last_event: Instant,
     cohost_speaking_until: Instant,
-    cohost_recent: std::collections::VecDeque<(String, String)>,
+    cohost_recent: std::collections::VecDeque<cohost::ChatRow>,
+    cohost_gift_coins: u64,
     /// Last LiveFeed seq already fed to Adi AI (chat/gift/like/share).
     cohost_feed_seq: u64,
     /// Aggregated like burst awaiting one thanks (never spam).
@@ -550,6 +551,7 @@ impl AdiStudio {
             cohost_last_event: Instant::now(),
             cohost_speaking_until: Instant::now(),
             cohost_recent: std::collections::VecDeque::new(),
+            cohost_gift_coins: 0,
             cohost_feed_seq: 0,
             cohost_like_burst: 0,
             cohost_like_user: String::new(),
@@ -726,6 +728,8 @@ impl AdiStudio {
         hud.style = self.profile.cohost_style.clone();
         hud.name = self.profile.cohost_name.clone();
         hud.recent_chat = self.cohost_recent.iter().cloned().collect();
+        hud.gift_goal_current = self.cohost_gift_coins;
+        hud.gift_goal_target = self.profile.cohost_gift_goal;
         hud.reader_live = self.cohost_reader_rx.is_some()
             && self
                 .cohost_reader_status
@@ -735,28 +739,56 @@ impl AdiStudio {
         cohost::set_hud(hud);
     }
     fn cohost_note_chat(&mut self, user: &str, text: &str) {
+        self.cohost_note_chat_avatar(user, text, "");
+    }
+    fn cohost_note_chat_avatar(&mut self, user: &str, text: &str, avatar_url: &str) {
         let user = cohost::safe_name(user);
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        if self
-            .cohost_recent
-            .back()
-            .map(|(u, t)| u == &user && t == &text)
-            .unwrap_or(false)
-        {
+        if self.cohost_recent.back().map(|r| r.user == user && r.text == text).unwrap_or(false) {
             return;
         }
-        self.cohost_recent.push_back((user, text));
+        self.cohost_recent.push_back(cohost::ChatRow {
+            user, text, avatar_url: avatar_url.to_string(), answered_at: None,
+        });
         while self.cohost_recent.len() > 8 {
             self.cohost_recent.pop_front();
         }
     }
     fn cohost_speak(&mut self, ev: &cohost::Event, reply: String) {
-        // Caption must land on the HUD, not only in the panel text.
+        // Narration-box flow: Adi AI reads the viewer's comment/gift
+        // aloud first (box shows it), then speaks the answer (box
+        // swaps to the answer). Idle/opening = answer only.
         self.cohost_ensure_hud();
-        let dur = cohost::speak_duration(&reply);
+        // Answered chat rows fade off the stage.
+        for row in self.cohost_recent.iter_mut() {
+            if row.user == cohost::safe_name(&ev.user) && row.answered_at.is_none() {
+                row.answered_at = Some(Instant::now());
+            }
+        }
+        let read_text = match ev.priority {
+            cohost::Priority::Comment => ev.text.trim().to_string(),
+            cohost::Priority::Gift => {
+                let g = if ev.gift_name.trim().is_empty() { "gift" } else { ev.gift_name.trim() };
+                format!("{} kirim {g}", cohost::safe_name(&ev.user))
+            }
+            _ => String::new(),
+        };
+        let spoken = if read_text.is_empty() {
+            reply.clone()
+        } else if ev.priority == cohost::Priority::Gift {
+            format!("{read_text}. {reply}")
+        } else {
+            format!("Komentar dari {}: {read_text}. {reply}", cohost::safe_name(&ev.user))
+        };
+        let read_frac = if read_text.is_empty() {
+            0.0
+        } else {
+            (spoken.len() - reply.len()) as f32 / spoken.len().max(1) as f32
+        };
+        let dur = cohost::speak_duration(&spoken);
         let prev = cohost::hud();
         cohost::set_hud(cohost::HudState {
             enabled: true,
@@ -798,6 +830,16 @@ impl AdiStudio {
             speak_dur: dur,
             recent_chat: self.cohost_recent.iter().cloned().collect(),
             reader_live: prev.reader_live,
+            question_avatar: ev.avatar_url.clone(),
+            read_text,
+            read_frac,
+            gift_effect: if ev.priority == cohost::Priority::Gift {
+                cohost::gift_effect_for(&ev.gift_name, ev.gift_coins).to_string()
+            } else {
+                prev.gift_effect.clone()
+            },
+            gift_goal_current: self.cohost_gift_coins,
+            gift_goal_target: self.profile.cohost_gift_goal,
         });
         if !self.profile.cohost_muted {
             if self.tts.is_none() {
@@ -806,7 +848,7 @@ impl AdiStudio {
             if let Some(tts) = &self.tts {
                 *tts.volume.lock().unwrap() = self.profile.cohost_volume;
                 *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
-                tts.speak(&reply);
+                tts.speak(&spoken);
             }
         }
         self.cohost_last_speak = Instant::now();
@@ -891,12 +933,7 @@ impl AdiStudio {
             };
             self.cohost_start_reader();
             // The AI opens the show by itself.
-            let greet = cohost::Event {
-                user: String::new(),
-                text: "__opening__".into(),
-                priority: cohost::Priority::Idle,
-                gift_name: String::new(),
-            };
+            let greet = cohost::Event::new("", "__opening__", cohost::Priority::Idle);
             self.cohost_queue.push(greet, "");
             self.cohost_last_event = Instant::now();
         } else {
@@ -945,13 +982,11 @@ impl AdiStudio {
                 let banned = self.profile.cohost_banned.clone();
                 match e.kind.as_str() {
                     "chat" => {
-                        self.cohost_note_chat(&e.user.clone(), &e.text.clone());
+                        self.cohost_note_chat_avatar(&e.user.clone(), &e.text.clone(), &e.avatar_url.clone());
                         if self.cohost_queue.push(
                             cohost::Event {
-                                user: e.user.clone(),
-                                text: e.text.clone(),
-                                priority: cohost::Priority::Comment,
-                                gift_name: String::new(),
+                                avatar_url: e.avatar_url.clone(),
+                                ..cohost::Event::new(&e.user, &e.text, cohost::Priority::Comment)
                             },
                             &banned,
                         ) {
@@ -959,12 +994,17 @@ impl AdiStudio {
                         }
                     }
                     "gift" => {
+                        self.cohost_gift_coins += if e.diamond_count > 0 {
+                            e.diamond_count * e.gift_count.max(1)
+                        } else {
+                            e.gift_count.max(1)
+                        };
                         if self.cohost_queue.push(
                             cohost::Event {
-                                user: e.user.clone(),
-                                text: e.text.clone(),
-                                priority: cohost::Priority::Gift,
-                                gift_name: String::new(),
+                                gift_name: e.gift_name.clone(),
+                                avatar_url: e.avatar_url.clone(),
+                                gift_coins: e.diamond_count,
+                                ..cohost::Event::new(&e.user, &e.text, cohost::Priority::Gift)
                             },
                             &banned,
                         ) {
@@ -975,12 +1015,7 @@ impl AdiStudio {
                         if self.cohost_last_social_thanks.elapsed() > Duration::from_secs(20) {
                             self.cohost_last_social_thanks = Instant::now();
                             self.cohost_queue.push(
-                                cohost::Event {
-                                    user: e.user.clone(),
-                                    text: String::new(),
-                                    priority: cohost::Priority::Social,
-                                    gift_name: e.kind.clone(),
-                                },
+                                cohost::Event { gift_name: e.kind.clone(), avatar_url: e.avatar_url.clone(), ..cohost::Event::new(&e.user, "", cohost::Priority::Social) },
                                 &banned,
                             );
                             self.cohost_last_event = Instant::now();
@@ -996,12 +1031,7 @@ impl AdiStudio {
                     }
                     "join" => {
                         self.cohost_queue.push(
-                            cohost::Event {
-                                user: e.user.clone(),
-                                text: String::new(),
-                                priority: cohost::Priority::NewViewer,
-                                gift_name: String::new(),
-                            },
+                            cohost::Event { avatar_url: e.avatar_url.clone(), ..cohost::Event::new(&e.user, "", cohost::Priority::NewViewer) },
                             &banned,
                         );
                     }
@@ -1017,12 +1047,7 @@ impl AdiStudio {
                     self.cohost_last_social_thanks = Instant::now();
                     let user = std::mem::take(&mut self.cohost_like_user);
                     self.cohost_queue.push(
-                        cohost::Event {
-                            user,
-                            text: String::new(),
-                            priority: cohost::Priority::Social,
-                            gift_name: "like".into(),
-                        },
+                        cohost::Event { gift_name: "like".into(), ..cohost::Event::new(&user, "", cohost::Priority::Social) },
                         "",
                     );
                     self.cohost_last_event = Instant::now();
@@ -1081,12 +1106,7 @@ impl AdiStudio {
         {
             self.cohost_last_event = now;
             self.cohost_queue.push(
-                cohost::Event {
-                    user: String::new(),
-                    text: String::new(),
-                    priority: cohost::Priority::Idle,
-                    gift_name: String::new(),
-                },
+                cohost::Event::new("", "", cohost::Priority::Idle),
                 "",
             );
         }
@@ -1229,6 +1249,10 @@ impl AdiStudio {
                             .text(lbl_vol),
                     );
                 });
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Gift goal (coins, 0 = hide)", "Target gift goal (koin, 0 = sembunyikan)"));
+                    ui.add(egui::DragValue::new(&mut self.profile.cohost_gift_goal).range(0..=1_000_000));
+                });
                 if let Some(tts) = &self.tts {
                     ui.label(
                         egui::RichText::new(tts.status())
@@ -1349,16 +1373,11 @@ impl AdiStudio {
                     if !self.profile.cohost_enabled {
                         self.cohost_set_enabled(true);
                     }
-                    let ev = cohost::Event {
-                        user: if self.cohost_test_user.trim().is_empty() {
-                            "Penonton".into()
-                        } else {
-                            self.cohost_test_user.clone()
-                        },
-                        text: self.cohost_test_text.clone(),
-                        priority: cohost::Priority::Comment,
-                        gift_name: String::new(),
-                    };
+                    let ev = cohost::Event::new(
+                        if self.cohost_test_user.trim().is_empty() { "Penonton" } else { self.cohost_test_user.trim() },
+                        &self.cohost_test_text.clone(),
+                        cohost::Priority::Comment,
+                    );
                     self.cohost_note_chat(&ev.user.clone(), &ev.text.clone());
                     let banned = self.profile.cohost_banned.clone();
                     match self.cohost_queue.push_manual(ev, &banned) {
@@ -9205,11 +9224,17 @@ fn cli_modes(args: &[String]) -> Option<i32> {
             speak_started: Some(Instant::now()),
             speak_dur: Duration::from_secs(30),
             recent_chat: vec![
-                ("Budi".into(), "semangat livenya".into()),
-                ("Sari".into(), "baru gabung nih".into()),
-                ("Rina".into(), "halo bang, lagi main apa?".into()),
+                cohost::ChatRow { user: "Budi".into(), text: "semangat livenya".into(), ..Default::default() },
+                cohost::ChatRow { user: "Sari".into(), text: "baru gabung nih".into(), ..Default::default() },
+                cohost::ChatRow { user: "Rina".into(), text: "halo bang, lagi main apa?".into(), ..Default::default() },
             ],
             reader_live: true,
+            read_text: "halo bang, lagi main apa?".into(),
+            read_frac: 0.9,
+            gift_effect: "heart".into(),
+            gift_until: Some(Instant::now() + Duration::from_secs(30)),
+            gift_goal_current: 175,
+            gift_goal_target: 1000,
             ..Default::default()
         });
         let mut scene = model::Scene { name: "host".into(), sources: vec![] };
@@ -9765,12 +9790,7 @@ fn main() -> eframe::Result {
                 app.cohost_note_chat("Rina", "halo bang, lagi main apa?");
                 app.cohost_note_chat("Budi", "semangat livenya");
                 app.cohost_set_enabled(true);
-                let ev = cohost::Event {
-                    user: "Rina".into(),
-                    text: "halo bang, lagi main apa?".into(),
-                    priority: cohost::Priority::Comment,
-                    gift_name: String::new(),
-                };
+                let ev = cohost::Event::new("Rina", "halo bang, lagi main apa?", cohost::Priority::Comment);
                 app.cohost_speak(
                     &ev,
                     "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into(),

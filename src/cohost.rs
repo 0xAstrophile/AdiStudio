@@ -72,6 +72,16 @@ pub struct Event {
     pub text: String,
     pub priority: Priority,
     pub gift_name: String,
+    /// Viewer profile-photo URL from the event (empty = initial).
+    pub avatar_url: String,
+    /// Gift coin/diamond value when known (0 = unknown).
+    pub gift_coins: u64,
+}
+impl Event {
+    pub fn new(user: &str, text: &str, priority: Priority) -> Self {
+        Self { user: user.into(), text: text.into(), priority,
+               gift_name: String::new(), avatar_url: String::new(), gift_coins: 0 }
+    }
 }
 
 const PROFANITY: &[&str] = &[
@@ -538,10 +548,61 @@ pub struct HudState {
     pub speak_dur: Duration,
     /// Latest viewer chat (user, text), oldest first, for the
     /// bottom-left chat column. Real events only.
-    pub recent_chat: Vec<(String, String)>,
+    pub recent_chat: Vec<ChatRow>,
     /// Comment reader is actually connected to the LIVE page; gift
     /// prompts are only drawn then (they promise a real action).
     pub reader_live: bool,
+    /// Viewer profile photo for the narration box (empty = initial).
+    pub question_avatar: String,
+    /// Narration box flow (1.0.25): while `read_frac` of the speech
+    /// plays, the box shows the viewer's comment being read aloud;
+    /// after that it shows Adi AI's answer. read_text empty = answer
+    /// only (idle/opening).
+    pub read_text: String,
+    pub read_frac: f32,
+    /// Active gift effect: rose|heart|donut|plasma|crown|"" .
+    pub gift_effect: String,
+    /// Real gift-goal tally (coins from actual gifts) + target.
+    pub gift_goal_current: u64,
+    pub gift_goal_target: u64,
+}
+
+/// One recent-chat row on the stage. After Adi AI answers it, the
+/// row fades out and disappears instead of sitting there forever.
+#[derive(Clone, Default)]
+pub struct ChatRow {
+    pub user: String,
+    pub text: String,
+    pub avatar_url: String,
+    pub answered_at: Option<Instant>,
+}
+impl ChatRow {
+    /// 1 = fully visible; fades to 0 over 1.2 s once answered.
+    pub fn alpha(&self) -> f32 {
+        match self.answered_at {
+            None => 1.0,
+            Some(t) => (1.0 - t.elapsed().as_secs_f32() / 1.2).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Which stage effect a real gift triggers, by name then coin tier:
+/// rose = neon pink pulse, finger heart = cyber blue + glasses &
+/// headset, donut = solar flare + dance sway, big gift = void
+/// plasma lightning, biggest = gold crown + everything.
+pub fn gift_effect_for(gift_name: &str, coins: u64) -> &'static str {
+    let n = gift_name.to_ascii_lowercase();
+    if coins >= 1000 || n.contains("lion") || n.contains("universe") || n.contains("castle") {
+        "crown"
+    } else if coins >= 100 || n.contains("galaxy") || n.contains("rocket") || n.contains("sports car") {
+        "plasma"
+    } else if n.contains("donut") || n.contains("doughnut") || n.contains("donat") {
+        "donut"
+    } else if n.contains("heart") || n.contains("hati") {
+        "heart"
+    } else {
+        "rose"
+    }
 }
 
 /// Base RGB for a wireframe head colour name.
@@ -590,18 +651,33 @@ impl HudState {
             _ => 1.0,
         }
     }
-    /// Mouth/level 0..1 while speaking (deterministic wobble).
+    /// Mouth level 0..1 while speaking: human-like chatter, not a
+    /// held-open jaw. Syllable-rate open/close (~4.5/s) with short
+    /// closures between syllables and a breath pause roughly every
+    /// 1.4 s; fully closed when not speaking.
     pub fn level(&self) -> f32 {
         if !self.speaking() {
             return 0.0;
         }
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0) as f32;
-        0.35 + 0.65 * ((t / 90.0).sin().abs())
+        let t = self.speak_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
+        mouth_level_at(t)
     }
 }
+/// Deterministic mouth envelope at speech time `t` seconds.
+pub fn mouth_level_at(t: f32) -> f32 {
+    // Breath pause: last 0.22 s of every 1.4 s the mouth closes.
+    if t % 1.4 > 1.18 {
+        return 0.0;
+    }
+    // Syllable cycle 0.22 s: open peak mid-syllable, closed at edges.
+    let ph = (t % 0.22) / 0.22;
+    let open = (ph * std::f32::consts::PI).sin().powf(1.6);
+    // Vary syllable strength so it does not look metronomic.
+    let idx = (t / 0.22) as u32;
+    let strength = 0.55 + 0.45 * (((idx.wrapping_mul(2654435761)) >> 24) as f32 / 255.0);
+    (open * strength).clamp(0.0, 1.0)
+}
+
 pub fn speak_duration(text: &str) -> Duration {
     Duration::from_millis(900 + (text.chars().count() as u64) * 62)
 }
@@ -686,12 +762,7 @@ mod tests {
     fn social_like_share_follow_thanks() {
         let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
         for (kind, needle) in [("like", "tap-tap"), ("share", "bagikan"), ("follow", "follow")] {
-            let ev = Event {
-                user: "Rina".into(),
-                text: String::new(),
-                priority: Priority::Social,
-                gift_name: kind.into(),
-            };
+            let ev = Event { gift_name: kind.into(), ..Event::new("Rina", "", Priority::Social) };
             let r = b.reply(&ev).unwrap();
             assert!(r.contains("Rina") && r.contains(needle), "{kind}: {r}");
         }
@@ -699,12 +770,7 @@ mod tests {
 
     use super::*;
     fn ev(user: &str, text: &str, p: Priority) -> Event {
-        Event {
-            user: user.into(),
-            text: text.into(),
-            priority: p,
-            gift_name: String::new(),
-        }
+        Event::new(user, text, p)
     }
     #[test]
     fn template_mentions_viewer_and_filters_bad() {
@@ -809,6 +875,23 @@ mod tests {
         assert_eq!(head_color("???"), [255, 122, 61]);
     }
     #[test]
+    fn mouth_closes_between_syllables_and_breaths() {
+        assert_eq!(mouth_level_at(0.0), 0.0);
+        assert!(mouth_level_at(0.11) > 0.4);
+        assert_eq!(mouth_level_at(1.3), 0.0); // breath pause
+        let closed = (0..140).filter(|i| mouth_level_at(*i as f32 * 0.01) < 0.05).count();
+        assert!(closed > 25, "mouth must close often, closed={closed}");
+    }
+    #[test]
+    fn gift_effect_tiers() {
+        assert_eq!(gift_effect_for("Rose", 1), "rose");
+        assert_eq!(gift_effect_for("Finger Heart", 5), "heart");
+        assert_eq!(gift_effect_for("Doughnut", 30), "donut");
+        assert_eq!(gift_effect_for("Galaxy", 1000), "crown");
+        assert_eq!(gift_effect_for("Paper Crane", 99), "rose");
+        assert_eq!(gift_effect_for("Paper Crane", 100), "plasma");
+    }
+    #[test]
     fn peramal_commands_after_gift_persona() {
         let mut b = Brain::new(Persona::Peramal, "Adi AI", "", "");
         let r = b.reply(&ev("Sari", "!khodam", Priority::Comment)).unwrap();
@@ -821,17 +904,18 @@ mod tests {
 /// containers; each row's innerText lines become {user, text}.
 /// Returns JSON {url, nodes, items:[{user,text}]} for diagnostics.
 pub const DOM_JS: &str = r#"(()=>{const items=[];const seen=new Set();let nodes=0;
- const push=(user,text)=>{user=(user||'').trim().replace(/^@/,'');text=(text||'').trim();
+ const push=(user,text,avatar)=>{user=(user||'').trim().replace(/^@/,'');text=(text||'').trim();
    if(!user||!text||user.length>40||text.length>220)return;
-   const k=user+'|'+text;if(seen.has(k))return;seen.add(k);items.push({user,text});};
- const parseBlock=(t)=>{const lines=t.split('\n').map(s=>s.trim()).filter(Boolean);
-   if(lines.length>=2){push(lines[0],lines.slice(1).join(' '));return;}
-   const m=t.match(/^([^:]{2,30}):\s*(.+)$/);if(m)push(m[1],m[2]);};
+   const k=user+'|'+text;if(seen.has(k))return;seen.add(k);items.push({user,text,avatar:avatar||''});};
+ const parseBlock=(t,avatar)=>{const lines=t.split('\n').map(s=>s.trim()).filter(Boolean);
+   if(lines.length>=2){push(lines[0],lines.slice(1).join(' '),avatar);return;}
+   const m=t.match(/^([^:]{2,30}):\s*(.+)$/);if(m)push(m[1],m[2],avatar);};
+ const avatarOf=(el)=>{let n=el;for(let i=0;i<5&&n;i++){const img=n.querySelector&&n.querySelector('img[src*="avatar"],img[src*="tiktokcdn"],img');if(img&&img.src)return img.src;n=n.parentElement;}return '';};
  document.querySelectorAll('a[href*="/@"]').forEach(a=>{nodes++;
    let el=a;for(let i=0;i<5&&el;i++){const t=(el.innerText||'').trim();
-     if(t&&t.length<260&&t.includes('\n')){parseBlock(t);break;}el=el.parentElement;}});
+     if(t&&t.length<260&&t.includes('\n')){parseBlock(t,avatarOf(el));break;}el=el.parentElement;}});
  document.querySelectorAll('[data-e2e*="chat"],[data-e2e*="comment"],[class*="Chat"],[class*="chat"]').forEach(n=>{nodes++;
-   const t=(n.innerText||'').trim();if(t&&t.length<260)parseBlock(t);});
+   const t=(n.innerText||'').trim();if(t&&t.length<260)parseBlock(t,avatarOf(n));});
  return JSON.stringify({url:location.href,nodes,items:items.slice(-40)});})()"#;
 
 /// Parse DOM_JS payload into events + diagnostic stage string.
@@ -858,7 +942,7 @@ pub fn parse_dom_payload(payload: &str) -> (Vec<Event>, String) {
                 } else {
                     (Priority::Comment, String::new())
                 };
-            events.push(Event { user, text, priority, gift_name });
+            events.push(Event { avatar_url: item["avatar"].as_str().unwrap_or("").trim().to_string(), ..Event { user, text, priority, gift_name, avatar_url: String::new(), gift_coins: 0 } });
         }
     }
     let stage = if !url.contains("/live") {
@@ -905,7 +989,7 @@ pub const HEAD_BRIDGE_JS: &str = r#"
       var t=performance.now()/1000;
       for(var i=0;i<a.length;i++){
         var v=Math.sin(i*0.55+t*22)*0.7+Math.sin(i*0.23-t*31)*0.3;
-        a[i]=128+Math.round(v*lv*110);
+        a[i]=128+Math.round(v*lv*72);
       }
     }};
   }catch(e){}
