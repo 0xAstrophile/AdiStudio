@@ -208,18 +208,37 @@ pub struct TtsTimeline {
 }
 static TTS_TIMELINE: Mutex<Option<TtsTimeline>> = Mutex::new(None);
 
-/// RMS envelope per 33 ms frame, smoothed attack/release, mapped
-/// to a 0..1 mouth-open level. Silence maps to exactly 0.
+/// Mouth envelope per 33 ms frame shaped like natural chatter
+/// (mengecap, 1.0.33): the real voice RMS gates and scales it, but
+/// a syllable pattern opens small/large variably and CLOSES between
+/// syllables, capped well below a held-open gape. Silence = exactly
+/// 0, so voice stops -> mouth stops.
 pub fn tts_envelope(stereo: &[f32]) -> Vec<f32> {
     let frame = (SAMPLE_RATE as usize / 30) * 2; // 33 ms stereo
     let mut out = Vec::new();
     let mut smooth = 0.0f32;
+    let mut voiced_run = 0usize; // consecutive voiced frames
     for chunk in stereo.chunks(frame.max(2)) {
         let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
         let target = ((rms - 0.012) * 4.2).clamp(0.0, 1.0);
         let coeff = if target > smooth { 0.65 } else { 0.45 };
         smooth += (target - smooth) * coeff;
-        out.push(if target <= 0.0 && smooth < 0.02 { 0.0 } else { smooth });
+        if target <= 0.0 {
+            voiced_run = 0;
+            out.push(if smooth < 0.02 { 0.0 } else { smooth * 0.25 });
+            continue;
+        }
+        // Syllable chatter: ~5-6 syllables/s, each opens then closes.
+        // Period/strength vary per syllable so it never looks flat or
+        // metronomic; peak capped at 0.62 of full jaw (no mangap).
+        let t = voiced_run as f32 / 30.0;
+        let syllable = (t / 0.19) as u32;
+        let period = 0.16 + 0.07 * (((syllable.wrapping_mul(2654435761)) >> 24) as f32 / 255.0);
+        let phase = (t % period) / period;
+        let chatter = (phase * std::f32::consts::PI).sin().powf(1.8);
+        let strength = 0.45 + 0.55 * (((syllable.wrapping_mul(40503)) >> 16) as f32 / 255.0).min(1.0);
+        voiced_run += 1;
+        out.push((smooth * chatter * strength).clamp(0.0, 0.62));
     }
     out
 }
@@ -1074,11 +1093,25 @@ mod tts_sync_tests {
         s.extend(vec![0.0f32; 48_000 * 2 * 6 / 10]);
         let env = tts_envelope(&s);
         assert!(env[..6].iter().all(|l| *l == 0.0), "mouth closed before voice: {:?}", &env[..6]);
-        assert!(env[12..24].iter().any(|l| *l > 0.4), "mouth opens with voice");
+        assert!(env[12..24].iter().any(|l| *l > 0.2), "mouth opens with voice");
         assert!(*env.last().unwrap() == 0.0, "mouth closed after voice stops");
         // Timeline lookup: playing now, finished after duration.
         begin_tts_playback(&s);
         assert!(tts_is_playing());
         assert!(tts_level_now().is_some());
+    }
+
+    #[test]
+    fn mouth_chatters_not_held_open() {
+        let mut s = Vec::new();
+        for i in 0..48_000 * 2 {
+            let v = (i as f32 * 0.11).sin() * 0.6;
+            s.push(v); s.push(v);
+        }
+        let env = tts_envelope(&s);
+        assert!(env.iter().all(|l| *l <= 0.62), "never a wide gape");
+        let closed = env.iter().filter(|l| **l < 0.08).count();
+        assert!(closed >= 8, "closes between syllables, closed={closed}");
+        assert!(env.iter().filter(|l| **l > 0.1 && **l < 0.35).count() >= 5);
     }
 }

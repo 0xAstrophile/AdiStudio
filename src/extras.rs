@@ -1723,7 +1723,7 @@ fn synth_locked_voice(
             // parse_wav gives 48 kHz stereo; keep left channel.
             let s = crate::audio::parse_wav(wav)?;
             samples.extend(s.iter().step_by(2).copied());
-            samples.extend(std::iter::repeat(0.0).take(48_000 / 5)); // 200 ms breath
+            samples.extend(std::iter::repeat(0.0).take(48_000 / 8)); // 125 ms breath, no dead gap
         }
         pcm_wav_48k(&samples)
     };
@@ -2251,7 +2251,7 @@ pub fn ssml_prosody(text: &str) -> (i32, i32, i32) {
         } else if lower.contains("sepi") || lower.contains("sambil nunggu") {
             (-3, -1, -2) // idle: santai
         } else if text.trim_end().ends_with('?') {
-            (1, 5, 1) // question: intonasi naik dikit
+            (0, 6, 1) // question: intonasi naik di akhir
         } else {
             (2, 2, 1) // casual chat default
         };

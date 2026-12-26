@@ -427,7 +427,19 @@ impl AdiStudio {
             desktop_peak_display: 0.0,
             last_save: Instant::now(),
             demo,
-            session: if demo { None } else { platform::load_session() },
+            session: if demo {
+                None
+            } else {
+                let (accounts, active) = platform::list_accounts();
+                if !active.is_empty() {
+                    browser_login::set_current_profile(&active);
+                }
+                accounts
+                    .into_iter()
+                    .find(|a| a.id == active)
+                    .map(|a| a.session)
+                    .or_else(platform::load_session)
+            },
             live: platform::LiveFeed::new(),
             show_signin: false,
             show_prelive: false,
@@ -1252,6 +1264,7 @@ impl AdiStudio {
         }
     }
     fn deliver_cohost_reply(&mut self, ev: cohost::Event, reply: String) {
+        let reply = cohost::speak_polish(&reply);
         // Bounded context for the next Gemini request.
         self.cohost_brain().remember(&ev, &reply);
         if self.profile.cohost_approve {
@@ -1406,6 +1419,14 @@ impl AdiStudio {
                 if !self.cohost_status.is_empty() {
                     ui.label(egui::RichText::new(&self.cohost_status).color(DIM).size(11.5));
                 }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Antrean bicara: {} (gift > komentar > follow/share > join/like; join/like digabung, yang basi dibuang)",
+                        self.cohost_queue.len()
+                    ))
+                    .color(DIM)
+                    .size(11.5),
+                );
                 {
                     let hs = cohost::hud().head_status;
                     ui.label(
@@ -6891,7 +6912,7 @@ impl AdiStudio {
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                match browser_login::scan_browsers() {
+                match browser_login::scan_browsers_mode(wait_for_browser_login) {
                     (Some((browser, mut session)), _report) => {
                         let fingerprint = session
                             .cookies
@@ -6991,7 +7012,7 @@ impl AdiStudio {
                     QrEvent::Status(s) => self.qr_status = s,
                     QrEvent::Done(session) => {
                         let name = session.username.clone();
-                        let _ = platform::save_session(&session);
+                        let _ = platform::save_account(&browser_login::current_profile_id(), &session);
                         self.session = Some(session);
                         self.qr_rx = None;
                         self.qr_texture = None;
@@ -7088,6 +7109,28 @@ impl AdiStudio {
                     .add_enabled(
                         self.auto_consent && self.auto_rx.is_none(),
                         egui::Button::new(
+                            egui::RichText::new("Tambah Akun Baru (profil kosong, bukan akun lama)")
+                                .strong()
+                                .size(13.0),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 34.0)),
+                    )
+                    .clicked()
+                {
+                    // Fresh empty browser profile: never lands in
+                    // the previous account's Edge session.
+                    browser_login::close_login_window();
+                    browser_login::new_account_profile();
+                    match browser_login::open_login_window() {
+                        Ok(_) => {}
+                        Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
+                    }
+                    self.start_auto_import(true);
+                }
+                if ui
+                    .add_enabled(
+                        self.auto_consent && self.auto_rx.is_none(),
+                        egui::Button::new(
                             egui::RichText::new("Login di Jendela TikTok (QR/Password) + Otomatis")
                                 .strong()
                                 .size(14.0),
@@ -7142,7 +7185,7 @@ impl AdiStudio {
                         if ui.button("Pakai Akun Ini").clicked() {
                             if let Some((_, session)) = self.pending_session.take() {
                                 let name = session.username.clone();
-                                let _ = platform::save_session(&session);
+                                let _ = platform::save_account(&browser_login::current_profile_id(), &session);
                                 self.session = Some(session);
                                 // Session captured; close the
                                 // isolated login window for her.
@@ -7245,7 +7288,7 @@ impl AdiStudio {
                     match platform::Session::from_cookie_header(&self.cookie_paste) {
                         Ok(mut session) => match platform::fetch_account(&mut session) {
                             Ok(name) => {
-                                let _ = platform::save_session(&session);
+                                let _ = platform::save_account(&browser_login::current_profile_id(), &session);
                                 self.session = Some(session);
                                 self.cookie_paste.clear();
                                 self.show_signin = false;
@@ -7599,7 +7642,7 @@ impl AdiStudio {
                                 if let Some(mut sess) = self.session.clone() {
                                     match platform::fetch_account(&mut sess) {
                                         Ok(name) => {
-                                            let _ = platform::save_session(&sess);
+                                            let _ = platform::save_account(&browser_login::current_profile_id(), &sess);
                                             self.session = Some(sess);
                                             self.account_status = format!("Signed in as {name}");
                                         }
@@ -7607,20 +7650,27 @@ impl AdiStudio {
                                     }
                                 }
                             }
-                            if ui.button(self.tr2("Switch Account", "Ganti Akun")).clicked() {
-                                platform::delete_session();
-                                self.session = None;
-                                self.live.disconnect();
+                            if ui.button(self.tr2("Add Account", "Tambah Akun")).clicked() {
                                 self.show_account = false;
                                 self.show_signin = true;
                             }
-                            if ui.button(self.tr2("Log Out", "Keluar")).clicked() {
-                                platform::delete_session();
-                                self.session = None;
+                            if ui.button(self.tr2("Log Out This Account", "Keluar Akun Ini")).clicked() {
+                                let id = browser_login::current_profile_id();
+                                browser_login::close_login_window();
+                                let next = platform::delete_account(&id);
+                                browser_login::delete_profile(&id);
                                 self.live.disconnect();
+                                match next {
+                                    Some(sess) => {
+                                        let (_, active) = platform::list_accounts();
+                                        browser_login::set_current_profile(&active);
+                                        self.session = Some(sess);
+                                    }
+                                    None => self.session = None,
+                                }
                                 self.show_account = false;
                                 self.notice =
-                                    Some(self.tr2("Logged out. Session deleted from this PC.", "Keluar. Sesi dihapus dari PC ini.").into());
+                                    Some(self.tr2("Logged out this account only.", "Keluar akun ini saja.").into());
                             }
                         });
                     }
@@ -7631,6 +7681,31 @@ impl AdiStudio {
                             self.show_signin = true;
                         }
                     }
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new(self.tr2("Saved accounts", "Akun tersimpan")).strong().color(TEXT));
+                let (accounts, active) = platform::list_accounts();
+                if accounts.is_empty() {
+                    ui.label(egui::RichText::new(self.tr2("No saved account yet.", "Belum ada akun tersimpan.")).color(DIM));
+                }
+                for acc in &accounts {
+                    ui.horizontal(|ui| {
+                        let mark = if acc.id == active { "● " } else { "○ " };
+                        ui.label(egui::RichText::new(format!("{mark}@{}", acc.username)).color(TEXT));
+                        if acc.id != active && ui.button(self.tr2("Switch", "Pakai")).clicked() {
+                            browser_login::close_login_window();
+                            if let Some(sess) = platform::set_active_account(&acc.id) {
+                                browser_login::set_current_profile(&acc.id);
+                                self.live.disconnect();
+                                self.session = Some(sess);
+                                self.account_status = format!("Akun aktif: @{}", acc.username);
+                            }
+                        }
+                        if acc.id == active {
+                            ui.label(egui::RichText::new(self.tr2("(active)", "(aktif)")).color(DIM));
+                        }
+                    });
                 }
                 if !self.account_status.is_empty() {
                     ui.label(egui::RichText::new(&self.account_status).size(11.5).color(DIM));

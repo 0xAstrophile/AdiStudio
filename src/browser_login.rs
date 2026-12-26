@@ -205,6 +205,13 @@ pub fn import_from_profile(profile: &BrowserProfile) -> Result<Option<Session>, 
 /// while a profile error (locked DB, v20, DPAPI) is the real cause
 /// (2026-12-26: Brave logged in, AdiStudio waited forever).
 pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
+    scan_browsers_mode(false)
+}
+
+/// isolated_only: only the current account's isolated profile.
+/// Used while adding/logging in via the TikTok window so a new
+/// account never imports the previous account from Edge/Chrome.
+pub fn scan_browsers_mode(isolated_only: bool) -> (Option<(String, Session)>, Vec<String>) {
     // Isolated login window first, via CDP: Chromium holds its
     // Cookies DB with no share-read, so file reads fail with
     // os error 32 while the window is open (proven 2026-12-26:
@@ -222,6 +229,9 @@ pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
             // Window open, not logged in yet. Skip the isolated
             // profile in the file scan (locked, would only add
             // os error 32 noise) but still check user browsers.
+            if isolated_only {
+                return (None, vec!["Menunggu login di jendela TikTok akun ini...".into()]);
+            }
             let profiles: Vec<BrowserProfile> = detect_profiles()
                 .into_iter()
                 .filter(|p| p.browser != "AdiStudio Login")
@@ -237,6 +247,13 @@ pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
             return (found, report);
         }
         CdpProbe::NoWindow => {}
+    }
+    if isolated_only {
+        let profiles: Vec<BrowserProfile> = detect_profiles()
+            .into_iter()
+            .filter(|p| p.browser == "AdiStudio Login")
+            .collect();
+        return scan_profiles(&profiles);
     }
     scan_profiles(&detect_profiles())
 }
@@ -975,15 +992,67 @@ mod tests {
 /// AdiStudio's isolated login profile (reference pattern: isolated
 /// browser login window for *.tiktok.com, only the session cookie
 /// is captured). Lives beside the DPAPI session file.
-pub fn login_profile_dir() -> Option<PathBuf> {
+fn profiles_root() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        env_path("APPDATA").map(|a| a.join("AdiStudio/login-profile"))
+        env_path("APPDATA").map(|a| a.join("AdiStudio/login-profiles"))
     }
     #[cfg(not(windows))]
     {
-        env_path("HOME").map(|h| h.join(".local/share/AdiStudio/login-profile"))
+        env_path("HOME").map(|h| h.join(".local/share/AdiStudio/login-profiles"))
     }
+}
+
+/// Currently selected account profile id (1.0.33 multi-account).
+/// "legacy" = the pre-1.0.33 single login-profile folder.
+static CURRENT_PROFILE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_current_profile(id: &str) {
+    *CURRENT_PROFILE.lock().unwrap() = Some(id.to_string());
+}
+pub fn current_profile_id() -> String {
+    CURRENT_PROFILE.lock().unwrap().clone().unwrap_or_else(|| "legacy".into())
+}
+
+/// Start a brand-new EMPTY profile for adding an account: never
+/// carries the previous account's Edge session.
+pub fn new_account_profile() -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    if let Some(dir) = profile_dir_for(&id) {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    set_current_profile(&id);
+    id
+}
+
+pub fn profile_dir_for(id: &str) -> Option<PathBuf> {
+    if id == "legacy" {
+        #[cfg(windows)]
+        {
+            return env_path("APPDATA").map(|a| a.join("AdiStudio/login-profile"));
+        }
+        #[cfg(not(windows))]
+        {
+            return env_path("HOME").map(|h| h.join(".local/share/AdiStudio/login-profile"));
+        }
+    }
+    // Only accept plain ids (uuid/legacy), never path traversal.
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    profiles_root().map(|r| r.join(id))
+}
+
+/// Delete one account's browser profile folder (logout that
+/// account only).
+pub fn delete_profile(id: &str) {
+    if let Some(dir) = profile_dir_for(id) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+pub fn login_profile_dir() -> Option<PathBuf> {
+    profile_dir_for(&current_profile_id())
 }
 
 /// Browser executable candidates for the isolated login window,
@@ -1307,6 +1376,16 @@ pub fn close_login_window() {
 
 #[cfg(test)]
 mod login_window_tests {
+    #[test]
+    #[test]
+    fn account_profiles_are_separate_and_traversal_safe() {
+        let a = super::profile_dir_for("abc123").unwrap();
+        let b = super::profile_dir_for("def456").unwrap();
+        assert_ne!(a, b);
+        assert!(a.ends_with("abc123") && b.ends_with("def456"));
+        assert!(super::profile_dir_for("../evil").is_none());
+        assert!(super::profile_dir_for("legacy").unwrap().ends_with("login-profile"));
+    }
     #[test]
     fn login_window_uses_isolated_profile_and_qrcode_page() {
         let args = super::login_window_args(std::path::Path::new("C:/AdiStudio/login-profile"));

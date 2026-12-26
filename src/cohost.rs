@@ -605,6 +605,21 @@ impl Queue {
                 return false;
             }
         }
+        // Burst aggregation (1.0.33): join/like/share/follow floods
+        // merge into ONE queued greeting naming a few people,
+        // never one utterance per person.
+        if matches!(ev.priority, Priority::Social | Priority::NewViewer) {
+            if let Some(existing) = self.items.iter_mut().find(|e| {
+                e.priority == ev.priority && e.gift_name == ev.gift_name
+            }) {
+                let name = safe_name(&ev.user);
+                if !existing.user.contains(&name) && existing.user.matches(',').count() < 3 {
+                    existing.user = format!("{}, {}", existing.user, name);
+                }
+                self.seen.insert(key, now);
+                return true;
+            }
+        }
         self.seen.insert(key, now);
         if self.seen.len() > 4000 {
             self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(20));
@@ -613,23 +628,50 @@ impl Queue {
         // LIFO (newest first, 1.0.32 latency): a fresh comment must
         // not wait behind a long stale queue; older comments beyond
         // the newest five are dropped instead of answered late.
+        let is_question = ev.priority == Priority::Comment
+            && (ev.text.contains('?')
+                || has_any_word(&ev.text.to_ascii_lowercase(), &["apa", "kenapa", "gimana", "bagaimana", "kapan", "siapa", "dimana", "berapa"]));
         let pos = self
             .items
             .iter()
-            .position(|e| e.priority < ev.priority)
+            .position(|e| {
+                e.priority < ev.priority
+                    || (is_question && e.priority == Priority::Comment && !e.text.contains('?'))
+            })
             .unwrap_or(self.items.len());
         self.items.insert(pos, ev);
         let mut comments = 0;
         self.items.retain(|e| {
             if e.priority == Priority::Comment {
                 comments += 1;
-                comments <= 5
+                comments <= 4
             } else {
                 true
             }
         });
-        while self.items.len() > 30 {
+        // Hard caps per kind: queue never piles up for minutes;
+        // lowest priority is dropped first when full.
+        let cap = |p: Priority| match p {
+            Priority::Gift => 6,
+            Priority::Comment => 4,
+            Priority::Social => 2,
+            Priority::NewViewer => 1,
+            Priority::Idle => 1,
+        };
+        for p in [Priority::Idle, Priority::NewViewer, Priority::Social, Priority::Comment, Priority::Gift] {
+            let mut n = 0;
+            self.items.retain(|e| {
+                if e.priority == p {
+                    n += 1;
+                    n <= cap(p)
+                } else {
+                    true
+                }
+            });
+        }
+        while self.items.len() > 12 {
             self.items.pop_back();
+            self.dropped += 1;
         }
         true
     }
@@ -811,6 +853,23 @@ pub fn mouth_level_at(t: f32) -> f32 {
     let idx = (t / 0.22) as u32;
     let strength = 0.55 + 0.45 * (((idx.wrapping_mul(2654435761)) >> 24) as f32 / 255.0);
     (open * strength).clamp(0.0, 1.0)
+}
+
+/// Punctuation polish so TTS intonation sounds natural: questions
+/// end with ?, exclamations stay lively, run-on replies get a
+/// breath comma, no markdown/emoji clutter.
+pub fn speak_polish(text: &str) -> String {
+    let mut t: String = text.chars().filter(|c| !matches!(c, '*' | '#' | '`')).collect();
+    t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = t.to_ascii_lowercase();
+    let question = has_any_word(&lower, &["apa", "kenapa", "gimana", "bagaimana", "kapan", "siapa", "berapa", "mau", "sudah", "udah"])
+        && (lower.contains("?") || lower.starts_with("apa") || lower.contains(" ya"));
+    if question && !t.ends_with('?') {
+        t = format!("{}?", t.trim_end_matches(['.', '!']));
+    } else if !t.ends_with(['.', '!', '?']) {
+        t.push('.');
+    }
+    t
 }
 
 pub fn speak_duration(text: &str) -> Duration {
@@ -1260,6 +1319,31 @@ mod tests {
         assert_eq!(safe_name("anjing123"), "kak");
         assert_eq!(safe_name("081234567890"), "kak");
         assert_eq!(safe_name("@Rina_99"), "Rina_99");
+    }
+    #[test]
+    #[test]
+    fn queue_flood_aggregates_and_caps() {
+        let mut q = Queue::new();
+        for i in 0..60 {
+            q.push(Event::new(&format!("user{i}"), "", Priority::NewViewer), "");
+        }
+        for i in 0..40 {
+            let mut e = Event::new(&format!("liker{i}"), "", Priority::Social);
+            e.gift_name = "like".into();
+            q.push(e, "");
+        }
+        for i in 0..40 {
+            q.push(Event::new(&format!("c{i}"), &format!("komentar nomor {i} halo"), Priority::Comment), "");
+        }
+        for i in 0..10 {
+            let mut e = Event::new(&format!("g{i}"), "", Priority::Gift);
+            e.gift_name = "Rose".into(); e.gift_coins = i + 1;
+            q.push(e, "");
+        }
+        assert!(q.len() <= 12, "queue capped, len={}", q.len());
+        assert_eq!(q.peek_priority(), Some(Priority::Gift));
+        let first = q.pop().unwrap();
+        assert_eq!(first.priority, Priority::Gift);
     }
     #[test]
     fn queue_priority_and_dedupe() {

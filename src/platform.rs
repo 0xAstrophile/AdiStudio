@@ -162,6 +162,116 @@ pub fn delete_session() {
     let _ = std::fs::remove_file(session_path());
 }
 
+// ---------- multi-account store (1.0.33) ----------
+// Each TikTok account keeps its OWN isolated browser profile and
+// its own DPAPI-protected session. Adding an account starts from a
+// brand-new empty profile (never the previous account's Edge
+// session); switching selects that account's profile+session;
+// logout deletes only that account. session.bin stays as a mirror
+// of the active account for compatibility.
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,         // profile folder id under login-profiles/
+    pub username: String,
+    pub display_name: String,
+    pub session: Session,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AccountStore {
+    accounts: Vec<Account>,
+    active_id: String,
+}
+
+fn accounts_path() -> PathBuf {
+    session_path().with_file_name("accounts.bin")
+}
+
+fn load_store() -> AccountStore {
+    if let Ok(data) = std::fs::read(accounts_path()) {
+        if let Ok(store) = serde_json::from_slice::<AccountStore>(&unprotect(&data)) {
+            return store;
+        }
+    }
+    // Migrate the pre-1.0.33 single session + legacy login-profile.
+    let mut store = AccountStore::default();
+    if let Some(session) = load_session() {
+        if session.is_logged_in() {
+            store.accounts.push(Account {
+                id: "legacy".into(),
+                username: session.username.clone(),
+                display_name: session.display_name.clone(),
+                session,
+            });
+            store.active_id = "legacy".into();
+        }
+    }
+    store
+}
+
+fn save_store(store: &AccountStore) -> Result<(), String> {
+    let path = accounts_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_vec(store).map_err(|e| e.to_string())?;
+    std::fs::write(&path, protect(&json)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    // Mirror active session to session.bin (compat), or clear it.
+    match store.accounts.iter().find(|a| a.id == store.active_id) {
+        Some(a) => save_session(&a.session),
+        None => {
+            delete_session();
+            Ok(())
+        }
+    }
+}
+
+pub fn list_accounts() -> (Vec<Account>, String) {
+    let store = load_store();
+    (store.accounts, store.active_id)
+}
+
+/// Save/update an account under profile `id` and make it active.
+/// Same username under a new profile replaces its old entry.
+pub fn save_account(id: &str, session: &Session) -> Result<(), String> {
+    let mut store = load_store();
+    store.accounts.retain(|a| a.id != id && (session.username.is_empty() || a.username != session.username));
+    store.accounts.push(Account {
+        id: id.to_string(),
+        username: session.username.clone(),
+        display_name: session.display_name.clone(),
+        session: session.clone(),
+    });
+    store.active_id = id.to_string();
+    save_store(&store)
+}
+
+pub fn set_active_account(id: &str) -> Option<Session> {
+    let mut store = load_store();
+    let session = store.accounts.iter().find(|a| a.id == id)?.session.clone();
+    store.active_id = id.to_string();
+    let _ = save_store(&store);
+    Some(session)
+}
+
+/// Delete only this account; returns remaining active session.
+pub fn delete_account(id: &str) -> Option<Session> {
+    let mut store = load_store();
+    store.accounts.retain(|a| a.id != id);
+    if store.active_id == id {
+        store.active_id = store.accounts.first().map(|a| a.id.clone()).unwrap_or_default();
+    }
+    let session = store.accounts.iter().find(|a| a.id == store.active_id).map(|a| a.session.clone());
+    let _ = save_store(&store);
+    session
+}
+
 // ---------- minimal HTTPS client (rustls, HTTP/1.1) ----------
 
 pub struct HttpResponse {
