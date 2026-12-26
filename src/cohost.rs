@@ -222,6 +222,16 @@ impl Brain {
         let returning = !self.seen_users.insert(ev.user.to_ascii_lowercase());
         let text = ev.text.trim();
         let lower = text.to_ascii_lowercase();
+        if ev.priority == Priority::Gift
+            && has_any_word(&ev.gift_name.to_ascii_lowercase(), &["donat", "donut", "doughnut"])
+        {
+            // "HYPE ME UP" prompt action: a donut gift really does
+            // trigger the hype shout-out (and jumps the queue like
+            // every gift).
+            return Some(format!(
+                "HYPE! {who} kirim donat, energi LIVE langsung naik! Semua tap-tap layar, kita gas terus!"
+            ));
+        }
         if ev.priority == Priority::Gift {
             let gift = if ev.gift_name.trim().is_empty() {
                 "gift-nya".to_string()
@@ -260,6 +270,19 @@ impl Brain {
                 .to_string()
             };
             return Some(self.style_wrap(core, seed));
+        }
+        if ev.priority == Priority::Idle && text == "__opening__" {
+            // The AI opens the show by itself; the host stays behind
+            // the screen and never has to speak or appear.
+            let topic = if self.topic.is_empty() {
+                "LIVE hari ini".to_string()
+            } else {
+                self.topic.clone()
+            };
+            return Some(format!(
+                "Halo semuanya, selamat datang! Aku {}, AI host yang nemenin kalian di {topic}. Tulis komentar atau pertanyaan kalian, nanti kubalas satu-satu. Yang mau dijawab duluan, kirim gift mawar ya!",
+                self.name
+            ));
         }
         if ev.priority == Priority::Idle {
             let topic = if self.topic.is_empty() {
@@ -485,6 +508,47 @@ pub struct HudState {
     pub speaking_until: Option<Instant>,
     pub gift_until: Option<Instant>,
     pub brain: String,
+    /// Question/gift card shown above the head (the event being
+    /// answered right now). Empty user/text = no card.
+    pub question_user: String,
+    pub question_text: String,
+    pub gift_name: String,
+    /// "orange" | "blue" | "green" | "purple"
+    pub color: String,
+    /// "head" (full-screen wireframe host) | "ring" (corner overlay)
+    pub style: String,
+    pub speak_started: Option<Instant>,
+    pub speak_dur: Duration,
+    /// Latest viewer chat (user, text), oldest first, for the
+    /// bottom-left chat column. Real events only.
+    pub recent_chat: Vec<(String, String)>,
+    /// Comment reader is actually connected to the LIVE page; gift
+    /// prompts are only drawn then (they promise a real action).
+    pub reader_live: bool,
+}
+
+/// Base RGB for a wireframe head colour name.
+pub fn head_color(name: &str) -> [u8; 3] {
+    match name {
+        "blue" => [86, 178, 255],
+        "green" => [74, 222, 128],
+        "purple" => [192, 132, 252],
+        _ => [255, 122, 61], // orange, the reference default
+    }
+}
+
+/// Karaoke caption chunk: the caption is shown a few words at a
+/// time, advancing with speech progress (0..1 over the TTS
+/// duration estimate), like the reference host captions.
+pub fn karaoke_chunk(caption: &str, progress: f32) -> String {
+    let words: Vec<&str> = caption.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let per = 3usize;
+    let chunks = words.len().div_ceil(per);
+    let idx = ((progress.clamp(0.0, 0.999) * chunks as f32) as usize).min(chunks - 1);
+    words[idx * per..((idx + 1) * per).min(words.len())].join(" ")
 }
 static HUD: Mutex<Option<HudState>> = Mutex::new(None);
 pub fn set_hud(state: HudState) {
@@ -499,6 +563,15 @@ impl HudState {
     }
     pub fn gift_active(&self) -> bool {
         self.gift_until.map(|t| t > Instant::now()).unwrap_or(false)
+    }
+    /// Speech progress 0..1 for the karaoke caption.
+    pub fn speak_progress(&self) -> f32 {
+        match self.speak_started {
+            Some(t) if self.speak_dur.as_millis() > 0 => {
+                (t.elapsed().as_secs_f32() / self.speak_dur.as_secs_f32()).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        }
     }
     /// Mouth/level 0..1 while speaking (deterministic wobble).
     pub fn level(&self) -> f32 {
@@ -678,6 +751,30 @@ mod tests {
             r#"{"url":"https://www.tiktok.com/@x","nodes":0,"items":[]}"#,
         );
         assert!(stage2.contains("bukan LIVE"), "{stage2}");
+    }
+    #[test]
+    fn opening_greeting_and_donut_hype() {
+        let mut b = Brain::new(Persona::Jarvis, "Jarvis", "game bola", "");
+        let r = b.reply(&ev("", "__opening__", Priority::Idle)).unwrap();
+        assert!(r.contains("Jarvis") && r.contains("selamat datang"), "{r}");
+        let hype = b
+            .reply(&Event {
+                gift_name: "Donat".into(),
+                ..ev("Sari", "", Priority::Gift)
+            })
+            .unwrap();
+        assert!(hype.contains("HYPE") && hype.contains("Sari"), "{hype}");
+    }
+    #[test]
+    fn karaoke_chunks_advance_with_progress() {
+        let cap = "Halo Rina host lagi jalanin LIVE-nya aku nemenin";
+        assert_eq!(karaoke_chunk(cap, 0.0), "Halo Rina host");
+        assert_eq!(karaoke_chunk(cap, 0.5), "lagi jalanin LIVE-nya");
+        assert_eq!(karaoke_chunk(cap, 1.0), "aku nemenin");
+        assert_eq!(karaoke_chunk("", 0.5), "");
+        assert_eq!(head_color("orange"), [255, 122, 61]);
+        assert_eq!(head_color("blue"), [86, 178, 255]);
+        assert_eq!(head_color("???"), [255, 122, 61]);
     }
     #[test]
     fn peramal_commands_after_gift_persona() {

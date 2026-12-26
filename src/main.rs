@@ -345,6 +345,7 @@ struct AdiStudio {
     cohost_last_speak: Instant,
     cohost_last_event: Instant,
     cohost_speaking_until: Instant,
+    cohost_recent: std::collections::VecDeque<(String, String)>,
 }
 
 
@@ -525,6 +526,7 @@ impl AdiStudio {
             cohost_last_speak: Instant::now() - Duration::from_secs(60),
             cohost_last_event: Instant::now(),
             cohost_speaking_until: Instant::now(),
+            cohost_recent: std::collections::VecDeque::new(),
         };
         app.language_id = app.profile.language_id;
         app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
@@ -606,24 +608,37 @@ impl AdiStudio {
         let _ = self.cohost_brain();
     }
     fn cohost_ensure_hud(&mut self) {
-        // Repair a HUD that covers (nearly) the whole canvas: it is an
-        // overlay in the corner, not the scene itself. A HUD the user
-        // deliberately sized smaller is left alone.
-        let mut repaired = false;
+        // Head style = the AI is the show: full-screen portrait host
+        // stage. Ring style = small corner overlay. Switching style
+        // resizes the HUD source to match.
+        let head = self.profile.cohost_style != "ring";
+        let (tx, ty, tw, th) = if head {
+            (0.0, 0.0, 1.0, 1.0)
+        } else {
+            (0.68, 0.03, 0.29, 0.34)
+        };
+        let mut resized = false;
         for src in self.active_scene_mut().sources.iter_mut() {
-            if src.kind == SourceKind::AiCohost && src.w > 0.6 && src.h > 0.6 {
-                src.x = 0.68;
-                src.y = 0.03;
-                src.w = 0.29;
-                src.h = 0.34;
-                repaired = true;
+            if src.kind == SourceKind::AiCohost {
+                let wrong = if head {
+                    src.w < 0.9 || src.h < 0.9
+                } else {
+                    src.w > 0.6 && src.h > 0.6
+                };
+                if wrong {
+                    src.x = tx;
+                    src.y = ty;
+                    src.w = tw;
+                    src.h = th;
+                    resized = true;
+                }
             }
         }
-        if repaired {
+        if resized && head {
             self.notice = Some(
                 self.tr2(
-                    "Jarvis HUD moved to the corner so it no longer covers your scene. Drag it anywhere you like.",
-                    "HUD Jarvis dipindah ke pojok supaya tidak menutupi scene. Geser saja ke posisi yang kamu mau.",
+                    "AI host stage is full-screen now: the wireframe head is the show, you stay behind the screen.",
+                    "Panggung AI host sekarang full-screen: kepala wireframe yang tampil, kamu di balik layar saja.",
                 )
                 .into(),
             );
@@ -636,20 +651,56 @@ impl AdiStudio {
         if !exists {
             let mut src = self.profile.new_source(SourceKind::AiCohost);
             src.name = format!("{} HUD", self.profile.cohost_name);
-            // Corner overlay sized for portrait and landscape alike.
-            src.x = 0.68;
-            src.y = 0.03;
-            src.w = 0.29;
-            src.h = 0.34;
+            src.x = tx;
+            src.y = ty;
+            src.w = tw;
+            src.h = th;
             let id = src.id;
             self.active_scene_mut().sources.push(src);
             self.selected_source = Some(id);
+        }
+        self.cohost_sync_hud_meta();
+    }
+    /// Push colour/style/recent-chat/reader state into the shared
+    /// HUD state the compositor reads, preserving caption/speech.
+    fn cohost_sync_hud_meta(&self) {
+        let mut hud = cohost::hud();
+        hud.color = self.profile.cohost_color.clone();
+        hud.style = self.profile.cohost_style.clone();
+        hud.name = self.profile.cohost_name.clone();
+        hud.recent_chat = self.cohost_recent.iter().cloned().collect();
+        hud.reader_live = self.cohost_reader_rx.is_some()
+            && self
+                .cohost_reader_status
+                .lock()
+                .map(|s| s.contains("terhubung"))
+                .unwrap_or(false);
+        cohost::set_hud(hud);
+    }
+    fn cohost_note_chat(&mut self, user: &str, text: &str) {
+        let user = cohost::safe_name(user);
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self
+            .cohost_recent
+            .back()
+            .map(|(u, t)| u == &user && t == &text)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.cohost_recent.push_back((user, text));
+        while self.cohost_recent.len() > 8 {
+            self.cohost_recent.pop_front();
         }
     }
     fn cohost_speak(&mut self, ev: &cohost::Event, reply: String) {
         // Caption must land on the HUD, not only in the panel text.
         self.cohost_ensure_hud();
         let dur = cohost::speak_duration(&reply);
+        let prev = cohost::hud();
         cohost::set_hud(cohost::HudState {
             enabled: true,
             name: self.profile.cohost_name.clone(),
@@ -659,9 +710,37 @@ impl AdiStudio {
             gift_until: if ev.priority == cohost::Priority::Gift {
                 Some(Instant::now() + Duration::from_secs(6))
             } else {
-                cohost::hud().gift_until
+                prev.gift_until
             },
             brain: self.cohost_brain_label.clone(),
+            question_user: if ev.user.trim().is_empty() {
+                String::new()
+            } else {
+                cohost::safe_name(&ev.user)
+            },
+            question_text: if ev.priority == cohost::Priority::Gift {
+                let gift = if ev.gift_name.trim().is_empty() {
+                    "gift".to_string()
+                } else {
+                    ev.gift_name.trim().to_string()
+                };
+                format!("Sent {gift}")
+            } else if ev.priority == cohost::Priority::Comment {
+                ev.text.clone()
+            } else {
+                String::new()
+            },
+            gift_name: if ev.priority == cohost::Priority::Gift {
+                ev.gift_name.clone()
+            } else {
+                String::new()
+            },
+            color: self.profile.cohost_color.clone(),
+            style: self.profile.cohost_style.clone(),
+            speak_started: Some(Instant::now()),
+            speak_dur: dur,
+            recent_chat: self.cohost_recent.iter().cloned().collect(),
+            reader_live: prev.reader_live,
         });
         if !self.profile.cohost_muted {
             if self.tts.is_none() {
@@ -753,9 +832,10 @@ impl AdiStudio {
                 "Template".into()
             };
             self.cohost_start_reader();
+            // The AI opens the show by itself.
             let greet = cohost::Event {
                 user: String::new(),
-                text: String::new(),
+                text: "__opening__".into(),
                 priority: cohost::Priority::Idle,
                 gift_name: String::new(),
             };
@@ -769,6 +849,8 @@ impl AdiStudio {
             cohost::set_hud(cohost::HudState {
                 enabled: false,
                 name: self.profile.cohost_name.clone(),
+                color: self.profile.cohost_color.clone(),
+                style: self.profile.cohost_style.clone(),
                 ..Default::default()
             });
             self.cohost_status = self.tr2("Jarvis off.", "Jarvis mati.").into();
@@ -788,14 +870,22 @@ impl AdiStudio {
             self.cohost_reader_last_try = Instant::now();
             self.cohost_start_reader();
         }
+        let mut incoming: Vec<cohost::Event> = Vec::new();
         if let Some(rx) = &self.cohost_reader_rx {
             while let Ok(ev) = rx.try_recv() {
-                let banned = self.profile.cohost_banned.clone();
-                if self.cohost_queue.push(ev, &banned) {
-                    self.cohost_last_event = Instant::now();
-                }
+                incoming.push(ev);
             }
         }
+        for ev in incoming {
+            if ev.priority == cohost::Priority::Comment {
+                self.cohost_note_chat(&ev.user.clone(), &ev.text.clone());
+            }
+            let banned = self.profile.cohost_banned.clone();
+            if self.cohost_queue.push(ev, &banned) {
+                self.cohost_last_event = Instant::now();
+            }
+        }
+        self.cohost_sync_hud_meta();
         // Gemini async result (fallback to template on any failure).
         if let Some(rx) = &self.cohost_gemini_rx {
             if let Ok(result) = rx.try_recv() {
@@ -879,8 +969,8 @@ impl AdiStudio {
             .default_pos(egui::pos2(24.0, 64.0))
             .show(ctx, |ui| {
                 ui.label(self.tr2(
-                    "Free, no API key needed. One button: Jarvis replies to viewers by name, thanks gifts, greets new viewers, and talks when quiet. Voice goes into your LIVE mix; HUD is on your scene.",
-                    "Gratis, tanpa API key. Satu tombol: Jarvis membalas penonton menyebut nama, berterima kasih gift, menyapa penonton baru, dan ngobrol saat sepi. Suara masuk mix LIVE; HUD terpasang di scene.",
+                    "Free, no API key needed. The AI is the show: full-screen wireframe head, it greets viewers, answers comments/gifts and talks when quiet by itself - you stay behind the screen. Voice goes into your LIVE mix.",
+                    "Gratis, tanpa API key. AI yang jadi tontonan: kepala wireframe full-screen, dia menyapa, membalas komentar/gift dan ngobrol saat sepi sendiri - kamu di balik layar saja. Suara masuk mix LIVE.",
                 ));
                 ui.add_space(6.0);
                 let on = self.profile.cohost_enabled;
@@ -908,6 +998,41 @@ impl AdiStudio {
                     ui.checkbox(&mut self.profile.cohost_muted, lbl_mute);
                     let lbl_appr = self.tr2("Approve first", "Setujui dulu");
                     ui.checkbox(&mut self.profile.cohost_approve, lbl_appr);
+                });
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Display", "Tampilan"));
+                    let head = self.profile.cohost_style != "ring";
+                    if ui
+                        .selectable_label(head, self.tr2("Wireframe head (full-screen host)", "Kepala wireframe (host full-screen)"))
+                        .clicked()
+                        && !head
+                    {
+                        self.profile.cohost_style = "head".into();
+                        self.cohost_ensure_hud();
+                    }
+                    if ui
+                        .selectable_label(!head, self.tr2("Small ring", "Ring kecil"))
+                        .clicked()
+                        && head
+                    {
+                        self.profile.cohost_style = "ring".into();
+                        self.cohost_ensure_hud();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(self.tr2("Head colour", "Warna kepala"));
+                    for (key, en, id) in [
+                        ("orange", "Orange", "Oranye"),
+                        ("blue", "Blue", "Biru"),
+                        ("green", "Green", "Hijau"),
+                        ("purple", "Purple", "Ungu"),
+                    ] {
+                        let active = self.profile.cohost_color == key;
+                        if ui.selectable_label(active, self.tr2(en, id)).clicked() && !active {
+                            self.profile.cohost_color = key.into();
+                            self.cohost_sync_hud_meta();
+                        }
+                    }
                 });
                 ui.horizontal(|ui| {
                     if ui
@@ -964,7 +1089,9 @@ impl AdiStudio {
                     "1. Coba tes manual di bawah - Jarvis harus bersuara dan caption HUD berubah.",
                 ));
                 ui.horizontal(|ui| {
-                    ui.label(if has_capture {
+                    ui.label(if self.profile.cohost_style != "ring" {
+                        self.tr2("2. AI stage is full-screen; capture source optional.", "2. Panggung AI full-screen; source capture opsional.")
+                    } else if has_capture {
                         self.tr2("2. Capture/game source: added.", "2. Source capture/game: sudah ada.")
                     } else {
                         self.tr2(
@@ -992,8 +1119,8 @@ impl AdiStudio {
                     }
                 });
                 ui.label(self.tr2(
-                    "4. Press Start Streaming (red button, bottom right). Jarvis then reads comments from your LIVE page.",
-                    "4. Tekan Start Streaming (tombol merah kanan bawah). Jarvis lalu membaca komentar dari halaman LIVE kamu.",
+                    "4. Press Start Streaming (red button, bottom right). Jarvis runs the show alone from there; this panel is only mute/stop.",
+                    "4. Tekan Start Streaming (tombol merah kanan bawah). Jarvis jalan sendiri dari situ; panel ini cuma buat mute/stop.",
                 ));
                 let reader_stage = self.cohost_reader_status.lock().unwrap().clone();
                 if !reader_stage.is_empty() {
@@ -1056,6 +1183,7 @@ impl AdiStudio {
                         priority: cohost::Priority::Comment,
                         gift_name: String::new(),
                     };
+                    self.cohost_note_chat(&ev.user.clone(), &ev.text.clone());
                     let banned = self.profile.cohost_banned.clone();
                     match self.cohost_queue.push_manual(ev, &banned) {
                         Ok(()) => {
@@ -8618,6 +8746,66 @@ fn apply_theme(ctx: &egui::Context) {
 
 /// Headless integration modes used by the audit tests (same engine as UI).
 fn cli_modes(args: &[String]) -> Option<i32> {
+    if let Some(pos) = args.iter().position(|a| a == "--render-cohost") {
+        // Render the full-screen wireframe host stage to a PNG
+        // (portrait 720x1280) for visual proof without a window.
+        let path = args.get(pos + 1).cloned().unwrap_or_else(|| "cohost.png".into());
+        let color = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--color="))
+            .unwrap_or("orange")
+            .to_string();
+        cohost::set_hud(cohost::HudState {
+            enabled: true,
+            name: "Jarvis".into(),
+            caption: "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into(),
+            viewer: "Rina".into(),
+            question_user: "Rina".into(),
+            question_text: "halo bang, lagi main apa?".into(),
+            color,
+            style: "head".into(),
+            speaking_until: Some(Instant::now() + Duration::from_secs(30)),
+            speak_started: Some(Instant::now()),
+            speak_dur: Duration::from_secs(30),
+            recent_chat: vec![
+                ("Budi".into(), "semangat livenya".into()),
+                ("Sari".into(), "baru gabung nih".into()),
+                ("Rina".into(), "halo bang, lagi main apa?".into()),
+            ],
+            reader_live: true,
+            ..Default::default()
+        });
+        let mut scene = model::Scene { name: "host".into(), sources: vec![] };
+        let mut src = Source::new(1, SourceKind::AiCohost, 1);
+        src.x = 0.0;
+        src.y = 0.0;
+        src.w = 1.0;
+        src.h = 1.0;
+        scene.sources.push(src);
+        let mut images = compose::ImageCache::new();
+        let n = 60;
+        let t0 = Instant::now();
+        let mut frame = compose::render_scene(&scene, 720, 1280, &std::collections::HashMap::new(), &mut images, 6);
+        for _ in 1..n {
+            frame = compose::render_scene(&scene, 720, 1280, &std::collections::HashMap::new(), &mut images, 6);
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "bench cohost head 720x1280: {n} frames in {secs:.2}s = {:.1} fps compose, {:.2} ms/frame",
+            n as f64 / secs.max(0.001),
+            secs * 1000.0 / n as f64
+        );
+        match image::save_buffer(&path, &frame.rgba, 720, 1280, image::ColorType::Rgba8) {
+            Ok(()) => {
+                println!("wrote {path}");
+                return Some(0);
+            }
+            Err(e) => {
+                eprintln!("render-cohost failed: {e}");
+                return Some(1);
+            }
+        }
+    }
     if args.iter().any(|a| a == "--bench-preview") {
         // Honest preview-path measurement: compose one full-screen
         // 1280x720 capture source into the 640x360 preview and into
@@ -9113,7 +9301,24 @@ fn main() -> eframe::Result {
             let mut app = AdiStudio::new(demo);
             app.show_signin = demo_signin;
             app.show_cohost = demo_cohost;
-            if demo_cohost { app.cohost_set_enabled(true); }
+            if demo_cohost {
+                // Portrait full-screen host stage with a sample
+                // question/caption/chat so screenshots prove layout.
+                app.profile.orientation = Orientation::Portrait;
+                app.cohost_note_chat("Rina", "halo bang, lagi main apa?");
+                app.cohost_note_chat("Budi", "semangat livenya");
+                app.cohost_set_enabled(true);
+                let ev = cohost::Event {
+                    user: "Rina".into(),
+                    text: "halo bang, lagi main apa?".into(),
+                    priority: cohost::Priority::Comment,
+                    gift_name: String::new(),
+                };
+                app.cohost_speak(
+                    &ev,
+                    "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into(),
+                );
+            }
             app.show_extension_hub = demo_hub;
             app.show_camera_devices = demo_camera;
             if demo_phone {

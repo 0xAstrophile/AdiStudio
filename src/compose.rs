@@ -689,9 +689,754 @@ fn render_sources(
 }
 
 
-/// AI Co-host HUD: code-drawn flat hologram ring face, mouth/level
-/// follows speech, caption + viewer, honest AI badge, gift burst.
+// ---- AI Co-host full-screen wireframe head (clean-room) ----
+// Procedural low-poly face mesh drawn by our own CPU rasterizer:
+// shaded triangles + wireframe lines, realistic-ish eyes with gaze
+// and blink, lip-sync mouth from speech level, gentle head sway.
+// No model/asset from any reference product is used.
+
+fn put_px(dst: &mut Frame, x: i32, y: i32, c: [u8; 4]) {
+    if x >= 0 && y >= 0 && x < dst.width as i32 && y < dst.height as i32 {
+        let di = ((y as u32 * dst.width + x as u32) * 4) as usize;
+        let a = c[3] as u32;
+        if a >= 255 {
+            dst.rgba[di..di + 3].copy_from_slice(&c[..3]);
+        } else if a > 0 {
+            for i in 0..3 {
+                dst.rgba[di + i] =
+                    ((c[i] as u32 * a + dst.rgba[di + i] as u32 * (255 - a)) / 255) as u8;
+            }
+        }
+        dst.rgba[di + 3] = 255;
+    }
+}
+
+fn fill_rect_px(dst: &mut Frame, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
+    for y in y0.max(0)..y1.min(dst.height as i32) {
+        for x in x0.max(0)..x1.min(dst.width as i32) {
+            put_px(dst, x, y, c);
+        }
+    }
+}
+
+fn fill_rounded_rect(dst: &mut Frame, rect: (f32, f32, f32, f32), r: f32, c: [u8; 4]) {
+    let (dx, dy, dw, dh) = rect;
+    let r = r.min(dw / 2.0).min(dh / 2.0);
+    for yy in dy as i32..(dy + dh) as i32 {
+        for xx in dx as i32..(dx + dw) as i32 {
+            let lx = xx as f32 + 0.5 - dx;
+            let ly = yy as f32 + 0.5 - dy;
+            let cx = lx.clamp(r, dw - r);
+            let cy = ly.clamp(r, dh - r);
+            if (lx - cx).powi(2) + (ly - cy).powi(2) <= r * r {
+                put_px(dst, xx, yy, c);
+            }
+        }
+    }
+}
+
+fn fill_ellipse(dst: &mut Frame, cx: f32, cy: f32, rx: f32, ry: f32, c: [u8; 4]) {
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    for yy in (cy - ry) as i32..=(cy + ry) as i32 {
+        for xx in (cx - rx) as i32..=(cx + rx) as i32 {
+            let q = ((xx as f32 + 0.5 - cx) / rx).powi(2)
+                + ((yy as f32 + 0.5 - cy) / ry).powi(2);
+            if q <= 1.0 {
+                put_px(dst, xx, yy, c);
+            }
+        }
+    }
+}
+
+fn draw_line(dst: &mut Frame, a: (f32, f32), b: (f32, f32), c: [u8; 4], thick: i32) {
+    let steps = ((b.0 - a.0).abs().max((b.1 - a.1).abs()) as i32).max(1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = (a.0 + (b.0 - a.0) * t) as i32;
+        let y = (a.1 + (b.1 - a.1) * t) as i32;
+        for oy in 0..thick.max(1) {
+            for ox in 0..thick.max(1) {
+                put_px(dst, x + ox, y + oy, c);
+            }
+        }
+    }
+}
+
+/// Scanline triangle fill (fast enough for ~2k small mesh tris).
+fn fill_tri(dst: &mut Frame, mut p: [(f32, f32); 3], c: [u8; 4]) {
+    p.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (x0, y0) = p[0];
+    let (x1, y1) = p[1];
+    let (x2, y2) = p[2];
+    if y2 - y0 < 0.5 {
+        return;
+    }
+    let edge = |ya: f32, yb: f32, xa: f32, xb: f32, y: f32| -> f32 {
+        if (yb - ya).abs() < 0.001 {
+            xa
+        } else {
+            xa + (xb - xa) * (y - ya) / (yb - ya)
+        }
+    };
+    for yy in y0.ceil() as i32..=(y2.floor() as i32) {
+        let y = yy as f32 + 0.5;
+        if y < y0 || y > y2 {
+            continue;
+        }
+        let xa = edge(y0, y2, x0, x2, y);
+        let xb = if y < y1 {
+            edge(y0, y1, x0, x1, y)
+        } else {
+            edge(y1, y2, x1, x2, y)
+        };
+        let (lo, hi) = if xa < xb { (xa, xb) } else { (xb, xa) };
+        for xx in lo.ceil() as i32..=(hi.floor() as i32) {
+            put_px(dst, xx, yy, c);
+        }
+    }
+}
+
+fn text_width_px(px: f32, text: &str) -> f32 {
+    let Some(font) = font() else { return 0.0 };
+    use ab_glyph::{Font, PxScale, ScaleFont};
+    let scaled = font.as_scaled(PxScale::from(px));
+    let mut width = 0.0f32;
+    let mut prev: Option<ab_glyph::GlyphId> = None;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            width += scaled.kern(p, gid);
+        }
+        width += scaled.h_advance(gid);
+        prev = Some(gid);
+    }
+    width
+}
+
+/// Left-aligned bold text at an exact pixel size; returns width.
+fn draw_text_px(
+    dst: &mut Frame,
+    text: &str,
+    x: f32,
+    baseline: f32,
+    px: f32,
+    color: [u8; 3],
+    opacity: f32,
+) -> f32 {
+    let Some(font) = font() else { return 0.0 };
+    use ab_glyph::{Font, Glyph, PxScale, ScaleFont};
+    let scale = PxScale::from(px);
+    let scaled = font.as_scaled(scale);
+    let mut caret = x;
+    let mut prev: Option<ab_glyph::GlyphId> = None;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            caret += scaled.kern(p, gid);
+        }
+        let glyph: Glyph =
+            gid.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, coverage| {
+                let gx = bounds.min.x as i32 + gx as i32;
+                let gy = bounds.min.y as i32 + gy as i32;
+                let a = (coverage * opacity * 255.0) as u8;
+                put_px(dst, gx, gy, [color[0], color[1], color[2], a]);
+            });
+        }
+        caret += scaled.h_advance(gid);
+        prev = Some(gid);
+    }
+    caret - x
+}
+
+fn draw_text_center_px(
+    dst: &mut Frame,
+    text: &str,
+    cx: f32,
+    baseline: f32,
+    px: f32,
+    color: [u8; 3],
+    opacity: f32,
+) {
+    let w = text_width_px(px, text);
+    // Soft shadow first, like burned-in LIVE captions.
+    draw_text_px(dst, text, cx - w / 2.0 + 2.0, baseline + 2.0, px, [0, 0, 0], opacity * 0.55);
+    draw_text_px(dst, text, cx - w / 2.0, baseline, px, color, opacity);
+}
+
+fn wrap_px(text: &str, px: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let trial = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if text_width_px(px, &trial) > max_w && !cur.is_empty() {
+            lines.push(cur);
+            cur = word.to_string();
+            if lines.len() >= max_lines {
+                break;
+            }
+        } else {
+            cur = trial;
+        }
+    }
+    if lines.len() < max_lines && !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn shade(base: [u8; 3], k: f32, alpha: u8) -> [u8; 4] {
+    [
+        (base[0] as f32 * k).clamp(0.0, 255.0) as u8,
+        (base[1] as f32 * k).clamp(0.0, 255.0) as u8,
+        (base[2] as f32 * k).clamp(0.0, 255.0) as u8,
+        alpha,
+    ]
+}
+fn lighten(base: [u8; 3], amt: f32, alpha: u8) -> [u8; 4] {
+    let mix = |c: u8| (c as f32 + (255.0 - c as f32) * amt).clamp(0.0, 255.0) as u8;
+    [mix(base[0]), mix(base[1]), mix(base[2]), alpha]
+}
+
+/// Head half-width profile over v (-1 crown .. 1 chin): wide
+/// forehead/cheeks, narrower jaw, rounded chin. Our own control
+/// points, smoothstep-interpolated.
+fn head_profile(v: f32) -> f32 {
+    const PTS: &[(f32, f32)] = &[
+        (-1.0, 0.10),
+        (-0.94, 0.48),
+        (-0.82, 0.76),
+        (-0.55, 0.94),
+        (-0.15, 1.0),
+        (0.25, 0.95),
+        (0.55, 0.78),
+        (0.82, 0.52),
+        (0.96, 0.30),
+        (1.0, 0.20),
+    ];
+    for w in PTS.windows(2) {
+        let (v0, f0) = w[0];
+        let (v1, f1) = w[1];
+        if v >= v0 && v <= v1 {
+            let t = (v - v0) / (v1 - v0);
+            let s = t * t * (3.0 - 2.0 * t);
+            return f0 + (f1 - f0) * s;
+        }
+    }
+    0.16
+}
+
+/// Face surface depth: ellipsoid + nose/brow/lip bumps.
+fn face_z(u: f32, v: f32) -> f32 {
+    let ell = (1.0 - u * u * 0.94 - ((v + 0.04) / 1.08).powi(2) * 0.52).max(0.0).sqrt();
+    let bump = |cu: f32, cv: f32, su: f32, sv: f32, amp: f32| {
+        amp * (-(((u - cu) / su).powi(2) + ((v - cv) / sv).powi(2))).exp()
+    };
+    ell + bump(0.0, 0.16, 0.15, 0.30, 0.34) // nose bridge+tip
+        + bump(0.0, -0.30, 0.55, 0.16, 0.06) // brow
+        + bump(-0.45, 0.12, 0.28, 0.30, 0.08) // cheeks
+        + bump(0.45, 0.12, 0.28, 0.30, 0.08)
+        + bump(0.0, 0.52, 0.30, 0.13, 0.10) // lips
+        + bump(0.0, 0.86, 0.34, 0.18, 0.08) // chin
+}
+
+fn draw_wireframe_head(
+    dst: &mut Frame,
+    cx: f32,
+    cy: f32,
+    hw: f32,
+    hh: f32,
+    base: [u8; 3],
+    level: f32,
+    t_ms: f32,
+    opacity: f32,
+) {
+    let yaw = (t_ms / 2600.0).sin() * 0.05; // gentle sway
+    let pitch = (t_ms / 3400.0).cos() * 0.02;
+    let bob = (t_ms / 1100.0).sin() * hh * 0.006;
+    let cy = cy + bob;
+    // Ears first (behind the face mesh).
+    for sgn in [-1.0f32, 1.0] {
+        let ex = cx + sgn * hw * 0.99;
+        let ey = cy + hh * 0.02;
+        fill_ellipse(dst, ex, ey, hw * 0.11, hh * 0.115, shade(base, 0.55, 235));
+        for ring in 0..3 {
+            let k = 1.0 - ring as f32 * 0.28;
+            let steps = 28;
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..=steps {
+                let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+                let p = (
+                    ex + hw * 0.11 * k * a.cos(),
+                    ey + hh * 0.115 * k * a.sin(),
+                );
+                if let Some(pr) = prev {
+                    draw_line(dst, pr, p, shade(base, 0.75, 200), 2);
+                }
+                prev = Some(p);
+            }
+        }
+    }
+    // Mesh grid.
+    let cols = 30usize;
+    let rows = 38usize;
+    let mut verts: Vec<(f32, f32, f32)> = Vec::with_capacity((cols + 1) * (rows + 1));
+    for r in 0..=rows {
+        let v = -1.0 + 2.0 * r as f32 / rows as f32;
+        let prof = head_profile(v);
+        for c in 0..=cols {
+            let u = -1.0 + 2.0 * c as f32 / cols as f32;
+            let z = face_z(u * prof, v);
+            let x = cx + u * hw * prof + yaw * hw * z;
+            let y = cy + v * hh / 2.0 + pitch * hh * z;
+            verts.push((x, y, z));
+        }
+    }
+    let at = |r: usize, c: usize| verts[r * (cols + 1) + c];
+    // Shaded triangles.
+    for r in 0..rows {
+        for c in 0..cols {
+            let (a, b, d, e) = (at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1));
+            for tri in [[a, b, d], [b, e, d]] {
+                let z = (tri[0].2 + tri[1].2 + tri[2].2) / 3.0;
+                let u_mid = ((c as f32 + 0.5) / cols as f32) * 2.0 - 1.0;
+                let rim_t = ((u_mid.abs() - 0.72) / 0.28).clamp(0.0, 1.0);
+                let rim = rim_t * rim_t * 0.45;
+                let k = 0.34 + 0.72 * z + rim;
+                fill_tri(
+                    dst,
+                    [(tri[0].0, tri[0].1), (tri[1].0, tri[1].1), (tri[2].0, tri[2].1)],
+                    shade(base, k, (222.0 * opacity) as u8),
+                );
+            }
+        }
+    }
+    // Wireframe lines over the shading (the signature look).
+    let wire = lighten(base, 0.70, (205.0 * opacity) as u8);
+    let wire_diag = lighten(base, 0.50, (95.0 * opacity) as u8);
+    for r in 0..=rows {
+        for c in 0..cols {
+            let a = at(r, c);
+            let b = at(r, c + 1);
+            draw_line(dst, (a.0, a.1), (b.0, b.1), wire, 1);
+        }
+    }
+    for c in 0..=cols {
+        for r in 0..rows {
+            let a = at(r, c);
+            let b = at(r + 1, c);
+            draw_line(dst, (a.0, a.1), (b.0, b.1), wire, 1);
+            if c < cols {
+                let d = at(r + 1, c + 1);
+                draw_line(dst, (a.0, a.1), (d.0, d.1), wire_diag, 1);
+                let e = at(r, c + 1);
+                draw_line(dst, (e.0, e.1), (b.0, b.1), wire_diag, 1);
+            }
+        }
+    }
+    // Bright silhouette.
+    for sgn_c in [0usize, cols] {
+        for r in 0..rows {
+            let a = at(r, sgn_c);
+            let b = at(r + 1, sgn_c);
+            draw_line(dst, (a.0, a.1), (b.0, b.1), lighten(base, 0.55, 255), 2);
+        }
+    }
+    let face_x = |u: f32| cx + u * hw + yaw * hw * 0.9;
+    let face_y = |v: f32| cy + v * hh / 2.0 + pitch * hh * 0.9;
+    // Brows.
+    for sgn in [-1.0f32, 1.0] {
+        let bx = face_x(sgn * 0.40);
+        let by = face_y(-0.34);
+        let steps = 16;
+        let mut prev: Option<(f32, f32)> = None;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let p = (
+                bx + (t - 0.5) * hw * 0.42,
+                by - (t * std::f32::consts::PI).sin() * hh * 0.018,
+            );
+            if let Some(pr) = prev {
+                draw_line(dst, pr, p, shade(base, 0.45, 255), 3);
+            }
+            prev = Some(p);
+        }
+    }
+    // Eyes: white almond, iris, pupil, highlight; gaze wanders,
+    // lids blink shut briefly every ~4 s.
+    let speaking = level > 0.02;
+    let blinking = (t_ms % 4300.0) < 150.0;
+    let gaze_x = (t_ms / 1900.0).sin() * 0.35;
+    let gaze_y = (t_ms / 2700.0).cos() * 0.18;
+    for sgn in [-1.0f32, 1.0] {
+        let ex = face_x(sgn * 0.40);
+        let ey = face_y(-0.17);
+        let ew = hw * 0.17;
+        let eh = hh * 0.030 * if blinking { 0.12 } else { 1.0 };
+        fill_ellipse(dst, ex, ey, ew, eh.max(1.5), [245, 248, 250, 255]);
+        if !blinking {
+            let ix = ex + gaze_x * ew * 0.55;
+            let iy = ey + gaze_y * eh;
+            fill_ellipse(dst, ix, iy, ew * 0.34, eh * 0.92, shade(base, 0.55, 255));
+            fill_ellipse(dst, ix, iy, ew * 0.17, eh * 0.55, [12, 12, 16, 255]);
+            fill_ellipse(
+                dst,
+                ix + ew * 0.10,
+                iy - eh * 0.30,
+                (ew * 0.07).max(1.2),
+                (eh * 0.22).max(1.0),
+                [255, 255, 255, 255],
+            );
+        }
+        // Upper lid line.
+        let steps = 18;
+        let mut prev: Option<(f32, f32)> = None;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let p = (
+                ex + (t - 0.5) * 2.0 * ew,
+                ey - (t * std::f32::consts::PI).sin() * eh * 1.15,
+            );
+            if let Some(pr) = prev {
+                draw_line(dst, pr, p, shade(base, 0.5, 255), 2);
+            }
+            prev = Some(p);
+        }
+    }
+    // Nose bridge shading lines + tip highlight.
+    for sgn in [-1.0f32, 1.0] {
+        draw_line(
+            dst,
+            (face_x(sgn * 0.07), face_y(-0.02)),
+            (face_x(sgn * 0.13), face_y(0.24)),
+            shade(base, 0.42, 130),
+            2,
+        );
+        draw_line(
+            dst,
+            (face_x(sgn * 0.13), face_y(0.24)),
+            (face_x(sgn * 0.17), face_y(0.31)),
+            shade(base, 0.42, 130),
+            2,
+        );
+    }
+    fill_ellipse(dst, face_x(0.0), face_y(0.22), hw * 0.07, hh * 0.016, lighten(base, 0.35, 160));
+    // Nostrils.
+    for sgn in [-1.0f32, 1.0] {
+        fill_ellipse(
+            dst,
+            face_x(sgn * 0.10),
+            face_y(0.30),
+            hw * 0.035,
+            hh * 0.010,
+            shade(base, 0.35, 255),
+        );
+    }
+    // Mouth: lip-sync opening from speech level, teeth when open,
+    // gentle closed smile while idle.
+    let mx = face_x(0.0);
+    let my = face_y(0.52);
+    let mw = hw * 0.27;
+    let open = if speaking { 0.25 + level * 0.75 } else { 0.0 };
+    let mh = hh * 0.010 + open * hh * 0.034;
+    if open > 0.05 {
+        fill_ellipse(dst, mx, my, mw * 0.92, mh, [46, 10, 12, 255]);
+        // Upper teeth strip.
+        let teeth_h = (mh * 0.50).max(2.0);
+        fill_rounded_rect(
+            dst,
+            (mx - mw * 0.45, my - mh, mw * 0.90, teeth_h),
+            teeth_h * 0.4,
+            [250, 250, 246, 255],
+        );
+        // Tongue hint at the bottom of the cavity.
+        fill_ellipse(dst, mx, my + mh * 0.55, mw * 0.45, mh * 0.42, [150, 52, 58, 255]);
+    }
+    // Lip outline arcs (upper + lower), lighter than the mesh.
+    let lip = lighten(base, 0.30, 255);
+    for (sign, depth) in [(-1.0f32, 0.55f32), (1.0, 1.0)] {
+        let steps = 24;
+        let mut prev: Option<(f32, f32)> = None;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let curve = (t * std::f32::consts::PI).sin();
+            let p = (
+                mx + (t - 0.5) * 2.0 * mw,
+                my + sign * (mh * depth * curve)
+                    - if sign < 0.0 { curve * hh * 0.006 } else { 0.0 },
+            );
+            if let Some(pr) = prev {
+                draw_line(dst, pr, p, lip, 3);
+            }
+            prev = Some(p);
+        }
+    }
+}
+
+/// Small code-drawn rose (gift prompt icon).
+fn draw_rose(dst: &mut Frame, cx: f32, cy: f32, r: f32) {
+    // Stem + leaf.
+    draw_line(dst, (cx, cy + r * 0.4), (cx - r * 0.15, cy + r * 1.25), [52, 199, 123, 255], 3);
+    fill_ellipse(dst, cx + r * 0.42, cy + r * 0.95, r * 0.42, r * 0.20, [52, 199, 123, 255]);
+    // Petals: concentric offset circles, deep red to bright.
+    for (k, col) in [
+        (1.0f32, [190, 24, 55, 255]),
+        (0.74, [225, 29, 72, 255]),
+        (0.50, [244, 63, 94, 255]),
+        (0.30, [251, 113, 133, 255]),
+    ] {
+        fill_ellipse(dst, cx, cy, r * k, r * 0.88 * k, col);
+    }
+    fill_ellipse(dst, cx, cy, r * 0.14, r * 0.12, [255, 205, 210, 255]);
+}
+
+/// Small code-drawn donut (gift prompt icon).
+fn draw_donut(dst: &mut Frame, cx: f32, cy: f32, r: f32) {
+    fill_ellipse(dst, cx, cy, r, r * 0.92, [222, 164, 96, 255]); // dough
+    fill_ellipse(dst, cx, cy - r * 0.08, r * 0.88, r * 0.78, [244, 114, 182, 255]); // frosting
+    fill_ellipse(dst, cx, cy, r * 0.34, r * 0.30, [8, 9, 14, 255]); // hole
+    // Sprinkles.
+    let cols = [[255, 255, 255, 255], [96, 220, 255, 255], [255, 230, 90, 255]];
+    for i in 0..14 {
+        let a = i as f32 * 2.39996; // golden angle scatter
+        let rr = r * (0.48 + 0.34 * ((i * 37 % 10) as f32 / 10.0));
+        let x = cx + rr * a.cos();
+        let y = cy - r * 0.08 + rr * 0.82 * a.sin();
+        draw_line(dst, (x, y), (x + r * 0.16, y + r * 0.05), cols[i % 3], 2);
+    }
+}
+
+fn avatar_color(user: &str) -> [u8; 3] {
+    const PALETTE: &[[u8; 3]] = &[
+        [167, 139, 250],
+        [96, 165, 250],
+        [52, 211, 153],
+        [251, 191, 36],
+        [244, 114, 182],
+        [45, 212, 191],
+    ];
+    let h = user.bytes().fold(0usize, |a, b| a.wrapping_add(b as usize * 31));
+    PALETTE[h % PALETTE.len()]
+}
+
+fn draw_avatar(dst: &mut Frame, cx: f32, cy: f32, r: f32, user: &str) {
+    let col = avatar_color(user);
+    fill_ellipse(dst, cx, cy, r, r, [col[0], col[1], col[2], 255]);
+    let initial = user
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('?')
+        .to_ascii_uppercase()
+        .to_string();
+    draw_text_center_px(dst, &initial, cx, cy + r * 0.38, r * 1.05, [20, 20, 28], 1.0);
+}
+
+/// Full-screen AI host display: black portrait stage, question/gift
+/// card on top, giant wireframe head, karaoke caption, recent chat
+/// bottom-left, real gift prompts on the right while the comment
+/// reader is connected.
+fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    let hud = crate::cohost::hud();
+    let (dx, dy, dw, dh) = rect;
+    if dw < 80.0 || dh < 80.0 {
+        return;
+    }
+    let opacity = src.opacity.clamp(0.0, 1.0);
+    // Black stage.
+    fill_rect_px(
+        dst,
+        dx as i32,
+        dy as i32,
+        (dx + dw) as i32,
+        (dy + dh) as i32,
+        [4, 5, 8, (255.0 * opacity) as u8],
+    );
+    let base = crate::cohost::head_color(&hud.color);
+    let t_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f32)
+        .unwrap_or(0.0);
+    // Question / gift card.
+    if !hud.question_text.is_empty() {
+        let card_h = dh * 0.105;
+        let card = (dx + dw * 0.04, dy + dh * 0.025, dw * 0.92, card_h);
+        fill_rounded_rect(dst, card, card_h * 0.22, [22, 24, 31, 242]);
+        let ar = card_h * 0.34;
+        draw_avatar(
+            dst,
+            card.0 + card_h * 0.52,
+            card.1 + card_h / 2.0,
+            ar,
+            &hud.question_user,
+        );
+        let tx = card.0 + card_h * 1.05;
+        let name_px = (dh * 0.020).clamp(11.0, 26.0);
+        draw_text_px(
+            dst,
+            &hud.question_user,
+            tx,
+            card.1 + card_h * 0.36,
+            name_px,
+            [168, 175, 188],
+            opacity,
+        );
+        let q_px = (dh * 0.031).clamp(15.0, 42.0);
+        let lines = wrap_px(&hud.question_text, q_px, card.2 - card_h * 1.25, 2);
+        for (i, line) in lines.iter().enumerate() {
+            draw_text_px(
+                dst,
+                line,
+                tx,
+                card.1 + card_h * (0.72 + i as f32 * 0.34),
+                q_px,
+                [255, 255, 255],
+                opacity,
+            );
+        }
+        if !hud.gift_name.is_empty() {
+            // Gold gift badge on the card's right edge.
+            let gx = card.0 + card.2 - card_h * 0.52;
+            let gy = card.1 + card_h / 2.0;
+            fill_ellipse(dst, gx, gy, ar * 0.92, ar * 0.92, [255, 196, 64, 255]);
+            draw_rose(dst, gx, gy - ar * 0.18, ar * 0.52);
+        }
+    }
+    // Giant wireframe head, centre stage.
+    let head_h = dh * 0.50;
+    let head_w = (dw * 0.335).min(head_h * 0.42);
+    if hud.gift_active() {
+        // Gold burst halo behind the head on gift.
+        for ring in 0..2 {
+            let rr = head_w * (1.25 + ring as f32 * 0.16);
+            let steps = 72;
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..=steps {
+                let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+                let p = (
+                    dx + dw / 2.0 + rr * a.cos(),
+                    dy + dh * 0.44 + rr * 1.35 * a.sin(),
+                );
+                if let Some(pr) = prev {
+                    draw_line(dst, pr, p, [255, 196, 64, 170 - ring * 60], 3);
+                }
+                prev = Some(p);
+            }
+        }
+    }
+    draw_wireframe_head(
+        dst,
+        dx + dw / 2.0,
+        dy + dh * 0.44,
+        head_w,
+        head_h,
+        base,
+        hud.level(),
+        t_ms,
+        opacity,
+    );
+    // Karaoke caption: big bold chunks following the voice. While
+    // idle after speaking, keep the last chunk briefly, then clear.
+    if !hud.caption.is_empty() {
+        let progress = hud.speak_progress();
+        let show = hud.speaking() || progress < 1.0;
+        if show {
+            let chunk = crate::cohost::karaoke_chunk(&hud.caption, progress);
+            if !chunk.is_empty() {
+                let px = (dw * 0.082).clamp(20.0, 84.0);
+                draw_text_center_px(
+                    dst,
+                    &chunk,
+                    dx + dw / 2.0,
+                    dy + dh * 0.795,
+                    px,
+                    [255, 255, 255],
+                    opacity,
+                );
+            }
+        }
+    }
+    // Recent real chat, bottom-left.
+    let chat: Vec<&(String, String)> = hud.recent_chat.iter().rev().take(4).collect();
+    let row_h = dh * 0.034;
+    let chat_px = (dh * 0.019).clamp(11.0, 24.0);
+    for (i, (user, text)) in chat.iter().rev().enumerate() {
+        let y = dy + dh * 0.845 + i as f32 * row_h;
+        if y + row_h > dy + dh * 0.995 {
+            break;
+        }
+        draw_avatar(dst, dx + dw * 0.045, y + row_h * 0.42, row_h * 0.36, user);
+        let name_w = draw_text_px(
+            dst,
+            user,
+            dx + dw * 0.085,
+            y + row_h * 0.62,
+            chat_px * 0.92,
+            [150, 158, 172],
+            opacity,
+        );
+        let mut msg = text.clone();
+        while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 {
+            msg.pop();
+        }
+        draw_text_px(
+            dst,
+            &msg,
+            dx + dw * 0.085 + name_w + dw * 0.015,
+            y + row_h * 0.62,
+            chat_px,
+            [235, 238, 244],
+            opacity,
+        );
+    }
+    // Gift prompts: only while the reader is really connected.
+    // Rose = gift jumps the queue (answered first); donut = hype
+    // shout-out. Both are real queue/brain actions.
+    if hud.reader_live {
+        let px = (dw * 0.016).clamp(9.0, 17.0);
+        let gx = dx + dw * 0.90;
+        draw_rose(dst, gx, dy + dh * 0.455, dw * 0.038);
+        draw_text_center_px(dst, "ANSWER ME FIRST", gx, dy + dh * 0.525, px, [255, 255, 255], opacity);
+        draw_donut(dst, gx, dy + dh * 0.575, dw * 0.040);
+        draw_text_center_px(dst, "HYPE ME UP", gx, dy + dh * 0.640, px, [255, 255, 255], opacity);
+    }
+    // Honest AI badge, bottom-right.
+    let name = if hud.name.is_empty() { "Jarvis".to_string() } else { hud.name.clone() };
+    let badge = format!("[AI] {name}");
+    let bpx = (dh * 0.017).clamp(10.0, 22.0);
+    let bw = text_width_px(bpx, &badge);
+    draw_text_px(
+        dst,
+        &badge,
+        dx + dw - bw - dw * 0.03,
+        dy + dh * 0.985,
+        bpx,
+        [150, 158, 172],
+        opacity,
+    );
+}
+
+/// AI Co-host display dispatch: full-screen wireframe head host
+/// (default) or the small corner ring overlay.
 fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
+    if crate::cohost::hud().style == "ring" {
+        draw_cohost_ring(dst, src, rect);
+    } else {
+        draw_cohost_head(dst, src, rect);
+    }
+}
+
+/// AI Co-host HUD (ring style): code-drawn flat hologram ring face,
+/// mouth/level follows speech, caption + viewer, honest AI badge,
+/// gift burst.
+fn draw_cohost_ring(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
     let hud = crate::cohost::hud();
     let (dx, dy, dw, dh) = rect;
     if dw < 40.0 || dh < 40.0 { return; }
@@ -1025,6 +1770,54 @@ mod tests {
             assert_eq!(f.rgba.len(), (want.0 * want.1 * 4) as usize);
             assert_eq!(&f.rgba[0..3], &[11, 14, 20], "background at {want:?}");
         }
+    }
+
+    #[test]
+    fn cohost_head_portrait_renders_wireframe() {
+        crate::cohost::set_hud(crate::cohost::HudState {
+            enabled: true,
+            name: "Jarvis".into(),
+            caption: "Halo Rina host lagi jalanin LIVE-nya".into(),
+            viewer: "Rina".into(),
+            question_user: "Rina".into(),
+            question_text: "halo bang, lagi main apa?".into(),
+            color: "orange".into(),
+            style: "head".into(),
+            speaking_until: Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            ),
+            speak_started: Some(std::time::Instant::now()),
+            speak_dur: std::time::Duration::from_secs(5),
+            recent_chat: vec![("Rina".into(), "halo bang".into())],
+            reader_live: true,
+            ..Default::default()
+        });
+        let mut scene = crate::model::Scene {
+            name: "host".into(),
+            sources: vec![],
+        };
+        let mut src = crate::model::Source::new(1, SourceKind::AiCohost, 1);
+        src.x = 0.0;
+        src.y = 0.0;
+        src.w = 1.0;
+        src.h = 1.0;
+        scene.sources.push(src);
+        let mut cache = ImageCache::new();
+        let f = render_scene(&scene, 720, 1280, &HashMap::new(), &mut cache, 6);
+        // Black stage corners, orange wireframe head in the middle.
+        assert!(f.rgba[0] < 20 && f.rgba[1] < 20 && f.rgba[2] < 20);
+        let mut orange = 0usize;
+        let mut bright = 0usize;
+        for px in f.rgba.chunks_exact(4) {
+            if px[0] > 150 && px[1] > 50 && px[1] < 190 && px[2] < 140 {
+                orange += 1;
+            }
+            if px[0] > 200 && px[1] > 200 && px[2] > 200 {
+                bright += 1;
+            }
+        }
+        assert!(orange > 20_000, "wireframe head pixels: {orange}");
+        assert!(bright > 500, "caption/eyes/card text pixels: {bright}");
     }
 
     #[test]

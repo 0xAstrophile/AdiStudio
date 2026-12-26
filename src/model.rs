@@ -740,11 +740,20 @@ pub struct Profile {
     pub cohost_muted: bool,
     #[serde(default = "default_cohost_volume")]
     pub cohost_volume: f32,
+    /// Wireframe head colour: orange (default) / blue / green / purple.
+    #[serde(default = "default_cohost_color")]
+    pub cohost_color: String,
+    /// Host display style: "head" (full-screen wireframe host,
+    /// default) or "ring" (small corner overlay).
+    #[serde(default = "default_cohost_style")]
+    pub cohost_style: String,
 }
 pub fn default_cohost_name() -> String { "Jarvis".into() }
 pub fn default_cohost_persona() -> String { "jarvis".into() }
 pub fn default_cohost_cooldown() -> u32 { 8 }
 pub fn default_cohost_volume() -> f32 { 1.0 }
+pub fn default_cohost_color() -> String { "orange".into() }
+pub fn default_cohost_style() -> String { "head".into() }
 pub fn default_live_feed_filter() -> String { "all".into() }
 pub fn default_live_feed_font_px() -> f32 { 11.5 }
 pub fn default_popout_opacity() -> f32 { 1.0 }
@@ -846,6 +855,8 @@ impl Default for Profile {
             cohost_approve: false,
             cohost_muted: false,
             cohost_volume: 1.0,
+            cohost_color: default_cohost_color(),
+            cohost_style: default_cohost_style(),
         };
         let mut main = Scene {
             name: "Main".into(),
