@@ -655,7 +655,7 @@ fn session_inner(
         }
 
         if let Some(eval) = cfg.live_eval {
-            if last_live_eval.elapsed() >= Duration::from_millis(100) {
+            if last_live_eval.elapsed() >= Duration::from_millis(33) {
                 last_live_eval = Instant::now();
                 let _ = cdp.send(
                     "Runtime.evaluate",

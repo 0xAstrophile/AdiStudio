@@ -1050,10 +1050,22 @@ pub fn open_login_window() -> Result<String, String> {
     let dir = login_profile_dir().ok_or("folder profil login tidak ditemukan")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("profil login tidak bisa dibuat: {e}"))?;
     // Drop a stale DevToolsActivePort (previous window closed)
-    // so polling never chases a dead port; a live window's port
-    // file is left alone and reused.
+    // so polling never chases a dead port.
     if let Some(port) = devtools_port(&dir) {
         if crate::browser::http_get(port, "/json/version").is_err() {
+            let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
+        } else {
+            // A headless comment-reader instance owns this profile:
+            // a visible login launch would be forwarded to it and
+            // never appear. Close it first; the reader reopens
+            // headless by itself after login completes.
+            close_login_window();
+            for _ in 0..20 {
+                if crate::browser::http_get(port, "/json/version").is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
             let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
         }
     }
@@ -1176,24 +1188,25 @@ pub fn session_from_cdp_cookies(result: &serde_json::Value) -> Option<Session> {
 }
 
 
-/// Args for the isolated LIVE-page window: same profile as login
-/// but HIDDEN in the background (Ximena 23:39: the TikTok Edge
-/// window popping up on AdiStudio start is very annoying). It must
-/// never steal focus; only the explicit login window is visible.
-/// Background-throttling is disabled so DOM comment reading keeps
-/// working while minimized/off-screen.
+/// Args for the isolated LIVE-page browser: same profile as login
+/// but truly HEADLESS (Ximena 00:31: the Edge taskbar icon is not
+/// required and must not appear). --headless=new creates no window
+/// and no taskbar button at all; the earlier --start-minimized
+/// window still showed an Edge icon. Only the explicit login
+/// window (login_window_args, no headless flag) is ever visible.
+/// DOM comment reading runs over CDP exactly as before.
 pub fn isolated_window_args(profile_dir: &Path, url: &str) -> Vec<String> {
     let mut args = login_window_args(profile_dir);
     if let Some(last) = args.last_mut() {
-        *last = format!("--app={url}");
+        *last = url.to_string();
     }
     args.extend([
-        "--start-minimized".into(),
-        "--window-position=-32000,-32000".into(),
+        "--headless=new".into(),
         "--window-size=900,700".into(),
         "--disable-background-timer-throttling".into(),
         "--disable-backgrounding-occluded-windows".into(),
         "--disable-renderer-backgrounding".into(),
+        "--mute-audio".into(),
     ]);
     args
 }
@@ -1304,13 +1317,13 @@ mod login_window_tests {
         // live window, whose Cookies file is locked no-share.
         assert!(args.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
-        // Isolated LIVE window: hidden background, never in front;
-        // login window stays visible (no minimized flag).
+        // Isolated LIVE browser: truly headless (no window, no
+        // taskbar icon); login window stays visible.
         let hidden = super::isolated_window_args(std::path::Path::new("/tmp/p"), "https://www.tiktok.com/@x/live");
-        assert!(hidden.iter().any(|a| a == "--start-minimized"));
-        assert!(hidden.iter().any(|a| a == "--window-position=-32000,-32000"));
-        assert!(hidden.iter().any(|a| a == "--app=https://www.tiktok.com/@x/live"));
-        assert!(!args.iter().any(|a| a == "--start-minimized"));
+        assert!(hidden.iter().any(|a| a == "--headless=new"));
+        assert!(hidden.iter().any(|a| a == "https://www.tiktok.com/@x/live"));
+        assert!(!hidden.iter().any(|a| a == "--start-minimized"));
+        assert!(!args.iter().any(|a| a.contains("headless")));
     }
 }
 

@@ -746,6 +746,14 @@ impl AdiStudio {
     /// HUD state the compositor reads, preserving caption/speech.
     fn cohost_sync_hud_meta(&self) {
         let mut hud = cohost::hud();
+        // CRITICAL (1.0.32): hud.enabled drives the stage accessories
+        // (HUD rings, collar, gift menu, idle narration strip). It
+        // used to be set only inside cohost_speak, so when the
+        // opening greeting failed (Gemini busy/no key) the real app
+        // showed a bare head with an empty bottom half while the
+        // server render (enabled:true) looked complete. The stage
+        // must be complete whenever AI Co-host is ON, speaking or not.
+        hud.enabled = self.profile.cohost_enabled;
         hud.color = self.profile.cohost_color.clone();
         hud.style = self.profile.cohost_style.clone();
         hud.name = self.profile.cohost_name.clone();

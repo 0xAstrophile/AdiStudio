@@ -3,6 +3,29 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.32
+- Stage proportions re-measured side-by-side against the reference
+  example: head left-of-centre with its own column, gift menu right
+  without overlapping the head (text whole, right-aligned), gift
+  goal below the TikTok header safe area, broken HUD arcs, wide
+  collar, thick tapered waveform, narration strip above the TikTok
+  comment area. Layout is fractional, so it fits any portrait
+  LIVE size.
+- Fixed accessories missing in the real app: hud.enabled was only
+  set when Adi AI spoke, so a failed greeting left a bare head.
+  Stage is now complete whenever AI Co-host is ON, offline too.
+- Narration strip only while a comment is read / answer spoken;
+  no idle text sitting on stage.
+- Comment reader browser is truly headless (no window, no Edge
+  taskbar icon); only the login window you press appears. Head
+  browser was already headless.
+- Mouth syncs to the real TTS audio envelope per 33 ms frame:
+  voice starts -> mouth moves, pauses/stops -> mouth closes.
+  No timer guessing.
+- Event dedupe: chat/gift/like/share/follow/join arriving via
+  both websocket and DOM reader (or initial batch + live) are
+  shown and answered once (kind+user+content within 15-20 s).
+
 ## 1.0.31
 - Removed the recent-chat list from the Adi AI stage entirely,
   matching the reference: a viewer's comment only appears in the

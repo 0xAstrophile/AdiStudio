@@ -1160,6 +1160,11 @@ pub struct LiveEvent {
 
 #[derive(Default)]
 pub struct LiveState {
+    /// Recent event keys for dedupe (kind|user|text) with arrival
+    /// time: the same event can arrive via initial batch + live
+    /// websocket, or two overlapping connections (Ximena 00:39:
+    /// chat/share/join all doubled in the feed).
+    pub recent_keys: Vec<(String, std::time::Instant)>,
     pub events: Vec<LiveEvent>,
     pub next_seq: u64,
     pub viewers: u64,
@@ -1179,8 +1184,24 @@ impl LiveFeed {
     pub fn new() -> Self {
         Self::default()
     }
+    fn is_duplicate(st: &mut LiveState, kind: &str, user: &str, text: &str) -> bool {
+        if matches!(kind, "system" | "like") {
+            return false;
+        }
+        let key = format!("{kind}|{}|{}", user.to_ascii_lowercase(), text.trim().to_ascii_lowercase());
+        let now = std::time::Instant::now();
+        st.recent_keys.retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(15));
+        if st.recent_keys.iter().any(|(k, _)| *k == key) {
+            return true;
+        }
+        st.recent_keys.push((key, now));
+        false
+    }
     pub fn push(&self, kind: &str, user: &str, text: &str) {
         let mut st = self.state.lock().unwrap();
+        if Self::is_duplicate(&mut st, kind, user, text) {
+            return;
+        }
         st.next_seq += 1;
         let seq = st.next_seq;
         st.events.push(LiveEvent {
@@ -1221,6 +1242,9 @@ impl LiveFeed {
     }
     pub fn push_gift(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64) {
         let mut st = self.state.lock().unwrap();
+        if Self::is_duplicate(&mut st, "gift", user, &format!("{gift_id}x{gift_count}")) {
+            return;
+        }
         st.next_seq += 1;
         let seq = st.next_seq;
         st.events.push(LiveEvent {
@@ -4030,5 +4054,26 @@ mod platform_gap_tests {
         assert!(err.contains("not allowed"));
         // signing posture: no signer, own msToken only
         assert!(SIGNING_POSTURE.contains("never sends your session"));
+    }
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+    #[test]
+    fn feed_dedupes_double_events() {
+        let feed = LiveFeed::new();
+        feed.push("chat", "Rina", "halo bang");
+        feed.push("chat", "Rina", "halo bang"); // websocket + initial batch
+        feed.push("share", "Rina", "shared the LIVE");
+        feed.push("share", "Rina", "shared the LIVE");
+        feed.push("join", "Budi", "joined");
+        feed.push("join", "Budi", "joined");
+        feed.push_gift("Rina", 5655, 1, 1);
+        feed.push_gift("Rina", 5655, 1, 1);
+        feed.push_gift("Rina", 5655, 2, 1); // combo grows: distinct
+        feed.push("chat", "Rina", "beda teks");
+        let st = feed.state.lock().unwrap();
+        assert_eq!(st.events.len(), 6, "events: {:?}", st.events.iter().map(|e| &e.kind).collect::<Vec<_>>());
     }
 }

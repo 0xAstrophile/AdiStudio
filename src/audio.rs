@@ -197,6 +197,53 @@ pub fn push_browser_audio(state: &SharedAudio, stereo: &[f32]) {
     st.browser.running = true;
 }
 
+// ---- TTS mouth-sync timeline (1.0.32) ----
+// Per-33ms RMS envelope of the exact WAV being played, stamped at
+// playback start. The Adi AI mouth and SPEAKING label follow this,
+// never a guessed timer: voice starts -> mouth moves, voice stops
+// (or pauses between words) -> mouth closes.
+pub struct TtsTimeline {
+    pub start: std::time::Instant,
+    pub levels: Vec<f32>, // one per 33 ms frame
+}
+static TTS_TIMELINE: Mutex<Option<TtsTimeline>> = Mutex::new(None);
+
+/// RMS envelope per 33 ms frame, smoothed attack/release, mapped
+/// to a 0..1 mouth-open level. Silence maps to exactly 0.
+pub fn tts_envelope(stereo: &[f32]) -> Vec<f32> {
+    let frame = (SAMPLE_RATE as usize / 30) * 2; // 33 ms stereo
+    let mut out = Vec::new();
+    let mut smooth = 0.0f32;
+    for chunk in stereo.chunks(frame.max(2)) {
+        let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
+        let target = ((rms - 0.012) * 4.2).clamp(0.0, 1.0);
+        let coeff = if target > smooth { 0.65 } else { 0.45 };
+        smooth += (target - smooth) * coeff;
+        out.push(if target <= 0.0 && smooth < 0.02 { 0.0 } else { smooth });
+    }
+    out
+}
+
+/// Stamp the envelope of the utterance that is starting to play NOW.
+pub fn begin_tts_playback(stereo: &[f32]) {
+    *TTS_TIMELINE.lock().unwrap() = Some(TtsTimeline {
+        start: std::time::Instant::now(),
+        levels: tts_envelope(stereo),
+    });
+}
+
+/// Actual mouth level from the playing audio; None when no TTS
+/// audio is playing (never started, or finished).
+pub fn tts_level_now() -> Option<f32> {
+    let g = TTS_TIMELINE.lock().unwrap();
+    let tl = g.as_ref()?;
+    let idx = (tl.start.elapsed().as_secs_f32() * 30.0) as usize;
+    tl.levels.get(idx).copied()
+}
+pub fn tts_is_playing() -> bool {
+    tts_level_now().is_some()
+}
+
 pub fn push_tts_audio(state: &SharedAudio, stereo: &[f32]) {
     if stereo.is_empty() {
         return;
@@ -1010,5 +1057,28 @@ mod builtin_pad_tests {
             assert!(peak > 0.1 && peak <= 1.0, "{name} peak {peak}");
         }
         assert!(synth_builtin_pad("nope").is_none());
+    }
+}
+
+#[cfg(test)]
+mod tts_sync_tests {
+    use super::*;
+    #[test]
+    fn mouth_envelope_starts_and_stops_with_voice() {
+        // 0.3 s silence, 0.6 s loud tone, 0.6 s silence (stereo 48k).
+        let mut s = vec![0.0f32; 48_000 * 2 * 3 / 10];
+        for i in 0..48_000 * 6 / 10 {
+            let v = (i as f32 * 0.11).sin() * 0.5;
+            s.push(v); s.push(v);
+        }
+        s.extend(vec![0.0f32; 48_000 * 2 * 6 / 10]);
+        let env = tts_envelope(&s);
+        assert!(env[..6].iter().all(|l| *l == 0.0), "mouth closed before voice: {:?}", &env[..6]);
+        assert!(env[12..24].iter().any(|l| *l > 0.4), "mouth opens with voice");
+        assert!(*env.last().unwrap() == 0.0, "mouth closed after voice stops");
+        // Timeline lookup: playing now, finished after duration.
+        begin_tts_playback(&s);
+        assert!(tts_is_playing());
+        assert!(tts_level_now().is_some());
     }
 }

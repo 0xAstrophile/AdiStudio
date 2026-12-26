@@ -555,7 +555,7 @@ impl Brain {
 /// Priority queue with dedupe + spam filter. Gift first.
 pub struct Queue {
     items: VecDeque<Event>,
-    seen: HashSet<u64>,
+    seen: std::collections::HashMap<u64, Instant>,
     pub dropped: u64,
 }
 impl Default for Queue {
@@ -567,7 +567,7 @@ impl Queue {
     pub fn new() -> Self {
         Self {
             items: VecDeque::new(),
-            seen: HashSet::new(),
+            seen: std::collections::HashMap::new(),
             dropped: 0,
         }
     }
@@ -583,13 +583,28 @@ impl Queue {
                 return false;
             }
         }
-        let key = seed_of(&ev.user.to_ascii_lowercase()) ^ seed_of(&ev.text.to_ascii_lowercase());
-        if ev.priority != Priority::Gift && !self.seen.insert(key) {
-            self.dropped += 1;
-            return false;
+        // Dedupe across the two event paths (websocket + DOM reader,
+        // Ximena 00:39: everything arrived twice). Same kind + user +
+        // text/gift inside 20 s = same event, answer once. Gift is
+        // included (combo count changes make legit repeats distinct).
+        let key = seed_of(&format!(
+            "{:?}|{}|{}|{}|{}",
+            ev.priority,
+            ev.user.to_ascii_lowercase(),
+            ev.text.trim().to_ascii_lowercase(),
+            ev.gift_name.to_ascii_lowercase(),
+            ev.gift_coins
+        ));
+        let now = Instant::now();
+        if let Some(at) = self.seen.get(&key) {
+            if now.duration_since(*at) < Duration::from_secs(20) {
+                self.dropped += 1;
+                return false;
+            }
         }
+        self.seen.insert(key, now);
         if self.seen.len() > 4000 {
-            self.seen.clear();
+            self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(20));
         }
         // Insert keeping priority order (gift front), FIFO within.
         let pos = self
@@ -613,7 +628,14 @@ impl Queue {
         if contains_bad(t, banned) {
             return Err("profanity");
         }
-        let key = seed_of(&ev.user.to_ascii_lowercase()) ^ seed_of(&ev.text.to_ascii_lowercase());
+        let key = seed_of(&format!(
+            "{:?}|{}|{}|{}|{}",
+            ev.priority,
+            ev.user.to_ascii_lowercase(),
+            ev.text.trim().to_ascii_lowercase(),
+            ev.gift_name.to_ascii_lowercase(),
+            ev.gift_coins
+        ));
         self.seen.remove(&key);
         let pos = self
             .items
@@ -728,6 +750,11 @@ pub fn hud() -> HudState {
 }
 impl HudState {
     pub fn speaking(&self) -> bool {
+        // Actual TTS playback wins: once audio is playing, the
+        // label follows it and stops when it stops.
+        if crate::audio::tts_is_playing() {
+            return true;
+        }
         self.speaking_until.map(|t| t > Instant::now()).unwrap_or(false)
     }
     pub fn gift_active(&self) -> bool {
@@ -747,11 +774,10 @@ impl HudState {
     /// closures between syllables and a breath pause roughly every
     /// 1.4 s; fully closed when not speaking.
     pub fn level(&self) -> f32 {
-        if !self.speaking() {
-            return 0.0;
-        }
-        let t = self.speak_started.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
-        mouth_level_at(t)
+        // Mouth follows the REAL TTS audio envelope frame by frame
+        // (1.0.32, Ximena: voice stops -> mouth stops). No timer
+        // guessing: silence/pauses/finished audio = mouth closed.
+        crate::audio::tts_level_now().unwrap_or(0.0)
     }
 }
 /// Deterministic mouth envelope at speech time `t` seconds.
@@ -956,7 +982,7 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str, max_tokens: u32) -> R
         &[
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), "AdiStudio/1.0.31 (+https://github.com/0xAstrophile/AdiStudio)".into()),
+            ("User-Agent".into(), "AdiStudio/1.0.32 (+https://github.com/0xAstrophile/AdiStudio)".into()),
             ("x-goog-api-key".into(), key.to_string()),
         ],
         Some(body.as_bytes()),
@@ -1135,6 +1161,25 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn queue_dedupes_websocket_and_dom_copies() {
+        let mut q = Queue::new();
+        // Same comment via websocket then DOM reader: answer once.
+        assert!(q.push(Event::new("Rina", "halo bang", Priority::Comment), ""));
+        assert!(!q.push(Event::new("Rina", "halo bang", Priority::Comment), ""));
+        // Same gift twice (both paths): once. Combo coin change: new.
+        let g = |coins| Event { gift_name: "Rose".into(), gift_coins: coins, ..Event::new("Rina", "sent Rose x1", Priority::Gift) };
+        assert!(q.push(g(1), ""));
+        assert!(!q.push(g(1), ""));
+        // Share vs follow from same user are different events.
+        let soc = |kind: &str| Event { gift_name: kind.into(), ..Event::new("Budi", "", Priority::Social) };
+        assert!(q.push(soc("share"), ""));
+        assert!(!q.push(soc("share"), ""));
+        assert!(q.push(soc("follow"), ""));
+        // Join twice: once.
+        assert!(q.push(Event::new("Sari", "", Priority::NewViewer), ""));
+        assert!(!q.push(Event::new("Sari", "", Priority::NewViewer), ""));
+    }
     #[test]
     fn key_rotation_skips_limited_and_wraps() {
         let keys = vec!["k1".to_string(), "k2".to_string(), "k3".to_string()];

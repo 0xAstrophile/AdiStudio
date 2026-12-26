@@ -1786,6 +1786,9 @@ impl TtsQueue {
                             for s in samples.iter_mut() {
                                 *s = (*s * vol).clamp(-1.0, 1.0);
                             }
+                            // Mouth sync: stamp the real audio
+                            // envelope at playback start.
+                            crate::audio::begin_tts_playback(&samples);
                             crate::audio::push_tts_audio(&audio, &samples);
                             *spoken.lock().unwrap() += 1;
                             if monitor.load(std::sync::atomic::Ordering::Relaxed) {
