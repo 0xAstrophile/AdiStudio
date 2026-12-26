@@ -1789,24 +1789,46 @@ impl TtsQueue {
                             // Mouth sync: stamp the real audio
                             // envelope at playback start.
                             crate::audio::begin_tts_playback(&samples);
-                            crate::audio::push_tts_audio(&audio, &samples);
                             *spoken.lock().unwrap() += 1;
+                            // Speaker monitor runs in parallel and can
+                            // never block or chop the digital mix:
+                            // the LIVE voice is TTS -> mixer -> RTMP,
+                            // no mic/speaker/loopback involved.
                             if monitor.load(std::sync::atomic::Ordering::Relaxed) {
-                                match play_wav_local(&wav) {
-                                    Ok(()) => {
-                                        *status.lock().unwrap() = format!(
-                                            "Suara Adi AI {label} terkunci: terdengar di speaker + masuk mix LIVE."
+                                let wav_mon = wav.clone();
+                                let status_mon = status.clone();
+                                std::thread::spawn(move || {
+                                    if let Err(e) = play_wav_local(&wav_mon) {
+                                        *status_mon.lock().unwrap() = format!(
+                                            "Suara Adi AI masuk mix LIVE digital, tapi monitor speaker gagal: {e}"
                                         );
                                     }
-                                    Err(e) => {
-                                        *status.lock().unwrap() = format!(
-                                            "Suara Adi AI masuk mix LIVE, tapi monitor speaker gagal: {e}"
-                                        );
-                                    }
-                                }
+                                });
+                                *status.lock().unwrap() = format!(
+                                    "Suara Adi AI {label} terkunci: masuk mix LIVE digital + monitor speaker."
+                                );
                             } else {
                                 *status.lock().unwrap() =
-                                    "Suara Adi AI: masuk mix LIVE (monitor speaker mati).".into();
+                                    "Suara Adi AI: masuk mix LIVE digital (monitor speaker mati).".into();
+                            }
+                            // Paced feeder: 200 ms chunks in real
+                            // time, so utterances never pile into the
+                            // ring at once, never overlap, and a CPU
+                            // stall just leaves buffered audio for the
+                            // engine to catch up on (90 s ring).
+                            let chunk = crate::audio::SAMPLE_RATE as usize / 5 * 2;
+                            let started = std::time::Instant::now();
+                            let mut fed = 0usize;
+                            for part in samples.chunks(chunk.max(2)) {
+                                crate::audio::push_tts_audio(&audio, part);
+                                fed += part.len() / 2;
+                                let due = std::time::Duration::from_secs_f64(
+                                    fed as f64 / crate::audio::SAMPLE_RATE as f64,
+                                );
+                                let elapsed = started.elapsed();
+                                if due > elapsed {
+                                    std::thread::sleep(due - elapsed);
+                                }
                             }
                         }
                         Err(e) => {

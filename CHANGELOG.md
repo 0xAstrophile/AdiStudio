@@ -3,6 +3,22 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.34
+- LIVE audio chop fixed: TTS ring was capped at 2 s like live
+  capture, cutting the start of longer utterances. Queued speech
+  now has a 90 s buffer fed in paced 200 ms chunks. Voice path is
+  100% digital (TTS -> mixer -> AAC -> RTMP), no mic needed;
+  speaker monitor runs in parallel and cannot block the mix.
+- RTMP sending is async (dedicated thread + queue): network stalls
+  no longer block encode/audio. Non-key video frames drop (counted)
+  under uplink pressure; audio never drops.
+- Safe bitrate: 720p30 default 2500 kbps, hard cap 2800 even for
+  old profiles storing 4500; recommendations lowered per preset.
+- Video timestamps from the audio sample clock (A/V sync under CPU
+  stalls); H.264 low complexity + frame-skip at every preset.
+- Status bar shows real send bitrate, RTMP queue KB, dropped video
+  frames and TTS underruns while streaming.
+
 ## 1.0.32
 - Stage proportions re-measured side-by-side against the reference
   example: head left-of-centre with its own column, gift menu right

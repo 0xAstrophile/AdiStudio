@@ -557,3 +557,265 @@ mod tests {
         assert!(parse_url("rtmp://host/live", "").is_err());
     }
 }
+
+// ---------- async send queue (1.0.34) ----------
+// The engine used to write RTMP synchronously: one network stall
+// blocked compose/encode/audio-drain and LIVE audio chopped while
+// local playback was fine. A dedicated sender thread owns the
+// socket now; the engine only enqueues. When the uplink cannot
+// keep up, non-key VIDEO frames are dropped (counted) so audio
+// always gets through; audio is never dropped by the queue.
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub enum RtmpMsg {
+    AvcHeader { sps: Vec<u8>, pps: Vec<u8> },
+    AacHeader { asc: Vec<u8> },
+    Video { avcc: Vec<u8>, pts_ms: u32, keyframe: bool },
+    Audio { au: Vec<u8>, pts_ms: u32 },
+}
+
+#[derive(Default, Clone)]
+pub struct RtmpSinkStats {
+    pub queued_bytes: usize,
+    pub dropped_video: u64,
+    pub sent_bitrate_kbps: u32,
+    pub error: Option<String>,
+}
+
+pub struct RtmpSink {
+    tx: std::sync::mpsc::SyncSender<RtmpMsg>,
+    queued: Arc<AtomicUsize>,
+    dropped_video: Arc<AtomicU64>,
+    bitrate: Arc<AtomicU64>,
+    error: Arc<Mutex<Option<String>>>,
+    alive: Arc<AtomicBool>,
+}
+
+/// Drop non-key video above this backlog (~2 s at safe bitrate);
+/// audio keeps flowing and timestamps stay monotonic.
+pub const RTMP_VIDEO_DROP_BYTES: usize = 700_000;
+
+impl RtmpSink {
+    pub fn spawn(mut client: RtmpClient) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RtmpMsg>(1024);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let dropped_video = Arc::new(AtomicU64::new(0));
+        let bitrate = Arc::new(AtomicU64::new(0));
+        let error = Arc::new(Mutex::new(None));
+        let alive = Arc::new(AtomicBool::new(true));
+        {
+            let queued = queued.clone();
+            let bitrate = bitrate.clone();
+            let error = error.clone();
+            let alive = alive.clone();
+            std::thread::spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let (len, result) = match &msg {
+                        RtmpMsg::AvcHeader { sps, pps } => {
+                            (sps.len() + pps.len(), client.send_avc_header(sps, pps))
+                        }
+                        RtmpMsg::AacHeader { asc } => (asc.len(), client.send_aac_header(asc)),
+                        RtmpMsg::Video { avcc, pts_ms, keyframe } => {
+                            (avcc.len(), client.send_video(avcc, *pts_ms, *keyframe))
+                        }
+                        RtmpMsg::Audio { au, pts_ms } => {
+                            (au.len(), client.send_audio(au, *pts_ms))
+                        }
+                    };
+                    queued.fetch_sub(len.min(queued.load(Ordering::Relaxed)), Ordering::Relaxed);
+                    bitrate.store(client.bitrate_kbps() as u64, Ordering::Relaxed);
+                    if let Err(e) = result {
+                        *error.lock().unwrap() = Some(e);
+                        break;
+                    }
+                }
+                alive.store(false, Ordering::Relaxed);
+            });
+        }
+        Self { tx, queued, dropped_video, bitrate, error, alive }
+    }
+
+    fn enqueue(&self, msg: RtmpMsg, len: usize) -> Result<(), String> {
+        if !self.alive.load(Ordering::Relaxed) {
+            return Err(self
+                .error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "RTMP sender stopped".into()));
+        }
+        self.queued.fetch_add(len, Ordering::Relaxed);
+        match self.tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.queued.fetch_sub(len, Ordering::Relaxed);
+                Err("RTMP queue full".into())
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                self.queued.fetch_sub(len, Ordering::Relaxed);
+                Err("RTMP sender stopped".into())
+            }
+        }
+    }
+
+    pub fn send_avc_header(&self, sps: &[u8], pps: &[u8]) -> Result<(), String> {
+        self.enqueue(
+            RtmpMsg::AvcHeader { sps: sps.to_vec(), pps: pps.to_vec() },
+            sps.len() + pps.len(),
+        )
+    }
+    pub fn send_aac_header(&self, asc: &[u8]) -> Result<(), String> {
+        self.enqueue(RtmpMsg::AacHeader { asc: asc.to_vec() }, asc.len())
+    }
+    /// Returns Ok(false) when the frame was dropped to protect audio.
+    pub fn send_video(&self, avcc: &[u8], pts_ms: u32, keyframe: bool) -> Result<bool, String> {
+        if !keyframe && self.queued.load(Ordering::Relaxed) > RTMP_VIDEO_DROP_BYTES {
+            self.dropped_video.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        match self.enqueue(
+            RtmpMsg::Video { avcc: avcc.to_vec(), pts_ms, keyframe },
+            avcc.len(),
+        ) {
+            Ok(()) => Ok(true),
+            Err(e) if e == "RTMP queue full" && !keyframe => {
+                self.dropped_video.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    pub fn send_audio(&self, au: &[u8], pts_ms: u32) -> Result<(), String> {
+        self.enqueue(RtmpMsg::Audio { au: au.to_vec(), pts_ms }, au.len())
+    }
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate.load(Ordering::Relaxed) as u32
+    }
+    pub fn stats(&self) -> RtmpSinkStats {
+        RtmpSinkStats {
+            queued_bytes: self.queued.load(Ordering::Relaxed),
+            dropped_video: self.dropped_video.load(Ordering::Relaxed),
+            sent_bitrate_kbps: self.bitrate_kbps(),
+            error: self.error.lock().unwrap().clone(),
+        }
+    }
+    pub fn take_error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+    #[test]
+    fn video_drop_threshold_protects_audio() {
+        assert!(RTMP_VIDEO_DROP_BYTES >= 300_000);
+        assert!(RTMP_VIDEO_DROP_BYTES <= 1_500_000);
+    }
+}
+
+#[cfg(test)]
+mod local_publish_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    fn read_msg(s: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut b0 = [0u8; 1];
+        s.read_exact(&mut b0).ok()?;
+        let fmt = b0[0] >> 6;
+        assert_eq!(fmt, 0, "test server expects fmt0 first chunk");
+        let mut h = [0u8; 11];
+        s.read_exact(&mut h).ok()?;
+        let len = u32::from_be_bytes([0, h[3], h[4], h[5]]) as usize;
+        let ty = h[6];
+        let mut payload = Vec::new();
+        while payload.len() < len {
+            let want = (len - payload.len()).min(4096);
+            let mut chunk = vec![0u8; want];
+            s.read_exact(&mut chunk).ok()?;
+            payload.extend_from_slice(&chunk);
+            if payload.len() < len {
+                let mut c = [0u8; 1];
+                s.read_exact(&mut c).ok()?; // fmt3 header
+            }
+        }
+        Some((ty, payload))
+    }
+    fn send_msg(s: &mut std::net::TcpStream, ty: u8, payload: &[u8]) {
+        let mut out = vec![3u8, 0, 0, 0];
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.push(ty);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(payload);
+        let _ = s.write_all(&out);
+    }
+    #[test]
+    fn local_rtmp_slow_uplink_drops_video_never_blocks_audio() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut c0c1 = vec![0u8; 1537];
+            s.read_exact(&mut c0c1).unwrap();
+            let mut resp = vec![3u8];
+            resp.extend(vec![0u8; 3072]);
+            s.write_all(&resp).unwrap();
+            let mut c2 = vec![0u8; 1536];
+            s.read_exact(&mut c2).unwrap();
+            // set chunk size, connect, createStream, publish
+            for i in 0..4 {
+                let (_ty, _p) = read_msg(&mut s).unwrap();
+                match i {
+                    1 => {
+                        let mut p = Vec::new();
+                        amf_string(&mut p, "_result");
+                        amf_number(&mut p, 1.0);
+                        amf_null(&mut p);
+                        amf_null(&mut p);
+                        send_msg(&mut s, 20, &p);
+                    }
+                    2 => {
+                        let mut p = Vec::new();
+                        amf_string(&mut p, "_result");
+                        amf_number(&mut p, 2.0);
+                        amf_null(&mut p);
+                        amf_number(&mut p, 1.0);
+                        send_msg(&mut s, 20, &p);
+                    }
+                    3 => {
+                        let mut p = Vec::new();
+                        amf_string(&mut p, "NetStream.Publish.Start");
+                        send_msg(&mut s, 20, &p);
+                    }
+                    _ => {}
+                }
+            }
+            // Slow uplink: stop reading for a while.
+            std::thread::sleep(Duration::from_secs(3));
+            let mut buf = [0u8; 65536];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let url = parse_url(&format!("rtmp://127.0.0.1:{port}/live"), "testkey").unwrap();
+        let client = RtmpClient::connect(&url).unwrap();
+        let sink = RtmpSink::spawn(client);
+        sink.send_avc_header(&[0x64, 0, 0x1f, 0xac, 1, 2, 3], &[0x68, 1, 2]).unwrap();
+        sink.send_aac_header(&[0x11, 0x90]).unwrap();
+        let started = Instant::now();
+        let big = vec![7u8; 200_000];
+        for i in 0..40 {
+            let _ = sink.send_video(&big, i * 33, i == 0).unwrap();
+            sink.send_audio(&[1u8; 200], i * 21).unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(1),
+            "enqueue blocked on slow uplink: {:?}", started.elapsed());
+        let st = sink.stats();
+        assert!(st.dropped_video > 0, "video must drop to protect audio");
+        drop(sink);
+        drop(server);
+    }
+}

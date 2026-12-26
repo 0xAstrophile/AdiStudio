@@ -209,12 +209,27 @@ impl OutputPreset {
     }
     /// Suggested video bitrate for this preset. Advisory only: applying a
     /// preset does not overwrite the user's bitrate setting.
+    /// Hard cap actually used for encoding, even if an old profile
+    /// still stores the previous 4500 kbps default. Protects the
+    /// uplink queue (and therefore the audio) on home internet.
+    pub fn safe_video_bitrate_kbps(self, requested: u32) -> u32 {
+        let cap = match (self.resolution, self.fps) {
+            (OutputResolution::P720, 0..=30) => 2800,
+            (OutputResolution::P720, _) => 3800,
+            (OutputResolution::P1080, 0..=30) => 4500,
+            (OutputResolution::P1080, _) => 6500,
+        };
+        requested.clamp(400, cap)
+    }
     pub fn recommended_video_bitrate_kbps(self) -> u32 {
         match (self.resolution, self.fps) {
-            (OutputResolution::P720, 0..=30) => 4500,
-            (OutputResolution::P720, _) => 6000,
-            (OutputResolution::P1080, 0..=30) => 6000,
-            (OutputResolution::P1080, _) => 8000,
+            // Safe for home upload + TikTok portrait (1.0.34):
+            // 4500 kbps default saturated typical uplinks and the
+            // resulting queueing chopped LIVE audio.
+            (OutputResolution::P720, 0..=30) => 2500,
+            (OutputResolution::P720, _) => 3500,
+            (OutputResolution::P1080, 0..=30) => 4000,
+            (OutputResolution::P1080, _) => 6000,
         }
     }
 }
@@ -832,7 +847,7 @@ impl Default for Profile {
             next_id: 1,
             transition: TransitionKind::Fade,
             transition_ms: 300,
-            video_bitrate_kbps: 4500,
+            video_bitrate_kbps: 2500,
             audio_bitrate_kbps: 128,
             fps: 30,
             output_resolution: OutputResolution::P720,
@@ -1057,11 +1072,14 @@ mod tests {
         assert!(warning.contains("9.0x"), "{warning}");
         assert_eq!(p.output_preset().load(true), OutputLoad::VeryHeavy);
         // applying a preset must not clobber the user's bitrate
-        assert_eq!(p.video_bitrate_kbps, 4500);
+        assert_eq!(p.video_bitrate_kbps, 2500); // safe home-uplink default (1.0.34)
         assert_eq!(
             OutputPreset::P1080_60.recommended_video_bitrate_kbps(),
-            8000
+            6000
         );
+        // Old 4500 kbps default is capped to the safe uplink rate.
+        assert_eq!(OutputPreset::P720_30.safe_video_bitrate_kbps(4500), 2800);
+        assert_eq!(OutputPreset::P720_30.safe_video_bitrate_kbps(2000), 2000);
     }
 
     #[test]

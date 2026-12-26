@@ -3348,10 +3348,20 @@ impl eframe::App for AdiStudio {
                         ));
                         if stats.streaming {
                             ui.label(
-                                egui::RichText::new(format!("{} kbps", stats.stream_bitrate_kbps))
-                                    .color(GREEN)
-                                    .size(11.5),
-                            );
+                                egui::RichText::new(format!(
+                                    "{} kbps - antre RTMP {} KB - video dibuang {} - audio putus {}",
+                                    stats.stream_bitrate_kbps,
+                                    stats.rtmp_queue_kb,
+                                    stats.rtmp_dropped_video,
+                                    stats.tts_underruns
+                                ))
+                                .color(GREEN)
+                                .size(11.5),
+                            )
+                            .on_hover_text(self.tr2(
+                                "Real send bitrate, RTMP queue backlog, video frames dropped to protect audio, and TTS audio underruns. Audio is digital (TTS to mixer to RTMP), no microphone needed.",
+                                "Bitrate kirim asli, antrean RTMP, frame video yang dibuang demi audio, dan audio TTS yang putus. Audio digital (TTS ke mixer ke RTMP), tanpa mikrofon.",
+                            ));
                         }
                     });
                 });

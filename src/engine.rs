@@ -8,7 +8,7 @@ use crate::encode::Encoders;
 use crate::model::{Orientation, OutputPreset, Profile, Scene, TransitionKind};
 use crate::mp4::Sample;
 use crate::mux::{RecordFormat, TrackMuxer};
-use crate::rtmp::{self, RtmpClient};
+use crate::rtmp::{self, RtmpClient, RtmpSink};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +36,12 @@ pub struct EngineStats {
     pub stream_secs: u64,
     pub stream_bitrate_kbps: u32,
     pub dropped_frames: u64,
+    /// RTMP send-queue backlog (KB) + video frames dropped to
+    /// protect audio + TTS underruns: honest LIVE health (1.0.34).
+    pub rtmp_queue_kb: u32,
+    pub rtmp_dropped_video: u64,
+    pub tts_underruns: u64,
+    pub tts_queued_secs: f32,
     pub encoded_frames: u64,
     pub fps_actual: f32,
     pub encoder_load_pct: f32,
@@ -198,7 +204,7 @@ struct Output {
     started: Instant,
     frame_index: u64,
     muxer: Option<TrackMuxer>,
-    youtube: Option<RtmpClient>,
+    youtube: Option<RtmpSink>,
     youtube_headers_sent: bool,
     replay: crate::extras::ReplayBuffer,
     replay_asc: Vec<u8>,
@@ -217,7 +223,7 @@ struct Output {
     /// output must be torn down, never continued on software.
     dead: bool,
     record_path: Option<PathBuf>,
-    rtmp: Option<RtmpClient>,
+    rtmp: Option<RtmpSink>,
     headers_sent: bool,
     audio_pts_samples: u64,
     audio_fed_samples: u64,
@@ -233,10 +239,11 @@ impl Output {
         // output is e.g. 1920x1080 + 1080x1920 at 1080p60.
         let preset = profile.output_preset();
         let (width, height) = preset.canvas_size(orientation);
+        let safe_kbps = preset.safe_video_bitrate_kbps(profile.video_bitrate_kbps);
         let encoders = Encoders::new_for_output(
             preset,
             orientation,
-            profile.video_bitrate_kbps,
+            safe_kbps,
             profile.audio_bitrate_kbps,
         )?;
         let encoder_pref = EncoderPref::parse(&profile.encoder_pref);
@@ -247,7 +254,7 @@ impl Output {
                     width,
                     height,
                     preset.fps,
-                    profile.video_bitrate_kbps,
+                    safe_kbps,
                     None,
                 ) {
                     Ok(hw) => {
@@ -545,7 +552,7 @@ fn run_engine(
                             .and_then(|parsed| RtmpClient::connect(&parsed))
                         {
                             Ok(client) => {
-                                out.rtmp = Some(client);
+                                out.rtmp = Some(RtmpSink::spawn(client));
                                 out.headers_sent = false;
                                 any_streaming = true;
                                 if !is_primary {
@@ -578,7 +585,7 @@ fn run_engine(
                                     .and_then(|parsed| RtmpClient::connect(&parsed))
                                 {
                                     Ok(client) => {
-                                        out.youtube = Some(client);
+                                        out.youtube = Some(RtmpSink::spawn(client));
                                         out.youtube_headers_sent = false;
                                         log_event(&stats, "YouTube double stream connected".into());
                                     }
@@ -753,7 +760,7 @@ fn run_engine(
             let already = outputs[0].audio_fed_samples as usize;
             target
                 .saturating_sub(already)
-                .min(audio::SAMPLE_RATE as usize)
+                .min(audio::SAMPLE_RATE as usize * 2)
         };
         for out in outputs.iter_mut() {
             out.audio_fed_samples += audio_frames as u64;
@@ -777,7 +784,11 @@ fn run_engine(
 
         let encode_start = Instant::now();
         for out in outputs.iter_mut() {
-            let pts_ms = (out.started.elapsed().as_millis() as u64).max(out.last_pts_ms + 1);
+            // A/V sync: video timestamps come from the AUDIO sample
+            // clock, not wall time, so a CPU stall cannot desync
+            // lip-sync or make the server buffer (1.0.34).
+            let pts_ms = (out.audio_fed_samples * 1000 / audio::SAMPLE_RATE as u64)
+                .max(out.last_pts_ms + 1);
             out.last_pts_ms = pts_ms;
             let mut frame = if cfg.pause_live {
                 compose::render_scene_output(
@@ -912,7 +923,7 @@ fn run_engine(
                                 }
                             }
                         }
-                        if let Some(client) = out.rtmp.as_mut() {
+                        if let Some(client) = out.rtmp.as_ref() {
                             if !out.headers_sent {
                                 if let Err(e) = client
                                     .send_avc_header(&enc.sps, &enc.pps)
@@ -934,7 +945,7 @@ fn run_engine(
                                     Some(format!("Recording write failed: {e}"));
                             }
                         }
-                        if let Some(client) = out.rtmp.as_mut() {
+                        if let Some(client) = out.rtmp.as_ref() {
                             if out.headers_sent {
                                 if let Err(e) =
                                     client.send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
@@ -945,7 +956,7 @@ fn run_engine(
                         }
                         if out.youtube.is_some() && !out.youtube_headers_sent {
                             let asc = out.encoders.asc().to_vec();
-                            if let Some(client) = out.youtube.as_mut() {
+                            if let Some(client) = out.youtube.as_ref() {
                                 if client
                                     .send_avc_header(&enc.sps, &enc.pps)
                                     .and_then(|_| client.send_aac_header(&asc))
@@ -955,7 +966,7 @@ fn run_engine(
                                 }
                             }
                         }
-                        if let Some(client) = out.youtube.as_mut() {
+                        if let Some(client) = out.youtube.as_ref() {
                             if out.youtube_headers_sent
                                 && client
                                     .send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
@@ -1000,7 +1011,7 @@ fn run_engine(
                             );
                         }
                         out.replay.push_audio(au.clone(), pts_ms);
-                        if let Some(client) = out.rtmp.as_mut() {
+                        if let Some(client) = out.rtmp.as_ref() {
                             if out.headers_sent {
                                 if let Err(e) = client.send_audio(&au, pts_ms as u32) {
                                     stream_failed(out, &stats, e);
@@ -1008,7 +1019,7 @@ fn run_engine(
                                 }
                             }
                         }
-                        if let Some(client) = out.youtube.as_mut() {
+                        if let Some(client) = out.youtube.as_ref() {
                             if out.youtube_headers_sent {
                                 let _ = client.send_audio(&au, pts_ms as u32);
                             }
@@ -1102,6 +1113,18 @@ fn run_engine(
                     .filter_map(|o| o.rtmp.as_ref().map(|c| c.bitrate_kbps()))
                     .sum();
                 st.stream_bitrate_kbps = total;
+                let (q, dv) = outputs.iter().filter_map(|o| o.rtmp.as_ref()).fold(
+                    (0usize, 0u64),
+                    |(q, dv), c| {
+                        let s = c.stats();
+                        (q + s.queued_bytes, dv + s.dropped_video)
+                    },
+                );
+                st.rtmp_queue_kb = (q / 1024) as u32;
+                st.rtmp_dropped_video = dv;
+                let (under, _dropped, queued) = audio::tts_stats(&audio);
+                st.tts_underruns = under;
+                st.tts_queued_secs = queued;
                 st.dual_streaming = outputs.iter().filter(|o| o.rtmp.is_some()).count() > 1;
             }
             let elapsed = tick_start.elapsed();

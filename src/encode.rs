@@ -78,19 +78,17 @@ impl Encoders {
             ));
         }
         let fps = fps.clamp(1, 60);
-        // Heavy presets (above 720p60 pixel rate) use the fastest encoder
-        // complexity so 1080p30/60 can stay real-time on low-spec laptops;
-        // the 720p30 default keeps the previous medium complexity/quality.
-        let complexity = if width as u64 * height as u64 * fps as u64 > 1280 * 720 * 60 {
-            Complexity::Low
-        } else {
-            Complexity::Medium
-        };
+        // Low complexity at every preset: on a low-spec laptop a
+        // medium-complexity portrait encode stealing CPU from the
+        // audio/RTMP path is exactly what made LIVE audio stutter
+        // while local playback was fine (1.0.34). Smooth > sharp.
+        let complexity = Complexity::Low;
+        let _ = (width, height, fps);
         let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(video_kbps.max(200) * 1000))
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
-            .skip_frames(false)
+            .skip_frames(true) // encoder may drop video to hold bitrate; audio never drops
             .complexity(complexity)
             .level(h264_level(width, height, fps))
             .intra_frame_period(IntraFramePeriod::from_num_frames(0));

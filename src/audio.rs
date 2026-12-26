@@ -29,6 +29,14 @@ pub struct Channel {
     /// meter (2026-12-26: "microphone ga jalan", no clue why).
     pub last_signal: Option<std::time::Instant>,
     pub started: Option<std::time::Instant>,
+    /// Frames dropped because the ring hit its cap (honest status).
+    pub dropped_frames: u64,
+    /// Drains that wanted more than the ring had while content was
+    /// expected (TTS underrun = audible gap).
+    pub underruns: u64,
+    /// TTS: wall time until which queued speech should still be
+    /// playing; draining empty before this is an underrun.
+    pub expected_until: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -102,6 +110,13 @@ pub fn new_shared() -> SharedAudio {
 }
 
 fn push_samples(ch: &mut Channel, stereo: &[f32]) {
+    push_samples_cap(ch, stereo, 2)
+}
+
+/// Queued-content channels (TTS especially) must NOT use the 2 s
+/// live-capture cap: a whole utterance pushed at once had its
+/// beginning chopped off (Ximena 1.0.33: suara putus-putus di LIVE).
+fn push_samples_cap(ch: &mut Channel, stereo: &[f32], cap_secs: usize) {
     let mut peak = 0f32;
     for s in stereo {
         peak = peak.max(s.abs());
@@ -112,10 +127,10 @@ fn push_samples(ch: &mut Channel, stereo: &[f32]) {
         ch.last_signal = Some(std::time::Instant::now());
     }
     ch.ring.extend(stereo.iter().copied());
-    // keep at most ~2 seconds
-    let max = (SAMPLE_RATE as usize) * 2 * 2;
+    let max = (SAMPLE_RATE as usize) * cap_secs * 2;
     while ch.ring.len() > max {
         ch.ring.pop_front();
+        ch.dropped_frames += 1;
     }
 }
 
@@ -158,6 +173,9 @@ pub fn drain_mixed(
             _ => &mut st.tts,
         };
         let avail = (ch.ring.len() / 2).min(frames);
+        if which == 4 {
+            note_tts_drain(ch, frames, avail);
+        }
         for i in 0..avail * 2 {
             let s = ch.ring.pop_front().unwrap_or(0.0);
             out[i] += s;
@@ -175,7 +193,7 @@ pub fn push_media_audio(state: &SharedAudio, stereo: &[f32]) {
         return;
     }
     let mut st = state.lock().unwrap();
-    push_samples(&mut st.media, stereo);
+    push_samples_cap(&mut st.media, stereo, 10);
     st.media.running = true;
 }
 
@@ -184,7 +202,7 @@ pub fn push_reastream_audio(state: &SharedAudio, stereo: &[f32]) {
         return;
     }
     let mut st = state.lock().unwrap();
-    push_samples(&mut st.reastream, stereo);
+    push_samples_cap(&mut st.reastream, stereo, 10);
     st.reastream.running = true;
 }
 
@@ -193,7 +211,7 @@ pub fn push_browser_audio(state: &SharedAudio, stereo: &[f32]) {
         return;
     }
     let mut st = state.lock().unwrap();
-    push_samples(&mut st.browser, stereo);
+    push_samples_cap(&mut st.browser, stereo, 10);
     st.browser.running = true;
 }
 
@@ -263,13 +281,48 @@ pub fn tts_is_playing() -> bool {
     tts_level_now().is_some()
 }
 
+fn note_tts_drain(ch: &mut Channel, frames: usize, avail: usize) {
+    if avail < frames {
+        if let Some(until) = ch.expected_until {
+            // 250 ms grace for feeder pacing jitter.
+            if std::time::Instant::now() + std::time::Duration::from_millis(250) < until {
+                ch.underruns += 1;
+            }
+        }
+    }
+}
+
+/// Queue TTS speech into the digital mix. 100% internal path
+/// (TTS -> mixer -> AAC -> RTMP): no mic, speaker or loopback is
+/// involved, so it works on a laptop with no microphone at all.
 pub fn push_tts_audio(state: &SharedAudio, stereo: &[f32]) {
     if stereo.is_empty() {
         return;
     }
     let mut st = state.lock().unwrap();
-    push_samples(&mut st.tts, stereo);
+    // 90 s cap: whole utterances + queue survive CPU/network stalls;
+    // only a pathological backlog drops (counted, shown in panel).
+    push_samples_cap(&mut st.tts, stereo, 90);
     st.tts.running = true;
+    let queued_secs = st.tts.ring.len() as f64 / 2.0 / SAMPLE_RATE as f64;
+    st.tts.expected_until = Some(
+        std::time::Instant::now() + std::time::Duration::from_secs_f64(queued_secs),
+    );
+}
+
+pub fn tts_ring_secs(state: &SharedAudio) -> f32 {
+    let st = state.lock().unwrap();
+    st.tts.ring.len() as f32 / 2.0 / SAMPLE_RATE as f32
+}
+
+/// (underruns, dropped_frames, queued_secs) for honest panel status.
+pub fn tts_stats(state: &SharedAudio) -> (u64, u64, f32) {
+    let st = state.lock().unwrap();
+    (
+        st.tts.underruns,
+        st.tts.dropped_frames,
+        st.tts.ring.len() as f32 / 2.0 / SAMPLE_RATE as f32,
+    )
 }
 
 /// Drain per-track PCM for multi-track recording:
@@ -319,6 +372,10 @@ pub fn drain_tracks(
                 3 => &mut st.browser,
                 _ => &mut st.tts,
             };
+            if which == 4 {
+                let avail = (ch.ring.len() / 2).min(frames);
+                note_tts_drain(ch, frames, avail);
+            }
             take(ch, 1.0, false, false)
         };
         for (o, v) in extras.iter_mut().zip(part) {
@@ -1113,5 +1170,52 @@ mod tts_sync_tests {
         let closed = env.iter().filter(|l| **l < 0.08).count();
         assert!(closed >= 8, "closes between syllables, closed={closed}");
         assert!(env.iter().filter(|l| **l > 0.1 && **l < 0.35).count() >= 5);
+    }
+}
+
+#[cfg(test)]
+mod tts_queue_tests {
+    use super::*;
+    #[test]
+    fn long_tts_utterance_not_chopped_and_no_underrun_when_buffered() {
+        // Regression 1.0.34: 6 s utterance pushed at once used to
+        // keep only the last 2 s (ring cap) -> suara putus-putus.
+        let state = new_shared();
+        let frames = SAMPLE_RATE as usize * 6;
+        let ramp: Vec<f32> = (0..frames)
+            .flat_map(|i| [i as f32 / frames as f32, 0.0])
+            .collect();
+        push_tts_audio(&state, &ramp);
+        assert!(tts_ring_secs(&state) > 5.9);
+        // Drain like the engine at 30 fps with a simulated CPU stall
+        // (one 1.5 s catch-up drain): every sample arrives in order,
+        // zero underruns while buffered.
+        let mut heard = Vec::new();
+        let mut pro = crate::extras::ProChain::new(crate::extras::ProAudio::default());
+        for tick in 0..200 {
+            let n = if tick == 30 { SAMPLE_RATE as usize * 3 / 2 } else { 1600 };
+            let tracks = drain_tracks(&state, n, 0.0, true, 0.0, true, &mut pro);
+            heard.extend(tracks[3].iter().step_by(2).copied());
+            if heard.len() >= frames { break; }
+        }
+        assert!(heard[0] < 0.001, "beginning chopped: {}", heard[0]);
+        assert!(heard[frames - 1] > 0.99);
+        let (under, dropped, _) = tts_stats(&state);
+        assert_eq!(dropped, 0);
+        assert_eq!(under, 0, "buffered speech must not underrun");
+    }
+    #[test]
+    fn underrun_counted_honestly_when_ring_empty_mid_speech() {
+        let state = new_shared();
+        push_tts_audio(&state, &vec![0.5f32; SAMPLE_RATE as usize * 2]); // 1 s
+        {
+            let mut st = state.lock().unwrap();
+            st.tts.ring.clear(); // simulate lost audio
+            st.tts.expected_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        }
+        let mut pro = crate::extras::ProChain::new(crate::extras::ProAudio::default());
+        let _ = drain_tracks(&state, 1600, 0.0, true, 0.0, true, &mut pro);
+        assert_eq!(tts_stats(&state).0, 1);
     }
 }
