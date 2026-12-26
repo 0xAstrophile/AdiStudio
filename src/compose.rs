@@ -1341,7 +1341,7 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     if hud.enabled {
         let rows: [(&str, &str, &str); 5] = [
             ("rose", "NEON PINK", "& PULSE"),
-            ("heart", "CYBER BLUE", "KACAMATA+HEADSET"),
+            ("heart", "CYBER BLUE", "KACAMATA & HEADSET"),
             ("donut", "SOLAR FLARE", "+ JOGET"),
             ("plasma", "VOID PLASMA", "+ PETIR"),
             ("crown", "MAHKOTA 3D", "+ SEMUA!"),
@@ -1390,47 +1390,33 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         draw_text_center_px(dst, &hud.name.to_uppercase(), dx + dw / 2.0, ty, title_px, [245, 247, 250], opacity);
         let speaking = hud.speaking();
         let wy = ty + dh * 0.033;
-        // Thin rules either side of the SPEAKING label.
-        let label = if speaking { "S P E A K I N G" } else { "A D I  A I  L I V E" };
+        // Status label follows the bot, exactly like the example:
+        // SPEAKING (orange) while talking, LISTENING (calm cyan)
+        // while waiting for comments. Rules + waveform follow.
+        let label = if speaking { "S P E A K I N G" } else { "L I S T E N I N G" };
+        let accent: [u8; 3] = if speaking { [255, 140, 60] } else { [94, 200, 220] };
+        let label_col: [u8; 3] = if speaking { [255, 150, 70] } else { [140, 220, 235] };
         let label_px = (dh * 0.0140).clamp(10.0, 18.0);
         let lw = text_width_px(label_px, label);
         let rule_y = wy - label_px * 0.32;
-        draw_line(dst, (dx + dw * 0.30, rule_y), (dx + dw / 2.0 - lw / 2.0 - dw * 0.02, rule_y), [255, 140, 60, 200], 2);
-        draw_line(dst, (dx + dw / 2.0 + lw / 2.0 + dw * 0.02, rule_y), (dx + dw * 0.70, rule_y), [255, 140, 60, 200], 2);
-        draw_text_center_px(dst, label, dx + dw / 2.0, wy, label_px, [255, 150, 70], opacity);
-        // Centred waveform, alive while speaking, flat when idle.
-        let lvl = if speaking { hud.level().max(0.15) } else { 0.0 };
+        draw_line(dst, (dx + dw * 0.30, rule_y), (dx + dw / 2.0 - lw / 2.0 - dw * 0.02, rule_y), [accent[0], accent[1], accent[2], 200], 2);
+        draw_line(dst, (dx + dw / 2.0 + lw / 2.0 + dw * 0.02, rule_y), (dx + dw * 0.70, rule_y), [accent[0], accent[1], accent[2], 200], 2);
+        draw_text_center_px(dst, label, dx + dw / 2.0, wy, label_px, label_col, opacity);
+        // Centred waveform: alive with the voice while speaking,
+        // slow calm breathing while listening.
+        let lvl = if speaking { hud.level().max(0.15) } else { 0.05 };
         let bars = 40;
         let wave_w = dw * 0.64;
         let wave_y = wy + dh * 0.024;
+        let speed = if speaking { 85.0 } else { 420.0 };
         for i in 0..bars {
             let x = dx + (dw - wave_w) / 2.0 + i as f32 * wave_w / bars as f32;
             let env = 1.0 - ((i as f32 / bars as f32) - 0.5).abs() * 1.1;
             let h = (dh * 0.005 + lvl * env.max(0.15) * dh * 0.030
-                     * (0.35 + 0.65 * ((i as f32 * 1.63 + t_ms / 85.0).sin().abs())));
-            let a = if speaking { 255 } else { 90 };
-            draw_line(dst, (x, wave_y - h / 2.0), (x, wave_y + h / 2.0), [255, 140, 60, a], 3);
+                     * (0.35 + 0.65 * ((i as f32 * 1.63 + t_ms / speed).sin().abs())));
+            let a = if speaking { 255 } else { 130 };
+            draw_line(dst, (x, wave_y - h / 2.0), (x, wave_y + h / 2.0), [accent[0], accent[1], accent[2], a], 3);
         }
-    }
-    // ---- recent chat (fades away once answered) ----
-    let row_h = dh * 0.030;
-    let chat_px = (dh * 0.0165).clamp(11.0, 21.0);
-    let visible: Vec<&crate::cohost::ChatRow> = hud.recent_chat.iter().filter(|r| r.alpha() > 0.02).collect();
-    for (i, row) in visible.iter().rev().take(4).collect::<Vec<_>>().iter().rev().enumerate() {
-        let y = dy + dh * 0.762 + i as f32 * row_h;
-        let a = row.alpha() * opacity;
-        let mut msg = row.text.clone();
-        while text_width_px(chat_px, &msg) > dw * 0.52 && msg.chars().count() > 4 { msg.pop(); }
-        let name_w = text_width_px(chat_px * 0.92, &row.user);
-        let msg_w = text_width_px(chat_px, &msg);
-        // Subtle pill behind the row, sized to the text.
-        let pill_w = dw * 0.075 + name_w + dw * 0.014 + msg_w + dw * 0.030;
-        fill_rounded_rect(dst, (dx + dw * 0.028, y, pill_w.min(dw * 0.80), row_h * 0.92),
-                          row_h * 0.46, [8, 10, 16, (130.0 * a) as u8]);
-        draw_avatar_photo(dst, dx + dw * 0.028 + row_h * 0.46, y + row_h * 0.46, row_h * 0.34, &row.user, &row.avatar_url, a);
-        let tx = dx + dw * 0.028 + row_h * 0.95;
-        draw_text_px(dst, &row.user, tx, y + row_h * 0.64, chat_px * 0.92, [156, 164, 178], a);
-        draw_text_px(dst, &msg, tx + name_w + dw * 0.014, y + row_h * 0.64, chat_px, [240, 243, 248], a);
     }
     // ---- narration box: comment read aloud, then the answer ----
     let speaking = hud.speaking();
@@ -1845,7 +1831,6 @@ mod tests {
             ),
             speak_started: Some(std::time::Instant::now()),
             speak_dur: std::time::Duration::from_secs(5),
-            recent_chat: vec![crate::cohost::ChatRow { user: "Rina".into(), text: "halo bang".into(), ..Default::default() }],
             reader_live: true,
             ..Default::default()
         });

@@ -655,9 +655,6 @@ pub struct HudState {
     pub style: String,
     pub speak_started: Option<Instant>,
     pub speak_dur: Duration,
-    /// Latest viewer chat (user, text), oldest first, for the
-    /// bottom-left chat column. Real events only.
-    pub recent_chat: Vec<ChatRow>,
     /// Comment reader is actually connected to the LIVE page; gift
     /// prompts are only drawn then (they promise a real action).
     pub reader_live: bool,
@@ -678,25 +675,6 @@ pub struct HudState {
     /// frame is arriving; otherwise why it is still waiting
     /// (starting / browser error). Never a substitute head.
     pub head_status: String,
-}
-
-/// One recent-chat row on the stage. After Adi AI answers it, the
-/// row fades out and disappears instead of sitting there forever.
-#[derive(Clone, Default)]
-pub struct ChatRow {
-    pub user: String,
-    pub text: String,
-    pub avatar_url: String,
-    pub answered_at: Option<Instant>,
-}
-impl ChatRow {
-    /// 1 = fully visible; fades to 0 over 1.2 s once answered.
-    pub fn alpha(&self) -> f32 {
-        match self.answered_at {
-            None => 1.0,
-            Some(t) => (1.0 - t.elapsed().as_secs_f32() / 1.2).clamp(0.0, 1.0),
-        }
-    }
 }
 
 /// Which stage effect a real gift triggers, by name then coin tier:
@@ -978,7 +956,7 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str, max_tokens: u32) -> R
         &[
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), "AdiStudio/1.0.30 (+https://github.com/0xAstrophile/AdiStudio)".into()),
+            ("User-Agent".into(), "AdiStudio/1.0.31 (+https://github.com/0xAstrophile/AdiStudio)".into()),
             ("x-goog-api-key".into(), key.to_string()),
         ],
         Some(body.as_bytes()),

@@ -3,6 +3,20 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.31
+- Removed the recent-chat list from the Adi AI stage entirely,
+  matching the reference: a viewer's comment only appears in the
+  bottom narration strip while Adi AI reads it aloud, then the
+  strip shows Adi AI's answer. No stacked comment list on stage.
+  Gift goal, her head + HUD rings + collar, gift menu, title,
+  SPEAKING waveform and narration strip unchanged.
+- Status label follows the bot like the example: SPEAKING in
+  orange while talking, LISTENING in calm cyan while waiting for
+  comments; rules and waveform change colour/speed with it.
+  Gift menu text matches the example exactly (NEON PINK & PULSE,
+  CYBER BLUE + KACAMATA & HEADSET, SOLAR FLARE + JOGET, VOID
+  PLASMA + PETIR, MAHKOTA 3D + SEMUA!, Gift goal).
+
 ## 1.0.30
 - Adi AI persona: clear consistent fun Indonesian LIVE-host persona
   in every Gemini prompt, editable in Persona & settings (stored,
