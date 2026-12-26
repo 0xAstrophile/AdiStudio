@@ -821,10 +821,12 @@ pub fn masked_key(key: &str) -> String {
 /// the latest alias, then a known-stable fallback. A 404 (model
 /// retired) automatically tries the next model instead of failing
 /// the reply (Ximena 22:53: pinned 2.0-flash retired under her).
-pub const GEMINI_MODELS: [&str; 3] = [
+pub const GEMINI_MODELS: [&str; 5] = [
     "gemini-3.8-flash",
     "gemini-flash-latest",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-lite-latest",
 ];
 static GEMINI_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static GEMINI_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -873,7 +875,7 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, Str
         &[
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), "AdiStudio/1.0.28 (+https://github.com/0xAstrophile/AdiStudio)".into()),
+            ("User-Agent".into(), "AdiStudio/1.0.29 (+https://github.com/0xAstrophile/AdiStudio)".into()),
             ("x-goog-api-key".into(), key.to_string()),
         ],
         Some(body.as_bytes()),
@@ -892,7 +894,7 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, Str
             500..=599 => "server Gemini gangguan",
             _ => "Gemini menolak permintaan",
         };
-        return Err(format!("HTTP {} {human} (model {model}): {}", resp.status, detail.chars().take(160).collect::<String>()));
+        return Err(format!("HTTP {} {human} (model {model}): {}", resp.status, detail.chars().take(80).collect::<String>()));
     }
     if let Ok(mut g) = GEMINI_MODEL.lock() { *g = model.to_string(); }
     let v: serde_json::Value =
@@ -915,7 +917,16 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str) -> Result<String, Str
 /// problems (400/401/403/429) return immediately for key rotation.
 pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
     let mut last_err = String::new();
-    for model in GEMINI_MODELS {
+    for (mi, model) in GEMINI_MODELS.iter().enumerate() {
+        if mi > 0 {
+            // 404/429/503/high-demand on one model: brief backoff,
+            // then the next (lighter) model on the SAME key before
+            // key rotation ever sees the failure.
+            set_gemini_status(format!("Gemini {model} dicoba (model sebelumnya penuh/gangguan)…"));
+            std::thread::sleep(std::time::Duration::from_millis(500 * mi as u64));
+        } else {
+            set_gemini_status(format!("Menghubungi Gemini ({model})…"));
+        }
         for attempt in 0..3 {
             if attempt > 0 {
                 set_gemini_status(format!(
@@ -923,28 +934,40 @@ pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
                     attempt + 1, 3
                 ));
                 std::thread::sleep(std::time::Duration::from_millis([800, 2000, 4000][attempt - 1]));
-            } else {
-                set_gemini_status(format!("Menghubungi Gemini ({model})…"));
             }
             match gemini_call_model(key, model, prompt) {
-                Ok(r) => {
-                    set_gemini_status(String::new());
-                    return Ok(r);
-                }
-                Err(e) if e.starts_with("HTTP 404") => {
-                    last_err = e;
-                    break; // next model
-                }
+                Ok(r) => { set_gemini_status(String::new()); return Ok(r); }
+                Err(e) if model_fallback_worthy(&e) => { last_err = e; break; }
                 Err(e) if e.starts_with("HTTP ") => {
                     set_gemini_status(String::new());
-                    return Err(e); // key rotation handles it
+                    return Err(e); // bad key etc: key rotation
                 }
-                Err(e) => last_err = e, // network: retry
+                Err(e) => last_err = e,
             }
         }
     }
     set_gemini_status(String::new());
-    Err(last_err)
+    Err(concise_gemini_error(&last_err))
+}
+
+/// 404 retired, 429 quota, 5xx/high-demand: another model may answer.
+pub fn model_fallback_worthy(err: &str) -> bool {
+    ["HTTP 404","HTTP 429","HTTP 500","HTTP 502","HTTP 503","HTTP 504"]
+        .iter().any(|p| err.starts_with(p))
+        || err.to_lowercase().contains("high demand")
+}
+
+/// One short human line for the panel, never raw Google soup.
+pub fn concise_gemini_error(err: &str) -> String {
+    if err.starts_with("HTTP 503") || err.to_lowercase().contains("high demand") {
+        "Gemini lagi penuh (503), semua model+key sudah dicoba. Coba lagi sebentar lagi.".into()
+    } else if err.starts_with("HTTP 429") {
+        "Kuota Gemini habis di semua key/model. Tunggu reset atau tambah key.".into()
+    } else if err.starts_with("HTTP 404") {
+        "Model Gemini tidak tersedia, cadangan juga gagal.".into()
+    } else if err.len() > 140 {
+        format!("{}…", err.chars().take(140).collect::<String>())
+    } else { err.to_string() }
 }
 
 /// True when a Gemini failure means "this key is done for now":
@@ -1001,7 +1024,8 @@ pub fn gemini_reply_rotating(prompt: &str) -> Result<(String, String, usize, usi
         return Err("tidak ada API key".into());
     }
     let start = KEY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % keys.len();
-    let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply(key, prompt))?;
+    let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply(key, prompt))
+        .map_err(|e| concise_gemini_error(&e))?;
     KEY_CURSOR.store(used + 1, std::sync::atomic::Ordering::Relaxed);
     Ok((reply, masked_key(&keys[used]), used + 1, keys.len()))
 }
@@ -1057,6 +1081,11 @@ mod tests {
         assert!(!GEMINI_MODELS.iter().any(|m| m.contains("2.0-flash")));
         assert!(human_net_error("os error 10060").contains("timeout"));
         assert!(human_net_error("DNS gagal").contains("DNS"));
+        assert!(GEMINI_MODELS.iter().any(|m| m.contains("flash-lite")));
+        assert!(model_fallback_worthy("HTTP 503 server Gemini gangguan"));
+        assert!(model_fallback_worthy("HTTP 429 kuota"));
+        assert!(!model_fallback_worthy("HTTP 403 key salah"));
+        assert!(concise_gemini_error("HTTP 503 x high demand long").len() < 110);
     }
     #[test]
     fn template_mentions_viewer_and_filters_bad() {

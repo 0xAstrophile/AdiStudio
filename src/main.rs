@@ -944,6 +944,7 @@ impl AdiStudio {
         self.cohost_reader_stop = stop.clone();
         self.cohost_reader_rx = Some(rx);
         let reader_status = self.cohost_reader_status.clone();
+        let url = url.clone();
         *reader_status.lock().unwrap() =
             "Pembaca komentar: membuka halaman LIVE di jendela terisolasi...".into();
         std::thread::spawn(move || {
@@ -962,10 +963,17 @@ impl AdiStudio {
                                 "Pembaca komentar: CDP terhubung, hasil DOM kosong.".into();
                         }
                     }
-                    Err(e) => {
-                        *reader_status.lock().unwrap() = format!(
-                            "Pembaca komentar gagal menempel (CDP): {e}. Pastikan jendela LIVE terisolasi terbuka."
-                        );
+                    Err(_e) => {
+                        // LIVE page/window not open yet is normal
+                        // before going LIVE: calm waiting status,
+                        // keep retrying, reopen window occasionally.
+                        *reader_status.lock().unwrap() =
+                            "Pembaca komentar: menunggu halaman LIVE terbuka… (otomatis jalan saat LIVE)".into();
+                        static RETRIES: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if RETRIES.fetch_add(1, Ordering::Relaxed) % 10 == 9 {
+                            let _ = browser_login::open_isolated_window(&url);
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_secs(3));
@@ -1239,9 +1247,14 @@ impl AdiStudio {
             .collapsible(false)
             .resizable(true)
             .default_width(460.0)
+            .min_width(340.0)
+            .max_width(560.0)
             .default_height(700.0)
             .default_pos(egui::pos2(24.0, 64.0))
+            .constrain(true)
             .show(ctx, |ui| {
+              egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_min_width(320.0);
                 ui.label(self.tr2(
                     "Free, no API key needed. The AI is the show: full-screen wireframe head, it greets viewers, answers comments/gifts and talks when quiet by itself - you stay behind the screen. Voice goes into your LIVE mix.",
                     "Gratis, tanpa API key. AI yang jadi tontonan: kepala wireframe full-screen, dia menyapa, membalas komentar/gift dan ngobrol saat sepi sendiri - kamu di balik layar saja. Suara masuk mix LIVE.",
@@ -1262,7 +1275,7 @@ impl AdiStudio {
                 if ui.add(btn).clicked() {
                     self.cohost_set_enabled(!on);
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
                         "{}: {}",
                         self.tr2("Brain", "Otak"),
@@ -1273,14 +1286,14 @@ impl AdiStudio {
                     let lbl_appr = self.tr2("Approve first", "Setujui dulu");
                     ui.checkbox(&mut self.profile.cohost_approve, lbl_appr);
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let lbl_tpl = self.tr2(
                         "Template fallback (off = Gemini only)",
                         "Cadangan template (mati = Gemini saja)",
                     );
                     ui.checkbox(&mut self.profile.cohost_template_fallback, lbl_tpl);
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Display", "Tampilan"));
                     let head = self.profile.cohost_style != "ring";
                     if ui
@@ -1300,7 +1313,7 @@ impl AdiStudio {
                         self.cohost_ensure_hud();
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Head colour", "Warna kepala"));
                     for (key, en, id) in [
                         ("orange", "Orange", "Oranye"),
@@ -1315,7 +1328,7 @@ impl AdiStudio {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Voice", "Suara"));
                     for (key, en, id) in [
                         ("ardi", "Ardi (male, natural)", "Ardi (pria, natural)"),
@@ -1330,7 +1343,7 @@ impl AdiStudio {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(self.tr2("Test voice", "Tes suara"))
                         .clicked()
@@ -1350,7 +1363,7 @@ impl AdiStudio {
                             .text(lbl_vol),
                     );
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Gift goal (coins, 0 = hide)", "Target gift goal (koin, 0 = sembunyikan)"));
                     ui.add(egui::DragValue::new(&mut self.profile.cohost_gift_goal).range(0..=1_000_000));
                 });
@@ -1405,7 +1418,7 @@ impl AdiStudio {
                     "1. Try the manual test below - Adi AI should speak and the HUD caption should change.",
                     "1. Coba tes manual di bawah - Adi AI harus bersuara dan caption HUD berubah.",
                 ));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(if self.profile.cohost_style != "ring" {
                         self.tr2("2. AI stage is full-screen; capture source optional.", "2. Panggung AI full-screen; source capture opsional.")
                     } else if has_capture {
@@ -1423,7 +1436,7 @@ impl AdiStudio {
                         self.show_add_source = true;
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2(
                         "3. Set title/category:",
                         "3. Atur judul/kategori:",
@@ -1466,7 +1479,7 @@ impl AdiStudio {
                 if let Some((ev, reply)) = self.cohost_pending.clone() {
                     ui.separator();
                     ui.label(format!("{}: {reply}", cohost::safe_name(&ev.user)));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button(self.tr2("Speak it", "Bacakan")).clicked() {
                             self.cohost_pending = None;
                             self.cohost_speak(&ev, reply.clone());
@@ -1478,11 +1491,11 @@ impl AdiStudio {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new(self.tr2("Manual test (works now, no LIVE needed)", "Tes manual (langsung jalan, tanpa LIVE)")).strong());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Viewer", "Penonton"));
                     ui.text_edit_singleline(&mut self.cohost_test_user);
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Comment", "Komentar"));
                     ui.text_edit_singleline(&mut self.cohost_test_text);
                 });
@@ -1522,7 +1535,7 @@ impl AdiStudio {
                 }
                 ui.separator();
                 egui::CollapsingHeader::new(self.tr2("Persona & settings", "Persona & pengaturan")).show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(self.tr2("Name", "Nama"));
                         if ui.text_edit_singleline(&mut self.profile.cohost_name).changed() {
                             self.cohost_refresh_brain();
@@ -1545,13 +1558,13 @@ impl AdiStudio {
                                 }
                             }
                         });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(self.tr2("LIVE topic", "Topik LIVE"));
                         if ui.text_edit_singleline(&mut self.profile.cohost_topic).changed() {
                             self.cohost_refresh_brain();
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(self.tr2("Banned words (comma)", "Kata terlarang (koma)"));
                         if ui.text_edit_singleline(&mut self.profile.cohost_banned).changed() {
                             self.cohost_refresh_brain();
@@ -1594,7 +1607,7 @@ impl AdiStudio {
                     ui.label(self.tr2("No key saved - template brain.", "Belum ada key - otak template."));
                 }
                 for (i, key) in keys.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(format!("Key {}/{}: {}", i + 1, keys.len(), cohost::masked_key(key)));
                         if ui.button(self.tr2("Test key", "Tes key")).clicked() {
                             let k = key.clone();
@@ -1618,7 +1631,7 @@ impl AdiStudio {
                         }
                     });
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.cohost_gemini_input).password(true)
                         .hint_text("AIza... (boleh banyak, pisah koma/baris)"));
                     if ui.button(self.tr2("Save key", "Simpan key")).clicked() {
@@ -1641,6 +1654,7 @@ impl AdiStudio {
                         }
                     }
                 });
+              });
             });
         if !open {
             self.show_cohost = false;
