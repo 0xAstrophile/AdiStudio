@@ -814,7 +814,7 @@ impl AdiStudio {
             }
             _ => String::new(),
         };
-        let spoken = if read_text.is_empty() {
+        let spoken = if ev.preread || read_text.is_empty() {
             reply.clone()
         } else if ev.priority == cohost::Priority::Gift {
             format!("{read_text}. {reply}")
@@ -1177,8 +1177,14 @@ impl AdiStudio {
         if now < self.cohost_speaking_until || self.cohost_pending.is_some() || self.cohost_gemini_rx.is_some() {
             return;
         }
-        if now.duration_since(self.cohost_last_speak)
-            < Duration::from_secs(self.profile.cohost_cooldown_secs.max(2) as u64)
+        // Latency (1.0.32): real comments/gifts never wait out the
+        // idle cooldown; it only paces idle/social talk.
+        let urgent = self.cohost_queue.peek_priority()
+            .map(|p| p >= cohost::Priority::Comment)
+            .unwrap_or(false);
+        if !urgent
+            && now.duration_since(self.cohost_last_speak)
+                < Duration::from_secs(self.profile.cohost_cooldown_secs.max(1) as u64)
         {
             return;
         }
@@ -1199,6 +1205,30 @@ impl AdiStudio {
         // keys (previously only the first key was ever tried, so a
         // limited/dead first key silently meant template answers).
         if !cohost::load_gemini_keys().is_empty() {
+            // Latency pipeline: read the comment/gift aloud NOW
+            // (TTS synth+playback) while Gemini thinks, so the
+            // reply follows with no dead air.
+            let mut ev = ev;
+            if !self.profile.cohost_muted
+                && matches!(ev.priority, cohost::Priority::Comment | cohost::Priority::Gift)
+            {
+                let phrase = if ev.priority == cohost::Priority::Gift {
+                    let g = if ev.gift_name.trim().is_empty() { "gift" } else { ev.gift_name.trim() };
+                    format!("{} kirim {g}.", cohost::safe_name(&ev.user))
+                } else {
+                    format!("Komentar dari {}: {}.", cohost::safe_name(&ev.user), ev.text.trim())
+                };
+                if self.tts.is_none() {
+                    self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                }
+                if let Some(tts) = &self.tts {
+                    *tts.volume.lock().unwrap() = self.profile.cohost_volume;
+                    *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
+                    tts.speak(&phrase);
+                }
+                ev.preread = true;
+                self.cohost_last_speak = Instant::now();
+            }
             let prompt = self.cohost_brain().gemini_prompt(&ev);
             let (_, max_chars, max_tokens) = cohost::Brain::reply_budget(&ev);
             let (tx, rx) = mpsc::channel();
@@ -1711,14 +1741,29 @@ impl AdiStudio {
     fn toggle_stream(&mut self) {
         let streaming = self.engine.stats.lock().unwrap().streaming;
         if streaming {
+            // Stop NOW (Ximena 00:51): RTMP disconnect immediately,
+            // UI Offline at once, platform room finish in parallel
+            // with her own session. No waiting on platform timeout,
+            // no hanging button.
             self.engine.send(EngineCmd::StopStream);
+            {
+                let mut st = self.engine.stats.lock().unwrap();
+                st.streaming = false;
+                st.dual_streaming = false;
+            }
             self.pause_live = false;
-            // No verified room/finish endpoint (only finish_abnormal
-            // is documented, params unverified): LIVE ends shortly
-            // after the push stops, not instantly. Say so honestly.
-            self.notice = Some(
-                "Streaming stopped. LIVE ends shortly after the push stops (platform timeout), not instantly.".into(),
-            );
+            self.live.disconnect();
+            if let Some(sess) = self.session.clone() {
+                if sess.is_logged_in() {
+                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                    if !room_id.is_empty() {
+                        std::thread::spawn(move || {
+                            let _ = platform::finish_broadcast(&sess, &room_id);
+                        });
+                    }
+                }
+            }
+            self.notice = Some(self.tr2("LIVE stopped.", "LIVE dihentikan.").into());
         } else {
             if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
                 // Account path first: a logged-in user never needs

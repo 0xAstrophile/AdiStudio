@@ -22,6 +22,13 @@ https://github.com/0xAstrophile/AdiStudio/releases
 - Mouth syncs to the real TTS audio envelope per 33 ms frame:
   voice starts -> mouth moves, pauses/stops -> mouth closes.
   No timer guessing.
+- Fast comment response: newest comment jumps the queue (stale
+  comments dropped), comments/gifts skip the idle cooldown, the
+  comment is read aloud while Gemini thinks, fastest Gemini model
+  first with shorter timeouts/backoff.
+- Stop Streaming stops now: RTMP disconnects and UI goes Offline
+  immediately; the platform LIVE room is finished in parallel with
+  the owner's session instead of waiting for the push timeout.
 - Event dedupe: chat/gift/like/share/follow/join arriving via
   both websocket and DOM reader (or initial batch + live) are
   shown and answered once (kind+user+content within 15-20 s).

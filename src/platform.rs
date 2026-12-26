@@ -423,7 +423,7 @@ pub fn https_request_pooled(
         pool.get_or_insert_with(HashMap::new).remove(host)
     };
     if io.is_none() {
-        io = Some(tls_connect_timed(host, Duration::from_secs(8), Duration::from_secs(20))?);
+        io = Some(tls_connect_timed(host, Duration::from_secs(4), Duration::from_secs(10))?);
     }
     let mut io = io.unwrap();
     let mut hdrs: Vec<(String, String)> = headers.to_vec();
@@ -2605,6 +2605,36 @@ pub fn update_broadcast(
     } else {
         Err(format!(
             "Broadcast update refused: {}",
+            json["message"].as_str().unwrap_or("unknown")
+        ))
+    }
+}
+
+/// End the LIVE room on the platform with the owner's own session
+/// (1.0.32: Stop Streaming must stop now, not wait for the push
+/// timeout). Tries the documented finish_abnormal endpoint; the
+/// caller disconnects RTMP immediately regardless of the result.
+pub fn finish_broadcast(session: &Session, room_id: &str) -> Result<String, String> {
+    if room_id.trim().is_empty() {
+        return Err("room id kosong".into());
+    }
+    let body = format!("room_id={}", url_encode(room_id));
+    let mut headers = auth_headers(session);
+    headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
+    let resp = https_request(
+        "POST",
+        "webcast.tiktok.com",
+        "/webcast/room/finish_abnormal/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en",
+        &headers,
+        Some(body.as_bytes()),
+    )?;
+    let json = resp.json()?;
+    let code = json["status_code"].as_i64().unwrap_or(-1);
+    if code == 0 {
+        Ok("LIVE room finished on platform".into())
+    } else {
+        Err(format!(
+            "Platform finish refused: {}",
             json["message"].as_str().unwrap_or("unknown")
         ))
     }

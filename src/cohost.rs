@@ -83,11 +83,14 @@ pub struct Event {
     pub avatar_url: String,
     /// Gift coin/diamond value when known (0 = unknown).
     pub gift_coins: u64,
+    /// Comment already read aloud while Gemini was thinking
+    /// (latency pipeline); speak only the reply then.
+    pub preread: bool,
 }
 impl Event {
     pub fn new(user: &str, text: &str, priority: Priority) -> Self {
         Self { user: user.into(), text: text.into(), priority,
-               gift_name: String::new(), avatar_url: String::new(), gift_coins: 0 }
+               gift_name: String::new(), avatar_url: String::new(), gift_coins: 0, preread: false }
     }
 }
 
@@ -606,13 +609,25 @@ impl Queue {
         if self.seen.len() > 4000 {
             self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(20));
         }
-        // Insert keeping priority order (gift front), FIFO within.
+        // Insert keeping priority order (gift front). Comments are
+        // LIFO (newest first, 1.0.32 latency): a fresh comment must
+        // not wait behind a long stale queue; older comments beyond
+        // the newest five are dropped instead of answered late.
         let pos = self
             .items
             .iter()
             .position(|e| e.priority < ev.priority)
             .unwrap_or(self.items.len());
         self.items.insert(pos, ev);
+        let mut comments = 0;
+        self.items.retain(|e| {
+            if e.priority == Priority::Comment {
+                comments += 1;
+                comments <= 5
+            } else {
+                true
+            }
+        });
         while self.items.len() > 30 {
             self.items.pop_back();
         }
@@ -647,6 +662,9 @@ impl Queue {
     }
     pub fn pop(&mut self) -> Option<Event> {
         self.items.pop_front()
+    }
+    pub fn peek_priority(&self) -> Option<Priority> {
+        self.items.front().map(|e| e.priority)
     }
     pub fn len(&self) -> usize {
         self.items.len()
@@ -905,11 +923,13 @@ pub fn masked_key(key: &str) -> String {
 /// retired) automatically tries the next model instead of failing
 /// the reply (Ximena 22:53: pinned 2.0-flash retired under her).
 pub const GEMINI_MODELS: [&str; 5] = [
+    // Fastest first for live comment latency (1.0.32); heavier
+    // models remain as automatic fallback on 404/429/503.
+    "gemini-2.5-flash-lite",
+    "gemini-flash-lite-latest",
     "gemini-3.8-flash",
     "gemini-flash-latest",
     "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-lite-latest",
 ];
 static GEMINI_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static GEMINI_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -1033,7 +1053,7 @@ pub fn gemini_reply_budget(key: &str, prompt: &str, max_tokens: u32, max_chars: 
             // then the next (lighter) model on the SAME key before
             // key rotation ever sees the failure.
             set_gemini_status(format!("Gemini {model} dicoba (model sebelumnya penuh/gangguan)…"));
-            std::thread::sleep(std::time::Duration::from_millis(500 * mi as u64));
+            std::thread::sleep(std::time::Duration::from_millis(200 * mi as u64));
         } else {
             set_gemini_status(format!("Menghubungi Gemini ({model})…"));
         }
@@ -1043,7 +1063,7 @@ pub fn gemini_reply_budget(key: &str, prompt: &str, max_tokens: u32, max_chars: 
                     "Koneksi ke Google gagal, mencoba ulang ({}/{}) model {model}…",
                     attempt + 1, 3
                 ));
-                std::thread::sleep(std::time::Duration::from_millis([800, 2000, 4000][attempt - 1]));
+                std::thread::sleep(std::time::Duration::from_millis([300, 800, 2000][attempt - 1]));
             }
             match gemini_call_model(key, model, prompt, max_tokens) {
                 Ok(r) => { set_gemini_status(String::new()); return Ok(trim_reply(&r, max_chars)); }
@@ -1209,7 +1229,7 @@ mod tests {
     }
     #[test]
     fn gemini_models_current_first_no_retired() {
-        assert_eq!(GEMINI_MODELS[0], "gemini-3.8-flash");
+        assert_eq!(GEMINI_MODELS[0], "gemini-2.5-flash-lite", "fastest model first for live latency");
         assert!(!GEMINI_MODELS.iter().any(|m| m.contains("2.0-flash")));
         assert!(human_net_error("os error 10060").contains("timeout"));
         assert!(human_net_error("DNS gagal").contains("DNS"));
@@ -1424,7 +1444,7 @@ pub fn parse_dom_payload(payload: &str) -> (Vec<Event>, String) {
                 } else {
                     (Priority::Comment, String::new())
                 };
-            events.push(Event { avatar_url: item["avatar"].as_str().unwrap_or("").trim().to_string(), ..Event { user, text, priority, gift_name, avatar_url: String::new(), gift_coins: 0 } });
+            events.push(Event { avatar_url: item["avatar"].as_str().unwrap_or("").trim().to_string(), ..Event { user, text, priority, gift_name, avatar_url: String::new(), gift_coins: 0, preread: false } });
         }
     }
     let stage = if !url.contains("/live") {

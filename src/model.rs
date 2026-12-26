@@ -787,7 +787,7 @@ pub fn default_cohost_persona() -> String { "adi-ai".into() }
 pub fn default_cohost_persona_text() -> String {
     crate::cohost::DEFAULT_PERSONA_TEXT.into()
 }
-pub fn default_cohost_cooldown() -> u32 { 8 }
+pub fn default_cohost_cooldown() -> u32 { 2 }
 pub fn default_cohost_volume() -> f32 { 1.0 }
 pub fn default_cohost_color() -> String { "orange".into() }
 pub fn default_cohost_style() -> String { "head".into() }
