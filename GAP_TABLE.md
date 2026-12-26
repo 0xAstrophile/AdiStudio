@@ -186,3 +186,22 @@ explicitly accepted by Ximena as permanent.
   status lines in Sign In. Regression test
   wal_replay_applies_latest_pages. Import STILL unproven on her
   laptop until she retries.
+
+## 1.0.11 updater + locked Brave + QR research (2026-12-26)
+- Updater root cause: installer download reused https_request with
+  8 MiB cap; 18.6 MiB installer always failed "Platform response
+  too large". Fixed: https_download streaming (content-length/
+  chunked/EOF), installer cap 64 MiB to .part + incremental SHA256,
+  sums cap 64 KiB, JSON cap stays 8 MiB. Tests:
+  stream_body_content_length_over_8mib_and_cap,
+  stream_body_chunked_and_truncated,
+  sha256_incremental_matches_one_shot. 1.0.9/1.0.10 must update
+  manually once.
+- Locked Brave: read_shared with share_mode(0x7) on Windows for
+  Cookies + -wal; scan report summarized (counts, v20 named).
+  Test summarize_scan_collapses_many_profiles.
+- QR: RESEARCH_111_QR.md. Hexer-7 (unlicensed, facts only) +
+  twitcher (real visible Chrome, error 7 = wait, don't reload).
+  Adopted Firefox UA/Accept/Content-Type, immediate first poll,
+  escalating backoff + stop after 8 limited polls, diag status
+  (cookie names, csrf issued?). QR STILL unproven; cooldown likely.

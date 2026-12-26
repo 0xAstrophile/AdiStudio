@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -179,13 +179,12 @@ impl HttpResponse {
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-pub fn https_request(
-    method: &str,
-    host: &str,
-    path_and_query: &str,
-    headers: &[(String, String)],
-    body: Option<&[u8]>,
-) -> Result<HttpResponse, String> {
+
+/// Cap for ordinary platform/API JSON responses. Asset downloads must
+/// NOT use this path; see `https_download` with its own explicit cap.
+pub const PLATFORM_RESPONSE_CAP: usize = 8 * 1024 * 1024;
+
+fn tls_connect(host: &str) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
     let addr = (host, 443)
         .to_socket_addrs()
         .map_err(|e| format!("Could not resolve {host}: {e}"))?
@@ -193,7 +192,7 @@ pub fn https_request(
         .ok_or_else(|| format!("Could not resolve {host}"))?;
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("Could not connect to {host}: {e}"))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -204,10 +203,26 @@ pub fn https_request(
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| "Invalid host")?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS setup failed: {e}"))?;
-    let mut io = rustls::StreamOwned::new(conn, tcp);
-    let mut req = format!(
-        "{method} {path_and_query} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n"
-    );
+    Ok(rustls::StreamOwned::new(conn, tcp))
+}
+
+fn write_request<W: Write>(
+    io: &mut W,
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<(), String> {
+    let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    let mut req = format!("{method} {path_and_query} HTTP/1.1\r\nHost: {host}\r\n");
+    if !has("user-agent") {
+        req.push_str(&format!("User-Agent: {USER_AGENT}\r\n"));
+    }
+    if !has("accept") {
+        req.push_str("Accept: application/json, text/plain, */*\r\n");
+    }
+    req.push_str("Connection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -222,16 +237,180 @@ pub fn https_request(
             .map_err(|e| format!("Request failed: {e}"))?;
     }
     io.flush().ok();
+    Ok(())
+}
+
+pub fn https_request(
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, String> {
+    let mut io = tls_connect(host)?;
+    write_request(&mut io, method, host, path_and_query, headers, body)?;
     // Cap response at 8 MiB; a broken/hostile endpoint must not OOM us.
     let mut raw = Vec::new();
-    let mut limited = io.take(8 * 1024 * 1024 + 1);
+    let mut limited = io.take(PLATFORM_RESPONSE_CAP as u64 + 1);
     limited
         .read_to_end(&mut raw)
         .map_err(|e| format!("Reading platform response failed: {e}"))?;
-    if raw.len() > 8 * 1024 * 1024 {
+    if raw.len() > PLATFORM_RESPONSE_CAP {
         return Err("Platform response too large".into());
     }
     parse_http_response(&raw)
+}
+
+pub struct DownloadOutcome {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub bytes_written: u64,
+}
+
+/// Stream an HTTPS GET body to `out` without buffering it in memory.
+/// Only a 200 body is written; redirects/errors return status+headers
+/// so the caller can follow `Location`. `max_bytes` is a hard cap:
+/// exceeding it (declared Content-Length or actual bytes) is an error
+/// naming the cap, and the caller must discard the partial output.
+pub fn https_download(
+    host: &str,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    max_bytes: u64,
+    out: &mut dyn Write,
+) -> Result<DownloadOutcome, String> {
+    let io = tls_connect(host)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, io);
+    write_request(reader.get_mut(), "GET", host, path_and_query, headers, None)?;
+    // Read header block (bounded).
+    let mut head = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("Reading download headers failed: {e}"))?;
+        if n == 0 {
+            return Err("Download connection closed before headers".into());
+        }
+        head.extend_from_slice(&line);
+        if head.len() > 64 * 1024 {
+            return Err("Download response headers too large".into());
+        }
+        if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
+            break;
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head).to_string();
+    let mut lines = head_text.lines();
+    let status: u16 = lines
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or("Download sent an invalid HTTP status")?;
+    let mut resp_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.insert(k.trim().to_lowercase(), v.trim().to_owned());
+        }
+    }
+    if status != 200 {
+        return Ok(DownloadOutcome { status, headers: resp_headers, bytes_written: 0 });
+    }
+    let written = stream_body(&mut reader, &resp_headers, max_bytes, out)?;
+    Ok(DownloadOutcome { status, headers: resp_headers, bytes_written: written })
+}
+
+/// Copy an HTTP body (Content-Length, chunked, or read-to-EOF) to
+/// `out` in bounded chunks, enforcing `max_bytes`.
+fn stream_body<R: BufRead>(
+    reader: &mut R,
+    headers: &HashMap<String, String>,
+    max_bytes: u64,
+    out: &mut dyn Write,
+) -> Result<u64, String> {
+    let mut written: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    let mut push = |chunk: &[u8], written: &mut u64, out: &mut dyn Write| -> Result<(), String> {
+        if *written + chunk.len() as u64 > max_bytes {
+            return Err(format!(
+                "download exceeds the {} MiB safety cap; refusing",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        out.write_all(chunk)
+            .map_err(|e| format!("Writing download failed: {e}"))?;
+        *written += chunk.len() as u64;
+        Ok(())
+    };
+    if headers
+        .get("transfer-encoding")
+        .map(|v| v.contains("chunked"))
+        .unwrap_or(false)
+    {
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).map_err(|e| format!("Reading download failed: {e}"))? == 0 {
+                return Err("Download ended inside a chunk header".into());
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
+                .map_err(|_| "Download sent an invalid chunk size")?;
+            if size == 0 {
+                break;
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let n = reader
+                    .read(&mut buf[..want])
+                    .map_err(|e| format!("Reading download failed: {e}"))?;
+                if n == 0 {
+                    return Err("Download ended early (truncated chunk)".into());
+                }
+                push(&buf[..n], &mut written, out)?;
+                remaining -= n;
+            }
+            // trailing CRLF after each chunk
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).map_err(|_| "Download ended after a chunk")?;
+        }
+        return Ok(written);
+    }
+    if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<u64>().ok()) {
+        if len > max_bytes {
+            return Err(format!(
+                "download is {} MiB, over the {} MiB safety cap; refusing",
+                len / (1024 * 1024),
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = reader
+                .read(&mut buf[..want])
+                .map_err(|e| format!("Reading download failed: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "Download ended early: got {written} of {len} bytes"
+                ));
+            }
+            push(&buf[..n], &mut written, out)?;
+            remaining -= n as u64;
+        }
+        return Ok(written);
+    }
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Reading download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        push(&buf[..n], &mut written, out)?;
+    }
+    Ok(written)
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
@@ -470,6 +649,41 @@ mod tests {
         assert_eq!(super::backoff_delay(9).as_secs(), 30);
     }
 
+    #[test]
+    fn stream_body_content_length_over_8mib_and_cap() {
+        // Regression 2026-12-26: 18.6 MiB installer hit the 8 MiB
+        // platform JSON cap. Streaming path must accept >8 MiB under
+        // its own 64 MiB cap and refuse over-cap honestly.
+        let data = vec![7u8; 18 * 1024 * 1024 + 123];
+        let mut headers = HashMap::new();
+        headers.insert("content-length".to_string(), data.len().to_string());
+        let mut out = Vec::new();
+        let n = stream_body(&mut &data[..], &headers, 64 * 1024 * 1024, &mut out).unwrap();
+        assert_eq!(n, data.len() as u64);
+        assert_eq!(out, data);
+        let mut out2 = Vec::new();
+        let err = stream_body(&mut &data[..], &headers, 8 * 1024 * 1024, &mut out2).unwrap_err();
+        assert!(err.contains("safety cap"), "{err}");
+        assert!(out2.is_empty());
+    }
+
+    #[test]
+    fn stream_body_chunked_and_truncated() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let mut headers = HashMap::new();
+        headers.insert("transfer-encoding".to_string(), "chunked".to_string());
+        let mut out = Vec::new();
+        let n = stream_body(&mut &raw[..], &headers, 1024, &mut out).unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(out, b"hello world");
+        let mut h2 = HashMap::new();
+        h2.insert("content-length".to_string(), "100".to_string());
+        let mut out2 = Vec::new();
+        assert!(stream_body(&mut &b"short"[..], &h2, 1024, &mut out2)
+            .unwrap_err()
+            .contains("ended early"));
+    }
+
     use super::*;
 
     #[test]
@@ -605,6 +819,9 @@ mod tests {
         assert_eq!(
             headers,
             vec![
+                ("User-Agent".to_string(), QR_USER_AGENT.to_string()),
+                ("Accept".to_string(), "application/json, text/javascript".to_string()),
+                ("Content-Type".to_string(), "application/x-www-form-urlencoded".to_string()),
                 ("Cookie".to_string(),
                  "ttwid=ttwid-fixture; passport_csrf_token=csrf-fixture".to_string()),
                 ("x-tt-passport-csrf-token".to_string(), "csrf-fixture".to_string()),
@@ -1305,6 +1522,19 @@ pub fn qr_check_path(token: &str) -> String {
 /// Check-poll headers: cookie-only (ttwid + passport_csrf_token,
 /// in that order) + CSRF header. No Referer/Origin, no other
 /// cookies (msToken/tt_csrf_token/etc. must not be sent).
+/// Header shape of the proven reference implementation
+/// (RESEARCH_111_QR.md): Firefox UA, JSON Accept, form
+/// Content-Type even on the GET check.
+pub const QR_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:129.0) Gecko/20100101 Firefox/129.0";
+pub fn qr_base_headers() -> Vec<(String, String)> {
+    vec![
+        ("User-Agent".into(), QR_USER_AGENT.into()),
+        ("Accept".into(), "application/json, text/javascript".into()),
+        ("Content-Type".into(), "application/x-www-form-urlencoded".into()),
+    ]
+}
+
 pub fn qr_check_headers(session: &Session) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for name in ["ttwid", "passport_csrf_token"] {
@@ -1312,7 +1542,7 @@ pub fn qr_check_headers(session: &Session) -> Vec<(String, String)> {
             pairs.push(format!("{name}={v}"));
         }
     }
-    let mut headers = Vec::new();
+    let mut headers = qr_base_headers();
     if !pairs.is_empty() {
         headers.push(("Cookie".into(), pairs.join("; ")));
     }
@@ -1325,16 +1555,29 @@ pub fn qr_check_headers(session: &Session) -> Vec<(String, String)> {
 /// Reference poll cadence.
 pub const QR_POLL_MS: u64 = 700;
 
+/// Decisive QR diagnostic for status/Self-Test: cookie NAMES only
+/// (never values), whether passport_csrf_token was issued, hosts.
+/// error_code 7 with csrf=tidak means the platform never bound the
+/// token to a passport session for this IP (cooldown/risk), not a
+/// rendering problem; csrf=ya + error 7 points at attempt cooldown
+/// from repeated scans.
+pub fn qr_diag(qr: &QrLogin) -> String {
+    let mut names: Vec<&str> = qr.session.cookies.keys().map(|k| k.as_str()).collect();
+    names.sort_unstable();
+    format!(
+        "diag QR: cookie=[{}], passport_csrf_token={}, get=www.tiktok.com, check=web-va.tiktok.com, aid=1459",
+        names.join(","),
+        if qr.csrf_missing { "TIDAK diterbitkan" } else { "ya" }
+    )
+}
+
 /// Start QR login in reference order: bare POST get_qrcode first
 /// (passport_csrf_token arrives as Set-Cookie), then GET
 /// /login/qrcode to obtain ttwid. Only ttwid is taken from the
 /// second response so it cannot clobber the passport CSRF token.
 pub fn qr_login_start() -> Result<QrLogin, String> {
     let mut session = Session::default();
-    let headers = vec![(
-        "Content-Type".to_string(),
-        "application/x-www-form-urlencoded".to_string(),
-    )];
+    let headers = qr_base_headers();
     let resp = https_request("POST", "www.tiktok.com", qr_get_qrcode_path(), &headers, Some(b""))?;
     absorb_set_cookies(&mut session, &resp);
     let json = resp.json().map_err(|e| {
@@ -1342,7 +1585,7 @@ pub fn qr_login_start() -> Result<QrLogin, String> {
     })?;
     let (token, qr_url) = parse_qrcode_response(&json)?;
     if !session.cookies.contains_key("ttwid") {
-        if let Ok(resp) = https_request("GET", "www.tiktok.com", "/login/qrcode", &[], None) {
+        if let Ok(resp) = https_request("GET", "www.tiktok.com", "/login/qrcode", &qr_base_headers(), None) {
             for sc in &resp.set_cookies {
                 if let Some(pair) = sc.split(';').next() {
                     if let Some((k, v)) = pair.split_once('=') {

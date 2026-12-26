@@ -7,6 +7,13 @@ use std::path::PathBuf;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_PATH: &str = "/repos/0xAstrophile/AdiStudio/releases/latest";
+/// Separate download caps: the release JSON uses the platform client's
+/// 8 MiB cap, SHA256SUMS.txt is tiny, and the installer streams to a
+/// file under a 64 MiB cap (current installer ~18.6 MiB). Before
+/// 1.0.11 the installer went through the 8 MiB JSON path and every
+/// update failed with "Platform response too large".
+pub const SUMS_CAP_BYTES: u64 = 64 * 1024;
+pub const INSTALLER_CAP_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseInfo {
@@ -102,19 +109,30 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// Incremental SHA-256 so a streamed installer is hashed while it is
+/// written, never held whole in memory.
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+
+    fn compress(h: &mut [u32; 8], chunk: &[u8]) {
+        debug_assert_eq!(chunk.len(), 64);
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -158,38 +176,114 @@ pub fn sha256_hex(data: &[u8]) -> String {
             h[i] = h[i].wrapping_add(*v);
         }
     }
-    h.iter().map(|v| format!("{v:08x}")).collect()
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let want = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + want].copy_from_slice(&data[..want]);
+            self.buf_len += want;
+            data = &data[want..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.h, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        // Padding must not count toward total; feed bytes manually.
+        let mut pad = vec![0x80u8];
+        while (self.buf_len + pad.len()) % 64 != 56 {
+            pad.push(0);
+        }
+        pad.extend_from_slice(&bit_len.to_be_bytes());
+        let saved = self.total;
+        self.update(&pad);
+        self.total = saved;
+        debug_assert_eq!(self.buf_len, 0);
+        self.h.iter().map(|v| format!("{v:08x}")).collect()
+    }
 }
 
-/// Download `url` (https, follows one redirect hop to the asset CDN)
-/// through the app's rustls client. Returns body bytes.
-fn download(url: &str) -> Result<Vec<u8>, String> {
+impl std::io::Write for Sha256 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writer that tees bytes to a file and the running hash together.
+struct TeeWriter<'a> {
+    file: std::fs::File,
+    hasher: &'a mut Sha256,
+}
+impl std::io::Write for TeeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+/// Split an https URL into (host, path). Host may carry no port;
+/// GitHub asset URLs never do.
+fn split_https(url: &str) -> Result<(String, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("update URL is not https: {url}"))?;
+    Ok(match rest.split_once('/') {
+        Some((h, p)) => (h.to_owned(), format!("/{p}")),
+        None => (rest.to_owned(), "/".into()),
+    })
+}
+
+/// Stream `url` (https, follows redirects to the asset CDN) into
+/// `out` under a hard byte cap. Returns bytes written.
+fn download_to(url: &str, max_bytes: u64, out: &mut dyn std::io::Write) -> Result<u64, String> {
     let mut current = url.to_owned();
     for _ in 0..4 {
-        let rest = current
-            .strip_prefix("https://")
-            .ok_or_else(|| format!("update URL is not https: {current}"))?;
-        let (host, path) = match rest.split_once('/') {
-            Some((h, p)) => (h.to_owned(), format!("/{p}")),
-            None => (rest.to_owned(), "/".into()),
-        };
-        let resp = crate::platform::https_request(
-            "GET",
+        let (host, path) = split_https(&current)?;
+        let outcome = crate::platform::https_download(
             &host,
             &path,
             &[("Accept".into(), "application/octet-stream".into())],
-            None,
+            max_bytes,
+            out,
         )?;
-        if (300..400).contains(&resp.status) {
-            if let Some(loc) = resp.headers.get("location") {
+        if (300..400).contains(&outcome.status) {
+            if let Some(loc) = outcome.headers.get("location") {
                 current = loc.clone();
                 continue;
             }
+            return Err(format!("download redirect without Location (HTTP {})", outcome.status));
         }
-        if resp.status != 200 {
-            return Err(format!("download failed: HTTP {}", resp.status));
+        if outcome.status != 200 {
+            return Err(format!("download failed: HTTP {}", outcome.status));
         }
-        return Ok(resp.body);
+        return Ok(outcome.bytes_written);
     }
     Err("too many redirects downloading update".into())
 }
@@ -208,25 +302,48 @@ pub fn check_latest() -> Result<ReleaseInfo, String> {
     parse_release_json(&resp.json()?)
 }
 
-/// Download + verify the Setup asset. On success returns the verified
-/// installer path in the temp folder; on any mismatch the file is
-/// removed and an error returned. Never executes anything.
+/// Download + verify the Setup asset, streaming it to a `.part` file
+/// while hashing. On success returns the verified installer path in
+/// the temp folder; on any mismatch/over-cap/truncation the partial
+/// file is removed and an error returned. Never executes anything.
 pub fn download_verified_setup(info: &ReleaseInfo) -> Result<PathBuf, String> {
     if info.sums_url.is_empty() {
         return Err("release has no SHA256SUMS.txt; refusing unverified update".into());
     }
-    let sums = String::from_utf8_lossy(&download(&info.sums_url)?).into_owned();
+    let mut sums_bytes = Vec::new();
+    download_to(&info.sums_url, SUMS_CAP_BYTES, &mut sums_bytes)?;
+    let sums = String::from_utf8_lossy(&sums_bytes).into_owned();
     let expected = expected_hash(&sums, &info.setup_name)
         .ok_or("SHA256SUMS.txt has no entry for the Setup asset")?;
-    let bytes = download(&info.setup_url)?;
-    if !verify_bytes(&bytes, &expected) {
+    let path = std::env::temp_dir().join(format!("AdiStudio-Setup-{}.exe", info.version));
+    let part = path.with_extension("exe.part");
+    let result = (|| -> Result<String, String> {
+        let file = std::fs::File::create(&part)
+            .map_err(|e| format!("could not save update: {e}"))?;
+        let mut hasher = Sha256::new();
+        {
+            let mut tee = TeeWriter { file, hasher: &mut hasher };
+            download_to(&info.setup_url, INSTALLER_CAP_BYTES, &mut tee)?;
+            use std::io::Write as _;
+            tee.flush().map_err(|e| format!("could not save update: {e}"))?;
+        }
+        Ok(hasher.finalize_hex())
+    })();
+    let actual = match result {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    if actual != expected {
+        let _ = std::fs::remove_file(&part);
         return Err(format!(
             "SHA256 mismatch for {} (expected {expected}); update refused",
             info.setup_name
         ));
     }
-    let path = std::env::temp_dir().join(format!("AdiStudio-Setup-{}.exe", info.version));
-    std::fs::write(&path, &bytes).map_err(|e| format!("could not save update: {e}"))?;
+    std::fs::rename(&part, &path).map_err(|e| format!("could not save update: {e}"))?;
     Ok(path)
 }
 
@@ -247,6 +364,18 @@ mod tests {
             sha256_hex(&vec![b'a'; 1_000_000]),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+    #[test]
+    fn sha256_incremental_matches_one_shot() {
+        // Streamed installer hashing: odd-sized chunks, >8 MiB total.
+        let data: Vec<u8> = (0..(9 * 1024 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let mut h = Sha256::new();
+        for chunk in data.chunks(65_537) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize_hex(), sha256_hex(&data));
+        assert!(INSTALLER_CAP_BYTES > 18 * 1024 * 1024);
+        assert!(SUMS_CAP_BYTES < INSTALLER_CAP_BYTES);
     }
     #[test]
     fn version_compare() {

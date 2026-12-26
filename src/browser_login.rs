@@ -204,19 +204,57 @@ pub fn scan_browsers() -> (Option<(String, Session)>, Vec<String>) {
             ],
         );
     }
-    let mut report = Vec::new();
+    let mut no_session: Vec<String> = Vec::new();
+    let mut v20: Vec<String> = Vec::new();
+    let mut other_errors: Vec<String> = Vec::new();
     for p in &profiles {
         let label = format!("{} ({})", p.browser, p.profile_name);
         match import_from_profile(p) {
             Ok(Some(session)) => {
-                report.push(format!("{label}: sesi TikTok ditemukan"));
-                return (Some((label, session)), report);
+                return (
+                    Some((label.clone(), session)),
+                    vec![format!("{label}: sesi TikTok ditemukan")],
+                );
             }
-            Ok(None) => report.push(format!("{label}: tidak ada sesi TikTok")),
-            Err(e) => report.push(format!("{label}: {e}")),
+            Ok(None) => no_session.push(label),
+            Err(e) if e.contains("app-bound (v20)") => v20.push(label),
+            Err(e) => other_errors.push(format!("{label}: {e}")),
         }
     }
-    (None, report)
+    (None, summarize_scan(&no_session, &v20, &other_errors))
+}
+
+/// Collapse a many-profile scan into a short honest summary instead
+/// of a 20-line wall (2026-12-26: ~20 Brave profiles). Counts plus
+/// the profiles that matter; v20 stays explicitly named.
+pub fn summarize_scan(
+    no_session: &[String],
+    v20: &[String],
+    other_errors: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if !no_session.is_empty() {
+        out.push(format!(
+            "{} profil tanpa sesi TikTok ({})",
+            no_session.len(),
+            no_session.join(", ")
+        ));
+    }
+    if !v20.is_empty() {
+        out.push(format!(
+            "{} profil sesi TikTok-nya app-bound v20, tidak bisa dibaca AdiStudio ({}) — coba Edge/Firefox atau QR",
+            v20.len(),
+            v20.join(", ")
+        ));
+    }
+    out.extend(other_errors.iter().take(3).cloned());
+    if other_errors.len() > 3 {
+        out.push(format!("…dan {} profil lain error", other_errors.len() - 3));
+    }
+    if out.is_empty() {
+        out.push("tidak ada profil browser yang bisa dicek".into());
+    }
+    out
 }
 
 pub fn import_from_any_browser() -> Result<Option<(String, Session)>, String> {
@@ -402,35 +440,45 @@ impl Row {
     }
 }
 
+/// Read a file the browser may hold open. std::fs::copy/read uses
+/// default sharing and fails with os error 32 ("process cannot
+/// access the file") while Brave is running (proven 2026-12-26,
+/// ~20 Brave profiles). On Windows open with
+/// FILE_SHARE_READ|WRITE|DELETE so the live Cookies/-wal can be
+/// read without closing the browser.
+fn read_shared(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4)
+        opts.share_mode(0x7);
+    }
+    let mut f = opts.open(path)?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    Ok(data)
+}
+
 fn read_cookie_rows(db_path: &Path, table: &str) -> Result<Vec<Row>, String> {
-    // Copy first: the live DB is locked by the browser. Chromium
-    // cookie DBs run in WAL mode, so recent cookies (e.g. a fresh
-    // TikTok login while Brave stays open) live ONLY in the -wal
-    // sidecar until checkpoint. Copying just the main file made a
-    // logged-in Brave look logged-out (2026-12-26). Copy and
-    // replay the WAL too.
-    let tmp = std::env::temp_dir().join(format!(
-        "adistudio-cookies-{}-{}.db",
-        std::process::id(),
-        table
-    ));
-    std::fs::copy(db_path, &tmp)
-        .map_err(|e| format!("database cookie browser tidak bisa disalin: {e}"))?;
-    let data = std::fs::read(&tmp).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&tmp);
-    let mut data = data?;
-    let wal_path = db_path.with_extension("db-wal");
+    // Read (shared) rather than copy: the live DB is locked by the
+    // browser. Chromium cookie DBs run in WAL mode, so recent
+    // cookies (e.g. a fresh TikTok login while Brave stays open)
+    // live ONLY in the -wal sidecar until checkpoint. Reading just
+    // the main file made a logged-in Brave look logged-out
+    // (2026-12-26). Read and replay the WAL too.
+    let mut data = read_shared(db_path)
+        .map_err(|e| format!("database cookie browser tidak bisa dibaca: {e}"))?;
     let wal_alt = {
         let mut os = db_path.as_os_str().to_owned();
         os.push("-wal");
         PathBuf::from(os)
     };
-    for candidate in [&wal_alt, &wal_path] {
-        if let Ok(wal) = std::fs::read(candidate) {
-            if !wal.is_empty() {
-                data = apply_wal(data, &wal);
-                break;
-            }
+    if let Ok(wal) = read_shared(&wal_alt) {
+        if !wal.is_empty() {
+            data = apply_wal(data, &wal);
         }
     }
     parse_sqlite_table(&data, table)
@@ -754,6 +802,19 @@ fn parse_record(payload: &[u8]) -> Result<Vec<Value>, String> {
         out.push(value);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod summarize_tests {
+    #[test]
+    fn summarize_scan_collapses_many_profiles() {
+        let no: Vec<String> = (0..15).map(|i| format!("Brave (Profile {i})")).collect();
+        let v20 = vec!["Brave (Profile 16)".to_string(), "Brave (Profile 17)".into()];
+        let out = super::summarize_scan(&no, &v20, &[]);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].starts_with("15 profil tanpa sesi"));
+        assert!(out[1].contains("2 profil") && out[1].contains("v20"));
+    }
 }
 
 #[cfg(test)]

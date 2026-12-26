@@ -927,3 +927,14 @@ report from her laptop. Bar 100% NOT reached; do not claim/notify
   9265cc67f606426119cb54a07e89084b3af75dc83b7a2c3758ff0b03ceb4030d.
   Not pushed/published by this agent; parent handles GitHub.
   QR + automatic login remain unproven until her laptop retry.
+
+## 1.0.11 updater / locked Brave / QR research (2026-12-26)
+- Updater: installer streamed under 64 MiB cap + incremental SHA256;
+  sums 64 KiB; JSON 8 MiB. Root cause was 8 MiB cap on 18.6 MiB asset.
+- Brave locked DB: Windows share_mode(0x7) read of Cookies/-wal;
+  summarized scan report.
+- QR: RESEARCH_111_QR.md (Hexer-7 facts only/unlicensed, twitcher
+  real-browser pattern, error 7 = cooldown wait). Firefox header
+  shape, immediate first poll, escalating backoff/stop, diag status.
+  QR confirm still unproven.
+- Tests: cargo test 97 passed, 0 failed, 4 ignored.

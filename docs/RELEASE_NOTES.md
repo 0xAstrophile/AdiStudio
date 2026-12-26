@@ -1,29 +1,32 @@
-AdiStudio 1.0.9 — native Rust live studio for Windows (no Electron/WebView)
+AdiStudio 1.0.11 — native Rust live studio for Windows (no Electron/WebView)
 
-Exactness phase 3:
-- iPhone USB capture wired end-to-end (CoreDevice displayservice via
-  idevice, MIT pure Rust): usbmux discovery, Trust pairing guidance,
-  iOS 17.4+ + Developer Mode checks with exact fix steps, RTP/HEVC
-  depacketize, Media Foundation HEVC decode into the source pipeline,
-  Connect/Disconnect + live status in the iPhone USB popup. Honest
-  errors at every step; iPhone audio packets are counted, not decoded
-  yet (codec unconfirmed on device). Needs proof on a real
-  iPhone+laptop — not claimed hardware-proven.
-- Compact, neat UI: tighter spacing/padding everywhere, aligned docks,
-  consistent control heights, Scenes template buttons no longer
-  truncated.
-- Subtle modern animation: hover/press transitions, host notices
-  slide+fade, smooth meters. Restrained, no heavy repaint, low-spec
-  friendly.
-- Settings labels fully bilingual ID/EN (hotkey names included).
-- Real-account test fixes: live room resolve (data.user.roomId),
-  QR rate-limit (error_code 7) no longer kills QR login — it waits
-  with the platform message and backoff; honest warning when the
-  network gets no QR token (use Login Otomatis dari Browser, the
-  main path); Live Feed error now shows HTTP status + body size;
-  stopping stream honestly notes LIVE ends shortly after, not
-  instantly (no verified finish endpoint).
+Fixes from real-laptop evidence (2026-12-26):
+- In-app updater: the installer download no longer goes through the
+  8 MiB platform-JSON response cap that made every update fail with
+  "Platform response too large" (installer is ~18.6 MiB). It now
+  streams to a .part file under a 64 MiB cap, hashing SHA256 while
+  downloading; SHA256SUMS.txt has its own 64 KiB cap, release JSON
+  keeps the 8 MiB cap. Mismatch/over-cap/truncation deletes the
+  partial file and refuses. NOTE: 1.0.9/1.0.10 updaters are broken
+  by this bug, so install 1.0.11 manually once; updates work after.
+- Login Otomatis dari Browser: cookie databases are now opened with
+  Windows file sharing (FILE_SHARE_READ|WRITE|DELETE) instead of
+  copied, so locked Brave profiles (os error 32 while Brave is open)
+  can be read. Scan status is summarized by counts instead of a
+  20-profile wall; app-bound v20 profiles are still reported honestly.
+- QR login: header shape matched to proven GitHub implementations
+  (Firefox UA, JSON Accept, form Content-Type), first poll immediate
+  then 0.7s, error_code 7 now backs off hard and stops instead of
+  regenerating QRs (which extends the platform rate limit), and the
+  status shows diagnostics (cookie names only, whether
+  passport_csrf_token was issued, hosts). See RESEARCH_111_QR.md.
+  QR confirm is still NOT proven: repeated attempts can trigger a
+  platform cooldown; wait several minutes between tries. The proven
+  path is browser login + automatic import.
+
+97 tests passed.
 
 Honest limits: unofficial client, own account only,
-account-restriction risk; QR confirm and iPhone USB still need proof
-on your laptop/iPhone; 100% exact-match not claimed yet.
+account-restriction risk; QR confirm, automatic browser login, and
+iPhone USB still need proof on your laptop/iPhone; 100%
+exact-match not claimed yet.

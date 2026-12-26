@@ -3130,7 +3130,7 @@ impl AdiStudio {
                 .open(&mut open)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.heading("AdiStudio 1.0.10");
+                    ui.heading("AdiStudio 1.0.11");
                     ui.label(self.tr2("Lightweight native Rust live studio for Windows.", "Studio LIVE Rust native ringan untuk Windows."));
                     ui.label(self.tr2("Scenes, display/window/camera capture, audio mixer, MP4 recording and RTMP/RTMPS streaming with your own Server URL and stream key.", "Scene, capture layar/jendela/kamera, mixer audio, rekaman MP4 dan streaming RTMP/RTMPS dengan Server URL dan stream key milikmu."));
                     ui.add_space(6.0);
@@ -4595,6 +4595,7 @@ impl AdiStudio {
         std::thread::spawn(move || {
             // Auto-refresh: an expired QR is replaced without the
             // user touching anything.
+            let mut rate_limited_polls: u32 = 0;
             'outer: loop {
                 let mut qr = match platform::qr_login_start() {
                     Ok(qr) => qr,
@@ -4606,23 +4607,30 @@ impl AdiStudio {
                 if tx.send(QrEvent::Qr(qr.qr_url.clone())).is_err() {
                     return;
                 }
+                let diag = platform::qr_diag(&qr);
                 if qr.csrf_missing {
                     // Proven 2026-12-26: without passport_csrf_token
                     // the phone confirm is refused ("Couldn't log
                     // in"). Warn honestly; automatic login is main.
                     let _ = tx.send(QrEvent::Status(
-                        "Peringatan: platform tidak memberi token QR untuk jaringan ini, konfirmasi di HP bisa ditolak. Cara utama yang disarankan: Login Otomatis dari Browser di bawah.".into(),
+                        format!("Peringatan: platform tidak memberi token QR untuk jaringan ini, konfirmasi di HP bisa ditolak. Cara utama: Login Otomatis dari Browser. [{diag}]"),
                     ));
                 } else {
                     let _ = tx.send(QrEvent::Status(
-                        "Menunggu scan... QR otomatis diperbarui kalau kedaluwarsa.".into(),
+                        format!("Menunggu scan... QR otomatis diperbarui kalau kedaluwarsa. [{diag}]"),
                     ));
                 }
+                let mut first_poll = true;
                 loop {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(platform::QR_POLL_MS));
+                    // Reference polls immediately, then every 0.7s.
+                    if first_poll {
+                        first_poll = false;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(platform::QR_POLL_MS));
+                    }
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
@@ -4644,11 +4652,26 @@ impl AdiStudio {
                             ));
                         }
                         Ok(platform::QrPoll::Waiting(platform::QrStatus::RateLimited(desc))) => {
+                            rate_limited_polls += 1;
+                            // error_code 7 persisting across polls is
+                            // an attempt cooldown/risk limit (today:
+                            // repeated scans server+laptop). Hammering
+                            // new QRs only extends it: back off hard
+                            // and stop after ~8 limited polls so the
+                            // user waits minutes, not seconds.
+                            if rate_limited_polls >= 8 {
+                                let _ = tx.send(QrEvent::Error(format!(
+                                    "QR dibatasi platform terus ({desc}). Ini cooldown percobaan: berhenti scan dulu beberapa menit, lalu coba sekali. Jalur utama tetap Login Otomatis dari Browser. [{}]",
+                                    platform::qr_diag(&qr)
+                                )));
+                                return;
+                            }
                             let _ = tx.send(QrEvent::Status(format!(
-                                "Platform membatasi percobaan QR ({desc}). Menunggu dan mencoba lagi otomatis; atau pakai Login Otomatis dari Browser."
+                                "Platform membatasi percobaan QR ({desc}), percobaan terbatas ke-{rate_limited_polls}. Menunggu lebih lama (cooldown); atau pakai Login Otomatis dari Browser. [{}]",
+                                platform::qr_diag(&qr)
                             )));
-                            // Backoff beyond the normal 0.7s cadence.
-                            std::thread::sleep(Duration::from_millis(3500));
+                            let backoff = (3500u64 << rate_limited_polls.min(3)).min(30_000);
+                            std::thread::sleep(Duration::from_millis(backoff));
                         }
                         Ok(platform::QrPoll::Waiting(_)) => {}
                         Err(e) => {
@@ -6720,7 +6743,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Ctrl+1-9 switch scene, Ctrl+0 reset UI scale.", "Ctrl+1-9 ganti scene, Ctrl+0 reset skala UI.")).size(11.5).color(DIM));
                     }
                     SettingsTab::About => {
-                        ui.heading("AdiStudio 1.0.10");
+                        ui.heading("AdiStudio 1.0.11");
                         ui.label(self.tr2("Native Rust live studio. Not affiliated with TikTok or ByteDance.", "Studio LIVE Rust native. Tidak berafiliasi dengan TikTok atau ByteDance."));
                         ui.add_space(6.0);
                         if ui.button(self.tr2("Run Hardware Probe", "Jalankan Cek Hardware")).clicked() {
