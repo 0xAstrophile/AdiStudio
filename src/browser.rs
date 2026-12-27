@@ -698,7 +698,7 @@ fn session_inner(
                 if let Some(data) = params.get("data").and_then(|v| v.as_str()) {
                     if let Some(bytes) = base64_decode(data) {
                         if let Ok(img) = image::load_from_memory(&bytes) {
-                            let rgba = img.to_rgba8();
+                            let rgba = img.into_rgba8(); // 1.0.39: no extra copy
                             let (w, h) = (rgba.width(), rgba.height());
                             frames += 1;
                             got_frame = true;

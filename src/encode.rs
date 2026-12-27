@@ -181,17 +181,20 @@ impl Encoders {
                 .push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
         }
         let mut out = Vec::new();
-        while self.audio_buffer.len() >= 1024 * 2 {
-            let chunk: Vec<i16> = self.audio_buffer.drain(..1024 * 2).collect();
+        let mut consumed = 0;
+        while self.audio_buffer.len() - consumed >= 1024 * 2 {
+            // 1.0.39: encode from the buffer slice, drain once.
             match self
                 .audio
-                .push_frame_i16_raw(&chunk)
+                .push_frame_i16_raw(&self.audio_buffer[consumed..consumed + 1024 * 2])
                 .map_err(|e| format!("AAC encode failed: {e}"))?
             {
                 Some(au) => out.push(au),
                 None => {}
             }
+            consumed += 1024 * 2;
         }
+        self.audio_buffer.drain(..consumed);
         Ok(out)
     }
 }
@@ -216,16 +219,18 @@ impl AacTrackEncoder {
             self.buffer.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
         }
         let mut out = Vec::new();
-        while self.buffer.len() >= 1024 * 2 {
-            let chunk: Vec<i16> = self.buffer.drain(..1024 * 2).collect();
+        let mut consumed = 0;
+        while self.buffer.len() - consumed >= 1024 * 2 {
             if let Some(au) = self
                 .audio
-                .push_frame_i16_raw(&chunk)
+                .push_frame_i16_raw(&self.buffer[consumed..consumed + 1024 * 2])
                 .map_err(|e| format!("AAC encode failed: {e}"))?
             {
                 out.push(au);
             }
+            consumed += 1024 * 2;
         }
+        self.buffer.drain(..consumed);
         Ok(out)
     }
 }

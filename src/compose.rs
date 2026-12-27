@@ -322,17 +322,34 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
                 sx.min(img.width - 1) as usize
             })
             .collect();
+        // 1.0.39: upscaling (stage 540x960 -> output 720x1280)
+        // repeats source rows; copy the previous destination row
+        // with one memcpy instead of re-mapping every pixel.
+        let mut prev_sy: Option<usize> = None;
+        let mut prev_row_opaque = false;
         for yy in y_start..y_end {
             let mut v = (yy as f32 + 0.5 - dy) / dh;
             if !(0.0..1.0).contains(&v) { continue; }
             if src.flip_v { v = 1.0 - v; }
             let sy = ((sy0 + v * (sy1 - sy0)) as u32).min(img.height - 1) as usize;
-            let srow = sy * img.width as usize * 4;
             let drow = yy as usize * dst.width as usize * 4;
+            if prev_sy == Some(sy) && prev_row_opaque && yy > y_start {
+                let span = (x_end - x_start) as usize * 4;
+                let src_off = drow - dst.width as usize * 4 + x_start as usize * 4;
+                let dst_off = drow + x_start as usize * 4;
+                dst.rgba.copy_within(src_off..src_off + span, dst_off);
+                continue;
+            }
+            prev_sy = Some(sy);
+            prev_row_opaque = true;
+            let srow = sy * img.width as usize * 4;
             for (i, &sx) in cols.iter().enumerate() {
                 let si = srow + sx * 4;
                 let di = drow + (x_start as usize + i) * 4;
                 let a = img.rgba[si + 3];
+                if a != 255 {
+                    prev_row_opaque = false;
+                }
                 if a == 255 {
                     dst.rgba[di..di + 4].copy_from_slice(&img.rgba[si..si + 4]);
                 } else if a > 0 {
@@ -1824,7 +1841,40 @@ pub fn rgba_to_yuv420_into(frame: &Frame, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &
     y.resize(w * h, 0);
     u.resize((w / 2) * (h / 2), 0);
     v.resize((w / 2) * (h / 2), 0);
-    let px = &frame.rgba;
+    // 1.0.39: split row-pair bands across cores. YUV was ~2.9 ms
+    // of the ~6-8 ms encode path at 720x1280 single-threaded;
+    // a Ryzen 3 has 4 cores and the bands are independent.
+    let pairs = h / 2;
+    let threads = if w * h >= 540 * 960 && pairs >= 64 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        yuv420_band(&frame.rgba, y, u, v, w);
+        return;
+    }
+    let band = pairs.div_ceil(threads);
+    let px_bands: Vec<&[u8]> = frame.rgba.chunks(band * 2 * w * 4).collect();
+    let y_bands: Vec<&mut [u8]> = y.chunks_mut(band * 2 * w).collect();
+    let u_bands: Vec<&mut [u8]> = u.chunks_mut(band * (w / 2)).collect();
+    let v_bands: Vec<&mut [u8]> = v.chunks_mut(band * (w / 2)).collect();
+    std::thread::scope(|scope| {
+        for (((px, yb), ub), vb) in px_bands
+            .into_iter()
+            .zip(y_bands)
+            .zip(u_bands)
+            .zip(v_bands)
+        {
+            scope.spawn(move || yuv420_band(px, yb, ub, vb, w));
+        }
+    });
+}
+
+fn yuv420_band(px: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8], w: usize) {
     // Single pass over row pairs: Y for both rows + one chroma
     // sample per 2x2 block, chunk iterators (no bounds checks).
     let row_bytes = w * 4;
@@ -2196,14 +2246,51 @@ fn draw_counter(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
 /// RGBA -> NV12 (Y plane + interleaved UV) for Media Foundation
 /// hardware encoders.
 pub fn rgba_to_nv12(frame: &Frame) -> Vec<u8> {
-    let (y, u, v) = rgba_to_yuv420(frame);
-    let mut out = Vec::with_capacity(y.len() + u.len() * 2);
-    out.extend_from_slice(&y);
-    for i in 0..u.len() {
-        out.push(u[i]);
-        out.push(v[i]);
-    }
+    let mut out = Vec::new();
+    rgba_to_nv12_into(frame, &mut out);
     out
+}
+
+/// 1.0.39: NV12 straight into a reused buffer. The old path
+/// allocated Y/U/V planes plus the NV12 buffer every frame on
+/// the hardware-encoder path (AMD AMF via Media Foundation on
+/// her Ryzen laptop is exactly the path that must stay cheap).
+pub fn rgba_to_nv12_into(frame: &Frame, out: &mut Vec<u8>) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    out.resize(w * h + w * h / 2, 0);
+    let (y, uv) = out.split_at_mut(w * h);
+    nv12_band(&frame.rgba, y, uv, w);
+}
+
+fn nv12_band(px: &[u8], y: &mut [u8], uv: &mut [u8], w: usize) {
+    let row_bytes = w * 4;
+    for (pair, rows) in px.chunks_exact(row_bytes * 2).enumerate() {
+        let (top, bot) = rows.split_at(row_bytes);
+        let y_base = pair * 2 * w;
+        let c_base = pair * w;
+        for (col, (t, b)) in top.chunks_exact(8).zip(bot.chunks_exact(8)).enumerate() {
+            let (r0, g0, b0) = (t[0] as i32, t[1] as i32, t[2] as i32);
+            let (r1, g1, b1) = (t[4] as i32, t[5] as i32, t[6] as i32);
+            let (r2, g2, b2) = (b[0] as i32, b[1] as i32, b[2] as i32);
+            let (r3, g3, b3) = (b[4] as i32, b[5] as i32, b[6] as i32);
+            y[y_base + col * 2] =
+                (16 + ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8)).clamp(16, 235) as u8;
+            y[y_base + col * 2 + 1] =
+                (16 + ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8)).clamp(16, 235) as u8;
+            y[y_base + w + col * 2] =
+                (16 + ((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8)).clamp(16, 235) as u8;
+            y[y_base + w + col * 2 + 1] =
+                (16 + ((66 * r3 + 129 * g3 + 25 * b3 + 128) >> 8)).clamp(16, 235) as u8;
+            let r = r0 + r1 + r2 + r3;
+            let g = g0 + g1 + g2 + g3;
+            let b = b0 + b1 + b2 + b3;
+            uv[c_base + col * 2] =
+                (128 + ((-38 * r - 74 * g + 112 * b + 512) >> 10)).clamp(16, 240) as u8;
+            uv[c_base + col * 2 + 1] =
+                (128 + ((112 * r - 94 * g - 18 * b + 512) >> 10)).clamp(16, 240) as u8;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2290,6 +2377,23 @@ mod chatbox_tests {
     }
 
     #[test]
+    fn nv12_into_matches_planar_and_reuses() {
+        let mut f = Frame::new(64, 48);
+        for (i, px) in f.rgba.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[(i % 251) as u8, (i % 173) as u8, (i % 97) as u8, 255]);
+        }
+        let (y, u, v) = rgba_to_yuv420(&f);
+        let mut out = vec![0u8; 8];
+        rgba_to_nv12_into(&f, &mut out);
+        assert_eq!(out.len(), 64 * 48 * 3 / 2);
+        assert_eq!(&out[..y.len()], &y[..]);
+        for i in 0..u.len() {
+            assert_eq!(out[y.len() + i * 2], u[i]);
+            assert_eq!(out[y.len() + i * 2 + 1], v[i]);
+        }
+    }
+
+    #[test]
     #[ignore]
     fn bench_perf_1038() {
         // Synthetic stage frame with detail (gradient+noise-ish).
@@ -2341,5 +2445,12 @@ mod chatbox_tests {
         let t = std::time::Instant::now();
         for _ in 0..60 { rgba_to_yuv420_into(&frame2, &mut y, &mut u, &mut v); std::hint::black_box(&y); }
         println!("BENCH yuv420 integer into={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
+        let mut nv12 = Vec::new();
+        let t = std::time::Instant::now();
+        for _ in 0..60 { rgba_to_nv12_into(&frame2, &mut nv12); std::hint::black_box(&nv12); }
+        println!("BENCH nv12 into reused={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
+        let t = std::time::Instant::now();
+        for _ in 0..60 { std::hint::black_box(frame2.clone()); }
+        println!("BENCH frame clone 720x1280={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
     }
 }

@@ -353,7 +353,7 @@ fn decode_camera_buffer(
             // MJPEG cameras: decode the JPEG ourselves (nokhwa built
             // without its mozjpeg decoder for MSVC cross-builds)
             match image::load_from_memory(buffer.buffer()) {
-                Ok(img) => Ok(img.to_rgb8()),
+                Ok(img) => Ok(img.into_rgb8()),
                 Err(_) => Err(e),
             }
         }

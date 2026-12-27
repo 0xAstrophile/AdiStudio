@@ -272,6 +272,10 @@ struct AdiStudio {
     timer_started: Option<Instant>,
     last_event_seq: u64,
     alert_seen: Option<(u64, Instant, String)>,
+    /// 1.0.39: engine config sync throttle (profile clone cost).
+    last_cfg_sync: Instant,
+    last_cfg_scene: usize,
+    last_cfg_pause: bool,
     youtube_key: String,
     cast_addr: String,
     auto_rule_window: String,
@@ -487,6 +491,9 @@ impl AdiStudio {
             timer_started: None,
             last_event_seq: 0,
             alert_seen: None,
+            last_cfg_sync: Instant::now() - Duration::from_secs(1),
+            last_cfg_scene: usize::MAX,
+            last_cfg_pause: false,
             youtube_key: String::new(),
             cast_addr: String::new(),
             auto_rule_window: String::new(),
@@ -2899,13 +2906,12 @@ impl eframe::App for AdiStudio {
             self.profile.ui_scale_percent = 100;
             ctx.set_pixels_per_point(1.0);
         }
-        // sync engine config
+        // sync engine config (1.0.39: profile clone throttled to
+        // 4x/s; scene/pause changes sync immediately, alert text
+        // rides the same rebuild. Was: full profile clone on
+        // every UI repaint + full config clone every engine tick.)
         {
-            let mut cfg = self.engine.config.lock().unwrap();
-            cfg.profile = self.profile.clone();
-            cfg.program_scene = self.program_scene;
-            cfg.pause_live = self.pause_live;
-            cfg.alert_text = if self.profile.alert_box {
+            let alert_text = if self.profile.alert_box {
                 let latest = self
                     .live
                     .state
@@ -2936,6 +2942,20 @@ impl eframe::App for AdiStudio {
             } else {
                 String::new()
             };
+            let urgent = self.program_scene != self.last_cfg_scene
+                || self.pause_live != self.last_cfg_pause;
+            if urgent || self.last_cfg_sync.elapsed() >= Duration::from_millis(250) {
+                self.last_cfg_sync = Instant::now();
+                self.last_cfg_scene = self.program_scene;
+                self.last_cfg_pause = self.pause_live;
+                *self.engine.config.lock().unwrap() =
+                    std::sync::Arc::new(engine::EngineConfig {
+                        profile: self.profile.clone(),
+                        program_scene: self.program_scene,
+                        pause_live: self.pause_live,
+                        alert_text,
+                    });
+            }
         }
         if self.last_save.elapsed() > Duration::from_secs(5) && !self.demo {
             self.last_save = Instant::now();
@@ -3402,6 +3422,20 @@ impl eframe::App for AdiStudio {
                             "Encoder/CPU/RAM detail: Tools > Self-Test.",
                             "Detail encoder/CPU/RAM: Tools > Cek Mandiri.",
                         ));
+                        if stats.perf_level > 0 {
+                            ui.label(
+                                egui::RichText::new(self.tr2(
+                                    "CPU saver ON (video eased, audio full)",
+                                    "Hemat CPU aktif (video diringankan, audio tetap penuh)",
+                                ))
+                                .color(AMBER)
+                                .size(11.5),
+                            )
+                            .on_hover_text(self.tr2(
+                                "AdiStudio measured the CPU saturating and is shedding video frames in steps so audio stays smooth and lag does not pile up. It recovers by itself when there is headroom. Closing heavy apps (browser tabs) helps it recover faster.",
+                                "AdiStudio mengukur CPU jenuh dan membuang frame video bertahap supaya audio tetap lancar dan lag tidak menumpuk. Pulih sendiri saat CPU longgar. Menutup aplikasi berat (tab browser) membantu pulih lebih cepat.",
+                            ));
+                        }
                         if stats.streaming {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -9284,7 +9318,7 @@ impl AdiStudio {
                         ui.label(egui::RichText::new(self.tr2("Adaptive output", "Output adaptif")).strong().color(TEXT));
                         ui.label(
                             egui::RichText::new(
-                                self.tr2("When the encoder cannot keep up, dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.", "Saat encoder tidak sanggup mengikuti, frame yang terbuang dihitung di status bar. Tangga yang disarankan: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pilih preset di tab Video; 720p30 adalah bawaan aman untuk laptop spek rendah."),
+                                self.tr2("AdiStudio now measures CPU load live: when it saturates, video frames are shed in steps (status bar shows CPU saver ON) so audio stays smooth and lag never piles up; it recovers by itself. Dropped frames are counted in the status bar. Recommended ladder: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pick the preset in the Video tab; 720p30 is the safe default for low-spec laptops.", "AdiStudio sekarang mengukur beban CPU langsung: saat jenuh, frame video dibuang bertahap (status bar menampilkan Hemat CPU aktif) supaya audio tetap lancar dan lag tidak menumpuk; pulih sendiri saat longgar. Frame terbuang dihitung di status bar. Tangga yang disarankan: 1080p60 -> 1080p30 -> 720p60 -> 720p30. Pilih preset di tab Video; 720p30 adalah bawaan aman untuk laptop spek rendah."),
                             )
                             .size(11.5)
                             .color(DIM),
@@ -10124,7 +10158,13 @@ fn cli_modes(args: &[String]) -> Option<i32> {
         }
         {
             let mut cfg = engine.config.lock().unwrap();
-            cfg.profile = profile.clone();
+            let old = cfg.clone();
+            *cfg = std::sync::Arc::new(engine::EngineConfig {
+                profile: profile.clone(),
+                program_scene: old.program_scene,
+                pause_live: old.pause_live,
+                alert_text: old.alert_text.clone(),
+            });
         }
         std::thread::sleep(Duration::from_millis(250));
     }

@@ -3,6 +3,24 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.39
+- Performance round 3 + improv (Acer Aspire 3 Ryzen 3 target):
+  adaptive CPU governor measures whole-tick load live and sheds
+  video frames in steps when saturated (level 1: 2 of 3 frames,
+  level 2: every other), audio/keyframes never shed, hysteresis
+  recovery, status bar shows "Hemat CPU aktif" with what to do.
+  YUV conversion split across cores (2.93 -> 1.52 ms/frame
+  server-measured 720x1280); encode static 7.79 -> 6.39,
+  moving 6.18 -> 4.74 ms/frame; compose upscale 1.62 -> 1.25.
+  Clone elimination: idle-cache frame shared via Arc (was 3.7 MB
+  clone), replay buffer only when enabled (default off previously
+  cloned every encoded frame + held 30 s in RAM), NV12 into a
+  reused buffer for the hardware-encoder path, engine config
+  shared via Arc (was full profile clone per UI repaint + per
+  engine tick; sync throttled 4x/s, scene/pause instant), JPEG
+  decode without extra copy, AAC encode without per-frame collect.
+  Visuals, stage files, speech behaviour unchanged.
+
 ## 1.0.38
 - Performance round 2 (still lagging on her laptop, measured not
   guessed): stage browser renders 540x960 (was 720x1280, pixels

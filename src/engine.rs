@@ -49,6 +49,10 @@ pub struct EngineStats {
     pub encoded_frames: u64,
     pub fps_actual: f32,
     pub encoder_load_pct: f32,
+    /// 1.0.39 adaptive governor: 0 normal, 1/2 shedding video
+    /// frames to protect audio + responsiveness on low-spec CPUs.
+    pub perf_level: u8,
+    pub governor_skipped: u64,
     pub last_error: Option<String>,
     pub events: Vec<String>,
     pub dual_recording: bool,
@@ -124,7 +128,7 @@ pub fn multitrack_warning(
 }
 
 pub type SharedStats = Arc<Mutex<EngineStats>>;
-pub type SharedConfig = Arc<Mutex<EngineConfig>>;
+pub type SharedConfig = Arc<Mutex<Arc<EngineConfig>>>;
 pub type SharedProviders = Arc<Mutex<HashMap<u64, SharedProvider>>>;
 
 pub enum EngineCmd {
@@ -154,12 +158,12 @@ pub struct Engine {
 impl Engine {
     pub fn start(profile: Profile, audio: SharedAudio, providers: SharedProviders) -> Self {
         let stats: SharedStats = Arc::new(Mutex::new(EngineStats::default()));
-        let config: SharedConfig = Arc::new(Mutex::new(EngineConfig {
+        let config: SharedConfig = Arc::new(Mutex::new(Arc::new(EngineConfig {
             program_scene: profile.active_scene,
             profile,
             pause_live: false,
             alert_text: String::new(),
-        }));
+        })));
         let (tx, rx) = std::sync::mpsc::channel();
         let running = Arc::new(AtomicBool::new(true));
         let handle = {
@@ -244,7 +248,8 @@ struct Output {
     /// capture frame + HUD are unchanged and Adi AI is not
     /// speaking/gift-animating. Compose was running at full
     /// output fps even though the idle stage only changes ~8x/s.
-    compose_cache: Option<(u64, Frame)>,
+    compose_cache: Option<(u64, Arc<Frame>)>,
+    nv12_buf: Vec<u8>,
     audio_pts_samples: u64,
     audio_fed_samples: u64,
     last_pts_ms: u64,
@@ -339,6 +344,7 @@ impl Output {
             youtube_reconnect_rx: None,
             force_keyframe: false,
             compose_cache: None,
+            nv12_buf: Vec::new(),
             audio_pts_samples: 0,
             audio_fed_samples: 0,
             last_pts_ms: 0,
@@ -485,6 +491,58 @@ fn ensure_output(
     }
 }
 
+/// 1.0.39 adaptive performance governor. When the measured
+/// encode-path load stays saturated (Ryzen 3 laptop, software
+/// encode + three.js stage + UI all competing), shed video
+/// frames in steps instead of letting lag accumulate and audio
+/// stutter: level 1 encodes 2 of 3 frames, level 2 every other
+/// frame. Audio is never shed; keyframes are never shed;
+/// recovery needs sustained headroom (hysteresis, no flapping).
+#[derive(Default)]
+pub struct PerfGovernor {
+    pub level: u8,
+    ema_load: f32,
+    hot_streak: u32,
+    cool_streak: u32,
+}
+impl PerfGovernor {
+    pub fn update(&mut self, load_pct: f32) -> u8 {
+        self.ema_load = if self.ema_load == 0.0 {
+            load_pct
+        } else {
+            self.ema_load * 0.85 + load_pct * 0.15
+        };
+        if self.ema_load > 92.0 {
+            self.hot_streak += 1;
+            self.cool_streak = 0;
+        } else if self.ema_load < 62.0 {
+            self.cool_streak += 1;
+            self.hot_streak = 0;
+        } else {
+            self.hot_streak = 0;
+            self.cool_streak = 0;
+        }
+        if self.hot_streak >= 45 && self.level < 2 {
+            self.level += 1;
+            self.hot_streak = 0;
+        } else if self.cool_streak >= 180 && self.level > 0 {
+            self.level -= 1;
+            self.cool_streak = 0;
+        }
+        self.level
+    }
+    pub fn skip_video(&self, frame_index: u64, force_key: bool) -> bool {
+        if force_key {
+            return false;
+        }
+        match self.level {
+            1 => frame_index % 3 == 2,
+            2 => frame_index % 2 == 1,
+            _ => false,
+        }
+    }
+}
+
 fn run_engine(
     rx: std::sync::mpsc::Receiver<EngineCmd>,
     stats: SharedStats,
@@ -499,6 +557,8 @@ fn run_engine(
     let mut last_program_scene: Option<usize> = None;
     // (orientation, dual, preset, encoder pref) outputs were built for
     let mut last_output_cfg: Option<(Orientation, bool, OutputPreset, EncoderPref)> = None;
+    let mut governor = PerfGovernor::default();
+    let mut governor_skipped: u64 = 0;
     // Backoff for replay-only output creation: if creation fails
     // (e.g. Encoder = Hardware with no MF encoder), retrying every
     // 50 ms would spin and spam last_error. Retry at most every 5 s.
@@ -1005,6 +1065,13 @@ fn run_engine(
             let pts_ms = (out.audio_fed_samples * 1000 / audio::SAMPLE_RATE as u64)
                 .max(out.last_pts_ms + 1);
             out.last_pts_ms = pts_ms;
+            let force_key = out.force_keyframe || out.frame_index % (out.fps as u64 * 2) == 0;
+            // 1.0.39 governor: shed this video frame BEFORE compose
+            // when saturated. Audio below still encodes/sends.
+            let gov_skip = governor.skip_video(out.frame_index, force_key);
+            if gov_skip {
+                governor_skipped += 1;
+            }
             // 1.0.38 idle compose cache (see idle_compose_key).
             let cache_key = if cfg.pause_live
                 || transition.is_some()
@@ -1020,10 +1087,12 @@ fn run_engine(
                     .as_ref()
                     .map(|(k, f)| *k == cache_key.unwrap() && f.width == out.width && f.height == out.height)
                     .unwrap_or(false);
-            let mut frame = if cache_hit {
-                out.compose_cache.as_ref().unwrap().1.clone()
+            let mut frame: Option<Arc<Frame>> = if gov_skip {
+                None
+            } else if cache_hit {
+                Some(out.compose_cache.as_ref().unwrap().1.clone())
             } else if cfg.pause_live {
-                compose::render_scene_output(
+                Some(Arc::new(compose::render_scene_output(
                     &pause_scene(out.orientation),
                     &[],
                     out.preset,
@@ -1031,9 +1100,9 @@ fn run_engine(
                     &HashMap::new(),
                     &mut images,
                     profile.chatbox_message_limit,
-                )
+                )))
             } else {
-                compose::render_scene_output(
+                Some(Arc::new(compose::render_scene_output(
                     scene,
                     &profile.scenes,
                     out.preset,
@@ -1041,13 +1110,15 @@ fn run_engine(
                     &capture_frames,
                     &mut images,
                     profile.chatbox_message_limit,
-                )
+                )))
             };
             if let Some(k) = cache_key {
                 if !cache_hit {
-                    out.compose_cache = Some((k, frame.clone()));
+                    if let Some(f) = &frame {
+                        out.compose_cache = Some((k, f.clone()));
+                    }
                 }
-            } else {
+            } else if !gov_skip {
                 out.compose_cache = None;
             }
             if let (Some((from_scene, _, _)), Some(t)) = (&transition, transition_t) {
@@ -1061,28 +1132,39 @@ fn run_engine(
                         &mut images,
                         profile.chatbox_message_limit,
                     );
-                    frame = compose::transition_frame(profile.transition, &from_frame, &frame, t);
+                    if let Some(f) = &frame {
+                        frame = Some(Arc::new(compose::transition_frame(
+                            profile.transition,
+                            &from_frame,
+                            f,
+                            t,
+                        )));
+                    }
                 }
             }
             if profile.alert_box && !cfg.alert_text.is_empty() && !cfg.pause_live {
-                compose::draw_alert(&mut frame, &cfg.alert_text);
+                if let Some(f) = &mut frame {
+                    compose::draw_alert(Arc::make_mut(f), &cfg.alert_text);
+                }
             }
             if out.orientation == profile.orientation {
-                crate::vcam::publish_frame(&frame);
+                if let Some(f) = &frame {
+                    crate::vcam::publish_frame(f);
+                }
             }
-            let force_key = out.force_keyframe || out.frame_index % (out.fps as u64 * 2) == 0;
             out.force_keyframe = false;
             // 1.0.38: identical idle frame (compose cache hit) is
             // encoded at half rate; pts still comes from the audio
             // clock so players/RTMP see correct timing, and audio
             // below is never skipped. Speaking/gift frames are
             // never cache hits, so mouth motion keeps full fps.
-            let skip_encode = cache_hit && !force_key && out.frame_index % 2 == 1;
-            let video_result = if skip_encode {
+            let skip_encode = gov_skip || (cache_hit && !force_key && out.frame_index % 2 == 1);
+            let frame_ref = frame.as_deref();
+            let video_result = if skip_encode || frame_ref.is_none() {
                 Ok(Vec::new())
             } else if let Some(hw) = out.hw_encoder.as_mut() {
-                let nv12 = compose::rgba_to_nv12(&frame);
-                match hw.encode_nv12(&nv12, pts_ms, force_key) {
+                compose::rgba_to_nv12_into(frame_ref.unwrap(), &mut out.nv12_buf);
+                match hw.encode_nv12(&out.nv12_buf, pts_ms, force_key) {
                     Ok(list) if !list.is_empty() => Ok(list),
                     Ok(_) => Ok(Vec::new()),
                     Err(e) => {
@@ -1112,12 +1194,12 @@ fn run_engine(
                             stats.lock().unwrap().last_error = Some(format!(
                                 "Hardware encoder failed ({e}); using software"
                             ));
-                            out.encoders.encode_video(&frame, pts_ms, true)
+                            out.encoders.encode_video(frame_ref.unwrap(), pts_ms, true)
                         }
                     }
                 }
             } else {
-                out.encoders.encode_video(&frame, pts_ms, force_key)
+                out.encoders.encode_video(frame_ref.unwrap(), pts_ms, force_key)
             };
             match video_result {
                 Ok(encoded_list) => {
@@ -1223,15 +1305,21 @@ fn run_engine(
                                 }
                             }
                         }
-                        out.replay_asc = out.encoders.asc().to_vec();
-                        out.replay.push(crate::extras::ReplaySample {
-                            video_avcc: enc.avcc.clone(),
-                            sps: enc.sps.clone(),
-                            pps: enc.pps.clone(),
-                            keyframe: enc.keyframe,
-                            audio_aac: Vec::new(),
-                            pts_ms: enc.pts_ms,
-                        });
+                        // 1.0.39: replay buffer only when enabled.
+                        // Default replay_secs=0 previously still
+                        // cloned every encoded frame + held 30 s
+                        // of samples in RAM for nothing.
+                        if profile.replay_secs > 0 {
+                            out.replay_asc = out.encoders.asc().to_vec();
+                            out.replay.push(crate::extras::ReplaySample {
+                                video_avcc: enc.avcc.clone(),
+                                sps: enc.sps.clone(),
+                                pps: enc.pps.clone(),
+                                keyframe: enc.keyframe,
+                                audio_aac: Vec::new(),
+                                pts_ms: enc.pts_ms,
+                            });
+                        }
                         stats.lock().unwrap().encoded_frames += 1;
                     }
                 }
@@ -1255,7 +1343,9 @@ fn run_engine(
                                 },
                             );
                         }
-                        out.replay.push_audio(au.clone(), pts_ms);
+                        if profile.replay_secs > 0 {
+                            out.replay.push_audio(au.clone(), pts_ms);
+                        }
                         if let Some(client) = out.rtmp.as_ref() {
                             if out.headers_sent {
                                 if let Err(e) = client.send_audio(&au, pts_ms as u32) {
@@ -1376,7 +1466,12 @@ fn run_engine(
             st.fps_actual = 1.0 / elapsed.max(frame_dur).as_secs_f32();
             st.encoder_load_pct =
                 (encode_start.elapsed().as_secs_f32() / frame_dur.as_secs_f32() * 100.0).min(999.0);
+            st.perf_level = governor.level;
+            st.governor_skipped = governor_skipped;
         }
+        // Whole-tick load (compose+encode+audio+fanout), not
+        // just encode: that is what saturates her CPU.
+        governor.update(tick_start.elapsed().as_secs_f32() / frame_dur.as_secs_f32() * 100.0);
         let elapsed = tick_start.elapsed();
         if elapsed < frame_dur {
             std::thread::sleep(frame_dur - elapsed);
@@ -1537,6 +1632,29 @@ mod tests {
         assert_eq!(port.preset, OutputPreset::P1080_60);
         assert_eq!(land.encoders.width(), 1920);
         assert_eq!(port.encoders.height(), 1920);
+    }
+
+    #[test]
+    fn governor_sheds_only_when_saturated_and_recovers() {
+        let mut g = PerfGovernor::default();
+        // Healthy load: never sheds.
+        for _ in 0..300 {
+            assert_eq!(g.update(50.0), 0);
+        }
+        assert!(!g.skip_video(2, false));
+        // Saturated: steps up after sustained heat.
+        for _ in 0..200 {
+            g.update(120.0);
+        }
+        assert!(g.level >= 1);
+        assert!(g.skip_video(2, false) || g.skip_video(1, false));
+        // Keyframes never shed.
+        assert!(!g.skip_video(2, true));
+        // Recovery needs sustained headroom.
+        for _ in 0..600 {
+            g.update(40.0);
+        }
+        assert_eq!(g.level, 0);
     }
 
     #[test]
