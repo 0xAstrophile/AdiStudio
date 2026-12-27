@@ -214,7 +214,7 @@ impl OutputPreset {
     /// uplink queue (and therefore the audio) on home internet.
     pub fn safe_video_bitrate_kbps(self, requested: u32) -> u32 {
         let cap = match (self.resolution, self.fps) {
-            (OutputResolution::P720, 0..=30) => 2800,
+            (OutputResolution::P720, 0..=30) => 2500,
             (OutputResolution::P720, _) => 3800,
             (OutputResolution::P1080, 0..=30) => 4500,
             (OutputResolution::P1080, _) => 6500,
@@ -986,6 +986,25 @@ impl Profile {
     /// in 1..=60 even without this.
     pub fn normalize_output_preset(&mut self) {
         self.fps = if self.fps > 45 { 60 } else { 30 };
+        // 1.0.42: old profiles still store the pre-1.0.34
+        // 4500 kbps default (Self-Test on Ximena's laptop:
+        // video=4500kbps target=4628kbps at 720x1280@30). The
+        // encode path already capped it silently, but Settings,
+        // the status bar and diagnostics kept showing 4500/4628,
+        // so nobody could tell what was really sent. Force the
+        // stored value itself down to the safe rate for the
+        // preset; the user can still raise it in Settings for
+        // the next start, and safe_video_bitrate_kbps still
+        // hard-caps whatever is stored.
+        let preset = self.output_preset();
+        let safe = preset.safe_video_bitrate_kbps(self.video_bitrate_kbps);
+        if self.video_bitrate_kbps > safe {
+            self.video_bitrate_kbps = if preset == OutputPreset::P720_30 {
+                preset.recommended_video_bitrate_kbps()
+            } else {
+                safe
+            };
+        }
     }
     /// Canvas size for the profile's orientation at the selected class.
     pub fn canvas_size(&self) -> (u32, u32) {
@@ -1078,8 +1097,20 @@ mod tests {
             6000
         );
         // Old 4500 kbps default is capped to the safe uplink rate.
-        assert_eq!(OutputPreset::P720_30.safe_video_bitrate_kbps(4500), 2800);
+        assert_eq!(OutputPreset::P720_30.safe_video_bitrate_kbps(4500), 2500);
         assert_eq!(OutputPreset::P720_30.safe_video_bitrate_kbps(2000), 2000);
+        // 1.0.42: a stored legacy 4500 kbps at 720p30 is forced
+        // down to the safe 2500 in the profile itself, so
+        // Settings/status/diagnostics stop showing 4500/4628.
+        let mut legacy = Profile::default();
+        legacy.video_bitrate_kbps = 4500;
+        legacy.normalize_output_preset();
+        assert_eq!(legacy.video_bitrate_kbps, 2500);
+        // A deliberately lower rate is left alone.
+        let mut low = Profile::default();
+        low.video_bitrate_kbps = 1800;
+        low.normalize_output_preset();
+        assert_eq!(low.video_bitrate_kbps, 1800);
     }
 
     #[test]

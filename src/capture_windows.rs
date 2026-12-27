@@ -105,72 +105,143 @@ pub fn run_capture(
     kind: SourceKind,
     device_id: &str,
 ) {
-    let (tx, rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
-    macro_rules! start {
-        ($target:expr) => {{
-            let settings = Settings::new(
-                $target,
-                CursorCaptureSettings::WithCursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Default,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                tx.clone(),
-            );
-            CapHandler::start_free_threaded(settings)
-        }};
+    // 1.0.42: publish method/status BEFORE touching WGC. The
+    // Self-Test probe on Ximena's laptop reported
+    // "method=? frames=0 size=0x0 last=-": the capture thread
+    // was stuck inside WGC start (Monitor::enumerate /
+    // start_free_threaded) before it ever wrote state, so the
+    // probe could not even say what was being attempted, and
+    // the BitBlt fallback (which only ran after start
+    // returned) never got a chance.
+    {
+        let mut st = state.lock().unwrap();
+        st.running = true;
+        st.error = None;
+        st.method = "Windows Graphics Capture (starting)".into();
+        st.status = Some("Memulai Windows Graphics Capture…".into());
     }
-    let control = if matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture) {
-        if device_id.trim().is_empty() {
+    let (tx, rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    // WGC start on its own thread with a watchdog: if it does
+    // not answer in 2.5 s, fall back to BitBlt instead of
+    // hanging the source (and the Self-Test probe) forever.
+    enum StartOutcome {
+        Control(
+            windows_capture::capture::CaptureControl<
+                CapHandler,
+                Box<dyn std::error::Error + Send + Sync>,
+            >,
+        ),
+        /// Honest user-facing error (no window chosen/found):
+        /// not a WGC failure, do not BitBlt over it.
+        UserError(String),
+        /// WGC itself failed: BitBlt fallback with this reason.
+        WgcFailed(String),
+    }
+    let (start_tx, start_rx) = mpsc::channel::<StartOutcome>();
+    {
+        let kind = kind;
+        let device_id = device_id.to_owned();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            macro_rules! start {
+                ($target:expr) => {{
+                    let settings = Settings::new(
+                        $target,
+                        CursorCaptureSettings::WithCursor,
+                        DrawBorderSettings::WithoutBorder,
+                        SecondaryWindowSettings::Default,
+                        MinimumUpdateIntervalSettings::Default,
+                        DirtyRegionSettings::Default,
+                        ColorFormat::Bgra8,
+                        tx.clone(),
+                    );
+                    CapHandler::start_free_threaded(settings)
+                }};
+            }
+            let outcome = if matches!(kind, SourceKind::WindowCapture | SourceKind::GameCapture) {
+                if device_id.trim().is_empty() {
+                    StartOutcome::UserError(
+                        "Belum ada window dipilih. Buka Properties source ini, pilih window game-nya."
+                            .into(),
+                    )
+                } else {
+                    let windows = Window::enumerate().unwrap_or_default();
+                    let target = windows
+                        .into_iter()
+                        .find(|w| w.title().map(|t| t == device_id).unwrap_or(false));
+                    match target {
+                        Some(w) => match start!(w) {
+                            Ok(c) => StartOutcome::Control(c),
+                            Err(e) => StartOutcome::WgcFailed(format!(
+                                "Windows Graphics Capture gagal start: {e}"
+                            )),
+                        },
+                        None => StartOutcome::UserError(format!(
+                            "Window tidak ditemukan: {device_id}. Buka window-nya, lalu pilih ulang di Properties."
+                        )),
+                    }
+                }
+            } else {
+                let idx: usize = device_id.parse().unwrap_or(0);
+                let monitors = Monitor::enumerate().unwrap_or_default();
+                match monitors.into_iter().nth(idx) {
+                    Some(m) => match start!(m) {
+                        Ok(c) => StartOutcome::Control(c),
+                        Err(e) => StartOutcome::WgcFailed(format!(
+                            "Windows Graphics Capture gagal start: {e}"
+                        )),
+                    },
+                    None => match Monitor::primary() {
+                        Ok(m) => match start!(m) {
+                            Ok(c) => StartOutcome::Control(c),
+                            Err(e) => StartOutcome::WgcFailed(format!(
+                                "Windows Graphics Capture gagal start: {e}"
+                            )),
+                        },
+                        Err(e) => {
+                            StartOutcome::WgcFailed(format!("No display found: {e}"))
+                        }
+                    },
+                }
+            };
+            let _ = start_tx.send(outcome);
+        });
+    }
+    let control = match start_rx.recv_timeout(std::time::Duration::from_millis(2500)) {
+        Ok(StartOutcome::Control(c)) => c,
+        Ok(StartOutcome::UserError(msg)) => {
             let mut st = state.lock().unwrap();
-            st.error = Some(
-                "Belum ada window dipilih. Buka Properties source ini, pilih window game-nya."
-                    .into(),
-            );
+            st.error = Some(msg);
             st.running = false;
             return;
         }
-        let windows = Window::enumerate().unwrap_or_default();
-        let target = windows
-            .into_iter()
-            .find(|w| w.title().map(|t| t == device_id).unwrap_or(false));
-        match target {
-            Some(w) => start!(w),
-            None => {
-                let mut st = state.lock().unwrap();
-                st.error = Some(format!("Window tidak ditemukan: {device_id}. Buka window-nya, lalu pilih ulang di Properties."));
-                st.running = false;
-                return;
-            }
+        Ok(StartOutcome::WgcFailed(reason)) => {
+            return bitblt_fallback(state, stop, kind, device_id, &reason);
         }
-    } else {
-        let idx: usize = device_id.parse().unwrap_or(0);
-        let monitors = Monitor::enumerate().unwrap_or_default();
-        match monitors.into_iter().nth(idx) {
-            Some(m) => start!(m),
-            None => match Monitor::primary() {
-                Ok(m) => start!(m),
-                Err(e) => {
-                    let mut st = state.lock().unwrap();
-                    st.error = Some(format!("No display found: {e}"));
-                    st.running = false;
-                    return;
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Reaper: if the stuck WGC start eventually returns
+            // a control, stop it so it does not capture forever
+            // behind the BitBlt fallback's back.
+            std::thread::spawn(move || {
+                if let Ok(StartOutcome::Control(c)) = start_rx.recv() {
+                    let _ = c.stop();
                 }
-            },
-        }
-    };
-    let control = match control {
-        Ok(c) => c,
-        Err(e) => {
-            // WGC unavailable (old GPU/driver/Windows): fall
-            // back to GDI BitBlt instead of a black canvas.
+            });
             return bitblt_fallback(
                 state,
                 stop,
                 kind,
                 device_id,
-                &format!("Windows Graphics Capture gagal start: {e}"),
+                "Windows Graphics Capture tidak merespons saat start",
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return bitblt_fallback(
+                state,
+                stop,
+                kind,
+                device_id,
+                "Windows Graphics Capture berhenti saat start",
             );
         }
     };

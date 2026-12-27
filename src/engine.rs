@@ -335,6 +335,8 @@ struct Output {
     /// output fps even though the idle stage only changes ~8x/s.
     compose_cache: Option<(u64, Arc<Frame>)>,
     nv12_buf: Vec<u8>,
+    /// Hardware-encoder input drops already counted into stats.
+    hw_dropped_seen: u64,
     audio_pts_samples: u64,
     audio_fed_samples: u64,
     last_pts_ms: u64,
@@ -441,6 +443,7 @@ impl Output {
             force_keyframe: false,
             compose_cache: None,
             nv12_buf: Vec::new(),
+            hw_dropped_seen: 0,
             audio_pts_samples: 0,
             audio_fed_samples: 0,
             last_pts_ms: 0,
@@ -1389,7 +1392,16 @@ fn run_engine(
                 Ok(Vec::new())
             } else if let Some(hw) = out.hw_encoder.as_mut() {
                 compose::rgba_to_nv12_into(frame_ref.unwrap(), &mut out.nv12_buf);
-                match hw.encode_nv12(&out.nv12_buf, pts_ms, force_key) {
+                let hw_result = hw.encode_nv12(&out.nv12_buf, pts_ms, force_key);
+                // Honest dropped-frame accounting for frames the
+                // hardware encoder shed to stay realtime (1.0.42).
+                let dropped_now = hw.dropped_input();
+                if dropped_now > out.hw_dropped_seen {
+                    poison_lock(&stats).dropped_frames +=
+                        dropped_now - out.hw_dropped_seen;
+                    out.hw_dropped_seen = dropped_now;
+                }
+                match hw_result {
                     Ok(list) if !list.is_empty() => Ok(list),
                     Ok(_) => Ok(Vec::new()),
                     Err(e) => {

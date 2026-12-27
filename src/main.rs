@@ -9234,11 +9234,18 @@ impl AdiStudio {
                         }
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new("Bitrate").strong().color(TEXT));
+                        // 1.0.42: cap the control itself at the
+                        // preset's safe rate so Settings can never
+                        // again show 4500 while encode sends 2500.
+                        let video_kbps_cap = self
+                            .profile
+                            .output_preset()
+                            .safe_video_bitrate_kbps(u32::MAX);
                         ui.horizontal(|ui| {
                             ui.label("Video kbps");
                             ui.add(
                                 egui::DragValue::new(&mut self.profile.video_bitrate_kbps)
-                                    .range(500..=12000)
+                                    .range(500..=video_kbps_cap)
                                     .speed(100),
                             );
                             ui.label("Audio kbps");

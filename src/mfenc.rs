@@ -152,6 +152,14 @@ impl MfH264Encoder {
     pub fn name(&self) -> &str {
         self.imp.name()
     }
+
+    /// Input frames dropped because the hardware encoder could
+    /// not accept them fast enough (queue full). Dropping a
+    /// video frame keeps LIVE realtime; erroring here used to
+    /// flip Auto mode to the software encoder mid-LIVE.
+    pub fn dropped_input(&self) -> u64 {
+        self.imp.dropped_input()
+    }
 }
 
 /// Vendor label guessed from an MFT friendly name.
@@ -313,10 +321,14 @@ pub fn self_test_hardware_encoder() -> Result<HwEncodeProbe, String> {
     }
     #[cfg(windows)]
     {
-        const FRAMES: u32 = 30;
+        // 60 frames: 30 was too short to separate encoder
+        // start-up latency from steady-state throughput.
+        const FRAMES: u32 = 60;
         let mut failed_attempts: Vec<String> = Vec::new();
         for (width, height) in [(720u32, 1280u32), (1280, 720), (640, 480)] {
-            let mut enc = match MfH264Encoder::new(width, height, 30, 4500, None) {
+            // The real LIVE rate (720p30 safe bitrate), not the
+            // old 4500 kbps default.
+            let mut enc = match MfH264Encoder::new(width, height, 30, 2500, None) {
                 Ok(enc) => enc,
                 Err(e) => {
                     failed_attempts.push(format!("{width}x{height}: {e}"));
@@ -324,13 +336,19 @@ pub fn self_test_hardware_encoder() -> Result<HwEncodeProbe, String> {
                 }
             };
             let name = enc.name().to_string();
+            // Pre-generate the synthetic frames BEFORE timing:
+            // generating a 720x1280 gradient per frame inside
+            // the timed loop charged CPU frame synthesis to the
+            // hardware encoder (part of the 24 fps reading on
+            // Ximena's Ryzen 3 laptop).
+            let frames: Vec<Vec<u8>> =
+                (0..FRAMES).map(|i| synthetic_nv12(width, height, i)).collect();
             let started = std::time::Instant::now();
             let mut frames_out = 0u32;
             let mut bytes_out = 0usize;
             let mut encode_err: Option<String> = None;
-            for i in 0..FRAMES {
-                let frame = synthetic_nv12(width, height, i);
-                match enc.encode_nv12(&frame, (i as u64) * 1000 / 30, i == 0) {
+            for (i, frame) in frames.iter().enumerate() {
+                match enc.encode_nv12(frame, (i as u64) * 1000 / 30, i == 0) {
                     Ok(samples) => {
                         frames_out += samples.len() as u32;
                         bytes_out += samples.iter().map(|s| s.avcc.len()).sum::<usize>();
@@ -544,6 +562,10 @@ mod imp {
         pub fn name(&self) -> &str {
             &self.name
         }
+
+        pub fn dropped_input(&self) -> u64 {
+            0
+        }
     }
 }
 
@@ -565,13 +587,19 @@ mod imp {
     /// How long `encode_nv12` waits for a `METransformNeedInput` credit
     /// before giving up feeding this call (the frame stays queued).
     const FEED_TIMEOUT: Duration = Duration::from_millis(500);
-    /// Grace period after feeding to collect a promptly produced output
-    /// sample before returning whatever is available.
-    const OUTPUT_GRACE: Duration = Duration::from_millis(10);
+    // 1.0.42: no output grace wait. Waiting up to 10 ms per
+    // frame for a sample serialised submission on output
+    // latency and capped the AMF encoder at ~24 fps in the
+    // Self-Test; frames are now pipelined (submit, collect
+    // whatever is ready, return) and output arrives on a
+    // later call with its own PTS.
     /// Upper bound for `drain`.
     const DRAIN_TIMEOUT: Duration = Duration::from_millis(2000);
-    /// Queued-but-unfed input cap; beyond this the encoder is stalled.
-    const MAX_QUEUED_INPUT: usize = 4;
+    /// Queued-but-unfed input cap. Beyond this the oldest
+    /// queued frame is dropped (video only; audio never goes
+    /// through here) instead of erroring into a software
+    /// fallback mid-LIVE.
+    const MAX_QUEUED_INPUT: usize = 3;
 
     fn err(context: &str, e: windows::core::Error) -> String {
         format!("{context}: {e} (HRESULT 0x{:08X})", e.code().0 as u32)
@@ -784,6 +812,7 @@ mod imp {
         /// `METransformHaveOutput` notifications not yet collected.
         have_output_pending: i32,
         input_queue: VecDeque<IMFSample>,
+        dropped_input: u64,
         last_pts_ms: u64,
         drained: bool,
         _guard: MfGuard,
@@ -897,6 +926,13 @@ mod imp {
                     }
                 }
             }
+            // Low-latency mode where the MFT honours it (AMF
+            // does): fewer frames buffered inside the encoder.
+            if let Ok(attrs) = unsafe { transform.GetAttributes() } {
+                unsafe {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                }
+            }
             let events = if is_async {
                 Some(
                     transform
@@ -978,6 +1014,26 @@ mod imp {
                     &variant_ui4(bitrate_bps),
                 );
                 codecapi_set(api, &CODECAPI_AVEncMPVGOPSize, &variant_ui4(fps * 2));
+                // 1.0.42 AMF throughput tuning (Self-Test on the
+                // Ryzen 3 / Vega laptop: AMDh264Encoder present
+                // and encoding, but only 24 fps at 720x1280):
+                // - No B-pictures: B-frame reorder makes the MFT
+                //   hold frames back, which serialised our
+                //   submit/collect loop and added LIVE latency.
+                // - Quality-vs-speed at the speed end: this is a
+                //   realtime LIVE encode on an iGPU, not archival.
+                // Both are best-effort ICodecAPI sets like the
+                // rest; MFTs that ignore them keep working.
+                codecapi_set(
+                    api,
+                    &CODECAPI_AVEncMPVDefaultBPictureCount,
+                    &variant_ui4(0),
+                );
+                codecapi_set(
+                    api,
+                    &CODECAPI_AVEncCommonQualityVsSpeed,
+                    &variant_ui4(0),
+                );
             }
 
             let (provides_samples, output_buffer_size) =
@@ -1027,6 +1083,7 @@ mod imp {
                 need_input_credits: 0,
                 have_output_pending: 0,
                 input_queue: VecDeque::new(),
+                dropped_input: 0,
                 last_pts_ms: 0,
                 drained: false,
                 _guard: guard,
@@ -1035,6 +1092,10 @@ mod imp {
 
         pub fn name(&self) -> &str {
             &self.name
+        }
+
+        pub fn dropped_input(&self) -> u64 {
+            self.dropped_input
         }
 
         fn transform(&self) -> &IMFTransform {
@@ -1269,12 +1330,13 @@ mod imp {
                     self.height
                 ));
             }
-            if self.input_queue.len() >= MAX_QUEUED_INPUT {
-                return Err(format!(
-                    "hardware encoder {} is stalled ({} frames queued unfed)",
-                    self.name,
-                    self.input_queue.len()
-                ));
+            while self.input_queue.len() >= MAX_QUEUED_INPUT {
+                // Encoder is behind: shed the oldest unfed video
+                // frame and keep the newest, so LIVE stays
+                // realtime on the hardware encoder instead of
+                // erroring into OpenH264 software mid-stream.
+                self.input_queue.pop_front();
+                self.dropped_input += 1;
             }
             self.last_pts_ms = pts_ms;
             if force_key {
@@ -1311,35 +1373,30 @@ mod imp {
                 return Ok(out);
             }
 
-            // Async MFT: wait (bounded) for a NeedInput credit, feed,
-            // then collect announced outputs, with a short grace so a
-            // promptly produced sample is returned in the same call.
-            let feed_deadline = Instant::now() + FEED_TIMEOUT;
-            let mut fed_at: Option<Instant> = None;
-            loop {
-                self.poll_events()?;
-                if self.feed_queued()? && fed_at.is_none() {
-                    fed_at = Some(Instant::now());
-                }
-                self.collect_outputs(&mut out)?;
-                let now = Instant::now();
-                match fed_at {
-                    Some(t) => {
-                        if !out.is_empty() || now.duration_since(t) >= OUTPUT_GRACE {
-                            break;
-                        }
-                    }
-                    None => {
-                        if now >= feed_deadline {
-                            // Frame stays queued; next call retries.
-                            // Returning collected output keeps the
-                            // pipeline moving instead of erroring.
-                            break;
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            // Async MFT (1.0.42 pipelined submission): poll
+            // events, feed while NeedInput credits allow,
+            // collect whatever output is already announced,
+            // and return immediately. The previous loop waited
+            // for a credit and then up to OUTPUT_GRACE for a
+            // sample on EVERY frame, serialising submission on
+            // encoder latency: on Ximena's Vega iGPU that capped
+            // 720x1280 at 24 fps even though the AMF hardware
+            // was present and encoding. Output now lags input
+            // by a frame or two and carries its own PTS, which
+            // the engine already handles. A frame that cannot
+            // be fed yet stays queued for the next call; the
+            // queue cap above sheds old video instead of
+            // stalling or falling back to software.
+            self.poll_events()?;
+            let _ = self.feed_queued()?;
+            self.collect_outputs(&mut out)?;
+            // One more poll+collect: feeding often triggers an
+            // immediate HaveOutput on AMF, and catching it in
+            // the same call keeps latency at one frame without
+            // ever sleeping.
+            self.poll_events()?;
+            let _ = self.feed_queued()?;
+            self.collect_outputs(&mut out)?;
             Ok(out)
         }
 

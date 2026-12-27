@@ -3,6 +3,33 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.42
+- Hardware encoder actually used, faster: Self-Test on the target
+  laptop (Acer Aspire 3, Ryzen 3/Vega) proved AMDh264Encoder (AMF)
+  present and encoding 720x1280, but only at 24 fps. The async MFT
+  submission loop waited for output on every frame, serialising
+  submission on encoder latency; frames are now pipelined
+  (submit, collect what is ready, return), B-pictures are off,
+  quality-vs-speed is at the speed end, and MF low-latency mode is
+  requested. A full input queue sheds the oldest video frame
+  (counted in dropped frames) instead of erroring into the
+  OpenH264 software fallback mid-LIVE. The Self-Test encode probe
+  also no longer charges synthetic frame generation to the
+  encoder, runs 60 frames, and uses the real 2500 kbps LIVE rate.
+- Legacy bitrate forced down: old profiles still stored
+  4500 kbps (diagnostics target 4628 kbps at 720x1280@30) while
+  encode silently capped it. The stored value is now forced to
+  the safe 2500 kbps at 720p30 on load, the safe cap itself is
+  2500, and the Settings bitrate control is capped at the
+  preset's safe rate, so Settings/status/diagnostics show what
+  is really sent.
+- Display capture probe fixed: the capture thread could hang
+  inside Windows Graphics Capture start before writing any state
+  (probe: method=? frames=0 last=-) and the BitBlt fallback never
+  ran. Method/status are published before WGC is touched, WGC
+  start runs under a 2.5 s watchdog, and a stuck start falls back
+  to BitBlt (a reaper stops the late WGC control if it returns).
+
 ## 1.0.41
 - Anti-lag: RNNoise denoise no longer runs when the mic is muted or
   absent (the target laptop has no microphone) and its O(n^2) queue
