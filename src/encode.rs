@@ -29,6 +29,7 @@ pub struct Encoders {
     height: u32,
     fps: u32,
     audio_buffer: Vec<i16>,
+    yuv: (Vec<u8>, Vec<u8>, Vec<u8>),
 }
 
 /// H.264 level whose macroblock rate covers `width`x`height` at `fps`,
@@ -108,6 +109,7 @@ impl Encoders {
             height,
             fps,
             audio_buffer: Vec::new(),
+            yuv: (Vec::new(), Vec::new(), Vec::new()),
         })
     }
 
@@ -139,10 +141,12 @@ impl Encoders {
         if force_key {
             self.video.force_intra_frame();
         }
-        let (y, u, v) = compose::rgba_to_yuv420(frame);
+        let (y, u, v) = &mut self.yuv;
+        compose::rgba_to_yuv420_into(frame, y, u, v);
+        let (y, u, v) = (&self.yuv.0, &self.yuv.1, &self.yuv.2);
         let w = self.width as usize;
         let h = self.height as usize;
-        let src = YUVSlices::new((&y, &u, &v), (w, h), (w, w / 2, w / 2));
+        let src = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
         let bs = self
             .video
             .encode(&src)

@@ -2156,7 +2156,7 @@ impl AdiStudio {
         // 1.0.37: preview long side 480 (was 640): compose+texture
         // upload pixels -44% on the low-spec laptop; LIVE output
         // resolution is untouched.
-        let preview_w = if self.preview_compose_ms > 26.0 { 400.0 } else { 480.0 };
+        let preview_w = if self.preview_compose_ms > 26.0 { 320.0 } else { 360.0 }; // 1.0.38
         let scale = preview_w * guard_scale / cw.max(ch) as f32;
         let w = ((cw as f32 * scale) as u32).max(16);
         let h = ((ch as f32 * scale) as u32).max(16);
@@ -2845,10 +2845,10 @@ impl eframe::App for AdiStudio {
             // 30, halving UI/compose/upload load. Mouth frames in
             // the OUTPUT keep full priority (browser stage 30 fps
             // while speaking); only the local preview eases.
-            let base = if self.preview_compose_ms > 26.0 { 100 } else { 66 };
+            let base = if self.preview_compose_ms > 26.0 { 200 } else { 100 }; // 1.0.38: ~10fps preview while LIVE
             base.max(guard_cap_ms)
         } else if preview_dynamic {
-            let base = if self.preview_compose_ms > 26.0 { 50 } else { 33 };
+            let base = if self.preview_compose_ms > 26.0 { 66 } else { 50 }; // 1.0.38
             base.max(guard_cap_ms)
         } else {
             500

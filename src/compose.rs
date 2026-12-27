@@ -1808,46 +1808,56 @@ pub fn transition_frame(kind: crate::model::TransitionKind, a: &Frame, b: &Frame
 
 /// RGBA -> YUV420 planar (BT.601 limited range), for H.264 encoders.
 pub fn rgba_to_yuv420(frame: &Frame) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    rgba_to_yuv420_into(frame, &mut y, &mut u, &mut v);
+    (y, u, v)
+}
+
+/// Integer BT.601 limited-range conversion into reused buffers.
+/// 1.0.38: the old float-per-pixel version + 3 fresh allocations
+/// per frame was a measurable slice of the encode path on a
+/// low-spec laptop (encode+YUV measured ~11 ms/frame at
+/// 720x1280 on the server; her laptop is slower).
+pub fn rgba_to_yuv420_into(frame: &Frame, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let mut y = vec![0u8; w * h];
-    let mut u = vec![0u8; (w / 2) * (h / 2)];
-    let mut v = vec![0u8; (w / 2) * (h / 2)];
-    for row in 0..h {
-        for col in 0..w {
-            let i = (row * w + col) * 4;
-            let r = frame.rgba[i] as f32;
-            let g = frame.rgba[i + 1] as f32;
-            let b = frame.rgba[i + 2] as f32;
-            y[row * w + col] =
-                (16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0).clamp(16.0, 235.0) as u8;
+    y.resize(w * h, 0);
+    u.resize((w / 2) * (h / 2), 0);
+    v.resize((w / 2) * (h / 2), 0);
+    let px = &frame.rgba;
+    // Single pass over row pairs: Y for both rows + one chroma
+    // sample per 2x2 block, chunk iterators (no bounds checks).
+    let row_bytes = w * 4;
+    for (pair, rows) in px.chunks_exact(row_bytes * 2).enumerate() {
+        let (top, bot) = rows.split_at(row_bytes);
+        let y_base = pair * 2 * w;
+        let c_base = pair * (w / 2);
+        for (col, (t, b)) in top
+            .chunks_exact(8)
+            .zip(bot.chunks_exact(8))
+            .enumerate()
+        {
+            let (r0, g0, b0) = (t[0] as i32, t[1] as i32, t[2] as i32);
+            let (r1, g1, b1) = (t[4] as i32, t[5] as i32, t[6] as i32);
+            let (r2, g2, b2) = (b[0] as i32, b[1] as i32, b[2] as i32);
+            let (r3, g3, b3) = (b[4] as i32, b[5] as i32, b[6] as i32);
+            y[y_base + col * 2] =
+                (16 + ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8)).clamp(16, 235) as u8;
+            y[y_base + col * 2 + 1] =
+                (16 + ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8)).clamp(16, 235) as u8;
+            y[y_base + w + col * 2] =
+                (16 + ((66 * r2 + 129 * g2 + 25 * b2 + 128) >> 8)).clamp(16, 235) as u8;
+            y[y_base + w + col * 2 + 1] =
+                (16 + ((66 * r3 + 129 * g3 + 25 * b3 + 128) >> 8)).clamp(16, 235) as u8;
+            let r = r0 + r1 + r2 + r3;
+            let g = g0 + g1 + g2 + g3;
+            let b = b0 + b1 + b2 + b3;
+            u[c_base + col] =
+                (128 + ((-38 * r - 74 * g + 112 * b + 512) >> 10)).clamp(16, 240) as u8;
+            v[c_base + col] =
+                (128 + ((112 * r - 94 * g - 18 * b + 512) >> 10)).clamp(16, 240) as u8;
         }
     }
-    for row in 0..h / 2 {
-        for col in 0..w / 2 {
-            // average 2x2
-            let mut r = 0f32;
-            let mut g = 0f32;
-            let mut b = 0f32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let i = ((row * 2 + dy) * w + col * 2 + dx) * 4;
-                    r += frame.rgba[i] as f32;
-                    g += frame.rgba[i + 1] as f32;
-                    b += frame.rgba[i + 2] as f32;
-                }
-            }
-            r /= 4.0;
-            g /= 4.0;
-            b /= 4.0;
-            let idx = row * (w / 2) + col;
-            u[idx] =
-                (128.0 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255.0).clamp(16.0, 240.0) as u8;
-            v[idx] =
-                (128.0 + (112.0 * r - 93.786 * g - 18.214 * b) / 255.0).clamp(16.0, 240.0) as u8;
-        }
-    }
-    (y, u, v)
 }
 
 #[cfg(test)]
@@ -2223,7 +2233,7 @@ mod auto_trim_tests {
 
 #[cfg(test)]
 mod chatbox_tests {
-    use super::chatbox_layout;
+    use super::*;
 
     #[test]
     fn limit_controls_rows_when_box_is_tall() {
@@ -2260,5 +2270,76 @@ mod chatbox_tests {
         assert_eq!(chatbox_layout(0, 720.0, 720.0, false, 100).0, 1);
         // 200 in a huge box: fit cap still applies.
         assert_eq!(chatbox_layout(200, 720.0, 720.0, false, 100).0, 27);
+    }
+
+    #[test]
+    fn yuv_integer_matches_float_reference() {
+        // 1.0.38 integer YUV must stay within 2 of the old float
+        // BT.601 limited-range values for representative colours.
+        for c in [[0u8,0,0,255],[255,255,255,255],[255,0,0,255],[0,255,0,255],[0,0,255,255],[128,64,32,255],[12,200,90,255]] {
+            let f = Frame::solid(4, 4, c);
+            let (y, u, v) = rgba_to_yuv420(&f);
+            let (r, g, b) = (c[0] as f32, c[1] as f32, c[2] as f32);
+            let ey = (16.0 + (65.481*r + 128.553*g + 24.966*b)/255.0).clamp(16.0,235.0);
+            let eu = (128.0 + (-37.797*r - 74.203*g + 112.0*b)/255.0).clamp(16.0,240.0);
+            let ev = (128.0 + (112.0*r - 93.786*g - 18.214*b)/255.0).clamp(16.0,240.0);
+            assert!((y[0] as f32 - ey).abs() <= 2.0, "{c:?} y {} vs {ey}", y[0]);
+            assert!((u[0] as f32 - eu).abs() <= 2.0, "{c:?} u {} vs {eu}", u[0]);
+            assert!((v[0] as f32 - ev).abs() <= 2.0, "{c:?} v {} vs {ev}", v[0]);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_perf_1038() {
+        // Synthetic stage frame with detail (gradient+noise-ish).
+        let mk = |w: u32, h: u32| {
+            let mut f = Frame::new(w, h);
+            for y in 0..h { for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                f.rgba[i] = ((x * 255 / w) ^ (y & 31)) as u8;
+                f.rgba[i+1] = ((y * 255 / h) ^ (x & 31)) as u8;
+                f.rgba[i+2] = ((x + y) & 255) as u8;
+                f.rgba[i+3] = 255;
+            }}
+            f
+        };
+        for (w, h) in [(720u32,1280u32),(540,960),(480,853)] {
+            let img = mk(w,h);
+            // JPEG encode q80 then decode bench (screencast path)
+            let mut jpg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 80)
+                .encode_image(&image::RgbaImage::from_raw(w,h,img.rgba.clone()).unwrap()).unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..30 { let d = image::load_from_memory(&jpg).unwrap(); std::hint::black_box(d.to_rgba8()); }
+            let dec = t.elapsed().as_secs_f64()*1000.0/30.0;
+            // compose blit into 720x1280 output
+            let src = crate::model::Source::new(1, crate::model::SourceKind::AiCohost, 1);
+            let t = std::time::Instant::now();
+            for _ in 0..30 {
+                let mut dst = Frame::solid(720,1280,[3,3,5,255]);
+                blit(&mut dst, &img, (0.0,0.0,720.0,1280.0), &src);
+                std::hint::black_box(&dst.rgba);
+            }
+            let comp = t.elapsed().as_secs_f64()*1000.0/30.0;
+            println!("BENCH {w}x{h} jpg={}KB decode={dec:.2}ms compose720x1280={comp:.2}ms", jpg.len()/1024);
+        }
+        // encode bench
+        let frame = mk(720,1280);
+        let mut enc = crate::encode::Encoders::new(720,1280,30,2500,128).unwrap();
+        let t = std::time::Instant::now();
+        for i in 0..60 { std::hint::black_box(enc.encode_video(&frame, i*33, i==0).unwrap()); }
+        println!("BENCH encode720x1280 static={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
+        let mut frame2 = mk(720,1280);
+        let t = std::time::Instant::now();
+        for i in 0..60 {
+            for j in (0..frame2.rgba.len()).step_by(4096) { frame2.rgba[j] = frame2.rgba[j].wrapping_add(37); }
+            std::hint::black_box(enc.encode_video(&frame2, 2000+i*33, false).unwrap());
+        }
+        println!("BENCH encode720x1280 moving={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        let t = std::time::Instant::now();
+        for _ in 0..60 { rgba_to_yuv420_into(&frame2, &mut y, &mut u, &mut v); std::hint::black_box(&y); }
+        println!("BENCH yuv420 integer into={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
     }
 }

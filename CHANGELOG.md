@@ -3,6 +3,18 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.38
+- Performance round 2 (still lagging on her laptop, measured not
+  guessed): stage browser renders 540x960 (was 720x1280, pixels
+  -44%) at 24 fps speaking / ~8 fps idle, JPEG quality 70;
+  compose upscales to the unchanged 720x1280 output. Integer
+  single-pass YUV conversion into reused buffers (encode+YUV
+  ~11.5 -> ~8-10 ms/frame server-measured at 720x1280). Idle
+  compose cache: unchanged stage/HUD reuses the composed frame
+  and identical idle frames encode at half rate (audio and
+  speaking mouth frames never skipped). Preview while LIVE
+  ~10 fps, long side 360. Visuals unchanged.
+
 ## 1.0.37
 - Performance for low-spec laptops: preview pane repaints ~15 fps
   while LIVE (output keeps full fps), preview long side 480,

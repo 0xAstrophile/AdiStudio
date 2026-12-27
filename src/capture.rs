@@ -297,11 +297,17 @@ pub fn start_provider_cfg(
                     // Full portrait resolution: the stage zoom-crops
                     // this frame ~1.39x, so capture at output size
                     // to keep the head sharp.
-                    width: 720,
-                    height: 1280,
-                    fps_cap: 30,
+                    // 1.0.38: render the three.js stage at 540x960
+                    // (pixels -44% vs 720x1280: browser paint, JPEG
+                    // encode+decode all shrink) and let compose
+                    // upscale to the 720x1280 output. TikTok
+                    // recompresses anyway; measured server-side
+                    // JPEG decode 4.58 -> 2.57 ms/frame.
+                    width: 540,
+                    height: 960,
+                    fps_cap: 24,
                     transparent: false,
-                    jpeg_quality: 80, // 1.0.37: less decode CPU on low-spec, stage look unchanged
+                    jpeg_quality: 70,
                     live_eval: Some(crate::cohost::head_live_eval),
                     ..Default::default()
                 };

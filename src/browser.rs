@@ -663,7 +663,7 @@ fn session_inner(
         if let Some(eval) = cfg.live_eval {
             // Mouth level first: 33 ms while speaking, 100 ms idle.
             let hud_now = crate::cohost::hud();
-            let eval_ms = if hud_now.speaking() || hud_now.gift_active() { 33 } else { 100 };
+            let eval_ms = if hud_now.speaking() || hud_now.gift_active() { 33 } else { 150 };
             if last_live_eval.elapsed() >= Duration::from_millis(eval_ms) {
                 last_live_eval = Instant::now();
                 let _ = cdp.send(
@@ -728,7 +728,7 @@ fn session_inner(
                         if hud_now.speaking() || hud_now.gift_active() {
                             frame_interval
                         } else {
-                            Duration::from_millis(83) // ~12 fps idle
+                            Duration::from_millis(125) // ~8 fps idle (1.0.38)
                         }
                     } else {
                         frame_interval

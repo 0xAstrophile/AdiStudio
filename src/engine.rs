@@ -240,6 +240,11 @@ struct Output {
     youtube_reconnect_attempt: u32,
     youtube_reconnect_rx: Option<std::sync::mpsc::Receiver<Result<RtmpSink, String>>>,
     force_keyframe: bool,
+    /// 1.0.38 idle compose cache: (key, frame) reused while the
+    /// capture frame + HUD are unchanged and Adi AI is not
+    /// speaking/gift-animating. Compose was running at full
+    /// output fps even though the idle stage only changes ~8x/s.
+    compose_cache: Option<(u64, Frame)>,
     audio_pts_samples: u64,
     audio_fed_samples: u64,
     last_pts_ms: u64,
@@ -333,11 +338,72 @@ impl Output {
             youtube_reconnect_attempt: 0,
             youtube_reconnect_rx: None,
             force_keyframe: false,
+            compose_cache: None,
             audio_pts_samples: 0,
             audio_fed_samples: 0,
             last_pts_ms: 0,
         })
     }
+}
+
+/// 1.0.38: key for the idle compose cache. Some only when the
+/// scene is made of static/AI-host sources, Adi AI is neither
+/// speaking nor gift-animating, and there is no transition/alert/
+/// pause overlay animating on top. Capture frame identity + HUD
+/// text fields capture every visual change in that state; the
+/// LISTENING waveform is static, so reusing the composed frame
+/// is pixel-identical.
+fn idle_compose_key(
+    scene: &Scene,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    program_scene: usize,
+) -> Option<u64> {
+    use crate::model::SourceKind;
+    if !scene.sources.iter().filter(|s| s.visible).all(|s| {
+        matches!(
+            s.kind,
+            SourceKind::AiCohost | SourceKind::Color | SourceKind::Text | SourceKind::Image
+        )
+    }) {
+        return None;
+    }
+    let hud = crate::cohost::hud();
+    if hud.speaking() || hud.gift_active() {
+        return None;
+    }
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    program_scene.hash(&mut h);
+    let mut ptrs: Vec<(u64, usize)> = capture_frames
+        .iter()
+        .map(|(id, f)| (*id, Arc::as_ptr(f) as usize))
+        .collect();
+    ptrs.sort_unstable();
+    ptrs.hash(&mut h);
+    hud.enabled.hash(&mut h);
+    hud.name.hash(&mut h);
+    hud.caption.hash(&mut h);
+    hud.viewer.hash(&mut h);
+    hud.persona.hash(&mut h);
+    hud.color.hash(&mut h);
+    hud.style.hash(&mut h);
+    hud.gift_goal_current.hash(&mut h);
+    hud.gift_goal_target.hash(&mut h);
+    hud.head_status.hash(&mut h);
+    hud.reader_live.hash(&mut h);
+    for src in &scene.sources {
+        src.id.hash(&mut h);
+        src.visible.hash(&mut h);
+        ((src.x * 1000.0) as i32).hash(&mut h);
+        ((src.y * 1000.0) as i32).hash(&mut h);
+        ((src.w * 1000.0) as i32).hash(&mut h);
+        ((src.h * 1000.0) as i32).hash(&mut h);
+        src.text.hash(&mut h);
+        src.color.hash(&mut h);
+        src.opacity.to_bits().hash(&mut h);
+    }
+    Some(h.finish())
 }
 
 fn pause_scene(orientation: Orientation) -> Scene {
@@ -939,7 +1005,24 @@ fn run_engine(
             let pts_ms = (out.audio_fed_samples * 1000 / audio::SAMPLE_RATE as u64)
                 .max(out.last_pts_ms + 1);
             out.last_pts_ms = pts_ms;
-            let mut frame = if cfg.pause_live {
+            // 1.0.38 idle compose cache (see idle_compose_key).
+            let cache_key = if cfg.pause_live
+                || transition.is_some()
+                || (profile.alert_box && !cfg.alert_text.is_empty())
+            {
+                None
+            } else {
+                idle_compose_key(scene, &capture_frames, cfg.program_scene)
+            };
+            let cache_hit = cache_key.is_some()
+                && out
+                    .compose_cache
+                    .as_ref()
+                    .map(|(k, f)| *k == cache_key.unwrap() && f.width == out.width && f.height == out.height)
+                    .unwrap_or(false);
+            let mut frame = if cache_hit {
+                out.compose_cache.as_ref().unwrap().1.clone()
+            } else if cfg.pause_live {
                 compose::render_scene_output(
                     &pause_scene(out.orientation),
                     &[],
@@ -960,6 +1043,13 @@ fn run_engine(
                     profile.chatbox_message_limit,
                 )
             };
+            if let Some(k) = cache_key {
+                if !cache_hit {
+                    out.compose_cache = Some((k, frame.clone()));
+                }
+            } else {
+                out.compose_cache = None;
+            }
             if let (Some((from_scene, _, _)), Some(t)) = (&transition, transition_t) {
                 if t < 1.0 {
                     let from_frame = compose::render_scene_output(
@@ -982,7 +1072,15 @@ fn run_engine(
             }
             let force_key = out.force_keyframe || out.frame_index % (out.fps as u64 * 2) == 0;
             out.force_keyframe = false;
-            let video_result = if let Some(hw) = out.hw_encoder.as_mut() {
+            // 1.0.38: identical idle frame (compose cache hit) is
+            // encoded at half rate; pts still comes from the audio
+            // clock so players/RTMP see correct timing, and audio
+            // below is never skipped. Speaking/gift frames are
+            // never cache hits, so mouth motion keeps full fps.
+            let skip_encode = cache_hit && !force_key && out.frame_index % 2 == 1;
+            let video_result = if skip_encode {
+                Ok(Vec::new())
+            } else if let Some(hw) = out.hw_encoder.as_mut() {
                 let nv12 = compose::rgba_to_nv12(&frame);
                 match hw.encode_nv12(&nv12, pts_ms, force_key) {
                     Ok(list) if !list.is_empty() => Ok(list),
