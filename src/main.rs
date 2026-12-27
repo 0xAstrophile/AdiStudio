@@ -619,6 +619,7 @@ impl AdiStudio {
             wanted: &mut Vec<(u64, capture::ProviderConfig)>,
             cohost_head: bool,
             cohost_on: bool,
+            cohost_persona: &str,
         ) {
             // AiCohost browser stage only in head style; ring is
             // native-drawn and must not burn a browser on the laptop.
@@ -630,7 +631,15 @@ impl AdiStudio {
                     capture::ProviderConfig {
                         kind: src.kind,
                         device_id: src.device_id.clone(),
-                        media_path: src.media_path.clone(),
+                        // AiCohost: media_path carries the persona
+                        // key, so switching persona (Adi AI head
+                        // <-> Pak Guru AI scene) restarts the stage
+                        // browser with the right page automatically.
+                        media_path: if src.kind == SourceKind::AiCohost {
+                            cohost_persona.to_string()
+                        } else {
+                            src.media_path.clone()
+                        },
                         media_playing: src.media_playing,
                         media_loop: src.media_loop,
                         media_volume: src.media_volume,
@@ -638,7 +647,7 @@ impl AdiStudio {
                 ));
             }
             for child in &src.children {
-                collect(child, wanted, cohost_head, cohost_on);
+                collect(child, wanted, cohost_head, cohost_on, cohost_persona);
             }
         }
         let mut wanted = Vec::new();
@@ -646,9 +655,10 @@ impl AdiStudio {
         // Head browser runs whenever AI Co-host is ON, including
         // offline preview before LIVE (1.0.28); OFF stops it.
         let cohost_on = self.profile.cohost_enabled;
+        let cohost_persona = self.profile.cohost_persona.clone();
         for scene in &self.profile.scenes {
             for src in &scene.sources {
-                collect(src, &mut wanted, cohost_head, cohost_on);
+                collect(src, &mut wanted, cohost_head, cohost_on, &cohost_persona);
             }
         }
         self.providers.sync_cfg(&wanted);
@@ -772,6 +782,7 @@ impl AdiStudio {
         // server render (enabled:true) looked complete. The stage
         // must be complete whenever AI Co-host is ON, speaking or not.
         hud.enabled = self.profile.cohost_enabled;
+        hud.persona = self.profile.cohost_persona.clone();
         hud.color = self.profile.cohost_color.clone();
         hud.style = self.profile.cohost_style.clone();
         hud.name = self.cohost_display_name();
@@ -895,6 +906,23 @@ impl AdiStudio {
             },
             gift_goal_current: self.cohost_gift_coins,
             gift_goal_target: self.profile.cohost_gift_goal,
+            persona: self.profile.cohost_persona.clone(),
+            // Her Guru scene's own reaction keys (REAKSI in her
+            // file): join q, comment t, gifts 1..6 by effect.
+            reaction: match ev.priority {
+                cohost::Priority::Gift => match cohost::gift_effect_for(&ev.gift_name, ev.gift_coins) {
+                    "crown" => "6",
+                    "plasma" => "4",
+                    "donut" => "5",
+                    "heart" => "2",
+                    _ => "1",
+                }
+                .to_string(),
+                cohost::Priority::Comment => "t".to_string(),
+                cohost::Priority::NewViewer => "q".to_string(),
+                _ => String::new(),
+            },
+            speak_seq: prev.speak_seq + 1,
             head_status: prev.head_status.clone(),
         });
         if !self.profile.cohost_muted {
@@ -1599,6 +1627,11 @@ impl AdiStudio {
                                             p.default_text().into();
                                     }
                                     self.cohost_refresh_brain();
+                                    // Ganti persona = ganti
+                                    // panggung otomatis (kepala
+                                    // Adi AI <-> scene Pak Guru AI).
+                                    self.cohost_sync_hud_meta();
+                                    self.sync_providers();
                                 }
                             }
                         });
@@ -9543,9 +9576,15 @@ fn cli_modes(args: &[String]) -> Option<i32> {
             .unwrap_or("orange")
             .to_string();
         let offline = args.iter().any(|a| a == "--offline");
+        let persona = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--persona="))
+            .unwrap_or("adi-ai")
+            .to_string();
         cohost::set_hud(cohost::HudState {
             enabled: true,
-            name: "Adi AI".into(),
+            persona: persona.clone(),
+            name: if persona == "guru" { "Pak Guru AI".into() } else { "Adi AI".into() },
             caption: if offline { String::new() } else { "Halo Rina! Host lagi jalanin LIVE-nya, aku nemenin ngobrol di sini.".into() },
             viewer: "Rina".into(),
             question_user: "Rina".into(),

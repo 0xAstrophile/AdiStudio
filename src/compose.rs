@@ -1083,6 +1083,35 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
     if dw < 80.0 || dh < 80.0 {
         return;
     }
+    if hud.persona == "guru" {
+        // Pak Guru AI is her COMPLETE classroom scene, not a head:
+        // show the whole frame exactly as her file renders it.
+        // No Micin accessories over it (no gift menu, HUD rings,
+        // collar, title, waveform, narration strip) — her scene
+        // already has the board, name and reactions built in.
+        let opacity = src.opacity.clamp(0.0, 1.0);
+        fill_rect_px(dst, dx as i32, dy as i32, (dx + dw) as i32, (dy + dh) as i32,
+                     [3, 3, 5, (255.0 * opacity) as u8]);
+        if let Some(img) = frame {
+            blit(dst, img, rect, src);
+        } else {
+            // No frame yet: honest waiting status only, never a
+            // substitute scene/head.
+            let wait_px = (dh * 0.021).clamp(14.0, 28.0);
+            draw_text_center_px(dst, "Menunggu Pak Guru AI\u{2026}",
+                                dx + dw / 2.0, dy + dh * 0.45, wait_px * 0.88,
+                                [226, 232, 240], opacity);
+            if !hud.head_status.is_empty() {
+                let sub_px = (dh * 0.0155).clamp(11.0, 20.0);
+                for (i, line) in wrap_px(&hud.head_status, sub_px, dw * 0.80, 3).iter().enumerate() {
+                    draw_text_center_px(dst, line, dx + dw / 2.0,
+                                        dy + dh * 0.45 + wait_px * (1.5 + i as f32 * 1.3),
+                                        sub_px, [156, 164, 178], opacity);
+                }
+            }
+        }
+        return;
+    }
     let opacity = src.opacity.clamp(0.0, 1.0);
     let t_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

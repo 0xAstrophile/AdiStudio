@@ -264,18 +264,26 @@ pub fn start_provider_cfg(
             }))
         }
         SourceKind::AiCohost => {
-            // Ximena's own ai-host-manusia.html as the Adi AI stage,
-            // rendered by the isolated browser (Edge) at portrait
-            // 720x1280/30fps; AdiStudio drives mouth/colour/gift via
-            // live_eval. Ring style never spawns this (main.rs only
-            // collects it in head style).
+            // Ximena's own stage pages, rendered by the isolated
+            // browser (Edge) at portrait 720x1280/30fps: Adi AI
+            // head (ai-host-manusia.html) for most personas, her
+            // complete Pak Guru AI classroom scene (pak-guru-ai.html)
+            // for the Guru persona. cfg.media_path carries the
+            // persona key so switching persona restarts this
+            // provider with the right page. Ring style never spawns
+            // this (main.rs only collects it in head style).
             let state = state.clone();
             let stop = stop.clone();
+            let persona = cfg.media_path.clone();
             Some(std::thread::spawn(move || {
                 let dir = std::env::temp_dir().join("adistudio-adi-ai-head");
                 let _ = std::fs::create_dir_all(&dir);
-                let page = dir.join("ai-host-manusia.html");
-                if std::fs::write(&page, crate::cohost::head_page_html()).is_err() {
+                let page = dir.join(if persona == "guru" {
+                    "pak-guru-ai.html"
+                } else {
+                    "ai-host-manusia.html"
+                });
+                if std::fs::write(&page, crate::cohost::stage_page_html(&persona)).is_err() {
                     let mut st = state.lock().unwrap();
                     st.error = Some("Could not write Adi AI head page".into());
                     return;

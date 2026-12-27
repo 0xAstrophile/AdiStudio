@@ -16,8 +16,11 @@ AdiStudio is MIT-licensed (see LICENSE). It uses these components:
 - **image, serde, serde_json, ab_glyph, x11rb** — MIT OR Apache-2.0.
 - **nnnoiseless** (RNNoise port) — BSD-3-Clause. Mic noise suppression.
 - **flate2 / miniz_oxide** — MIT OR Apache-2.0. Gzip webcast payloads.
-- **Adi AI head page** (`assets/ai-host-manusia.html`) — created by
-  Ximena herself and embedded at her instruction; not third-party.
+- **Adi AI head page** (`assets/ai-host-manusia.html`) and
+  **Pak Guru AI classroom scene** (`assets/pak-guru-ai.html`) —
+  created by Ximena herself and embedded byte-identical at her
+  instruction; not third-party. Both embed three.js (MIT, license
+  header retained in-file).
 - **DejaVu Sans / DejaVu Sans Bold** fonts in `assets/` — DejaVu Fonts
   License (permissive, attribution retained here).
 

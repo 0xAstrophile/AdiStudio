@@ -1184,6 +1184,14 @@ pub struct HudState {
     /// Real gift-goal tally (coins from actual gifts) + target.
     pub gift_goal_current: u64,
     pub gift_goal_target: u64,
+    /// Active persona key ("guru" = Pak Guru AI full scene from
+    /// her pak-guru-ai.html; anything else = Adi AI head stage).
+    pub persona: String,
+    /// Scene reaction key for the Guru page (its own REAKSI keys:
+    /// q join, t comment, 1..6 gifts) + sequence so each utterance
+    /// triggers it exactly once. Empty = no reaction.
+    pub reaction: String,
+    pub speak_seq: u64,
     /// Head-browser status for stage + panel: empty once her head
     /// frame is arriving; otherwise why it is still waiting
     /// (starting / browser error). Never a substitute head.
@@ -1796,6 +1804,33 @@ mod tests {
     }
 
     #[test]
+    fn guru_scene_is_her_complete_page_not_a_head() {
+        // Her pak-guru-ai.html is a whole classroom scene: board,
+        // panel, reactions. Embedded verbatim + bridge only.
+        assert!(GURU_HTML.contains("<title>Pak Guru AI</title>"));
+        assert!(GURU_HTML.contains("id=\"papan\"") && GURU_HTML.contains("id=\"nama\""));
+        assert!(GURU_HTML.contains("mulaiAksi") && GURU_HTML.contains("REAKSI"));
+        // Offline: the only URL is three.js's XHTML namespace id.
+        assert_eq!(GURU_HTML.matches("http").count(), GURU_HTML.matches("http://www.w3.org/1999/xhtml").count());
+        assert!(GURU_HTML.contains("http://www.w3.org/1999/xhtml"));
+        let page = stage_page_html("guru");
+        let cut = GURU_HTML.rfind("</body>").unwrap();
+        assert!(page.starts_with(&GURU_HTML[..cut]),
+            "her scene embedded byte-identical before the bridge");
+        assert!(page.contains("#panel{display:none!important}"),
+            "control panel hidden from stream");
+        // Other personas keep her Adi AI head page.
+        assert!(stage_page_html("adi-ai").contains("ai-host") || stage_page_html("adi-ai").len() > 1_000_000);
+        assert_ne!(stage_page_html("guru"), stage_page_html("adi-ai"));
+        // Board: idle default is her own text; answers wrap to <=3 lines.
+        assert_eq!(guru_board_text(""),
+            "Silakan Bertanya\nApa Saja!\nTulis di kolom komentar ya");
+        let b = guru_board_text("Kentut bau karena gas belerang dari bakteri usus");
+        assert!(b.lines().count() <= 3, "{b}");
+        assert!(b.contains("Kentut"), "{b}");
+    }
+
+    #[test]
     fn speech_stays_fresh_no_same_opener_back_to_back() {
         // Ximena 03:15: everything fresh, no fixed sentence pattern.
         let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
@@ -2182,24 +2217,160 @@ pub const HEAD_BRIDGE_JS: &str = r#"
 </script>
 "#;
 
+/// Ximena's own Pak Guru AI page (`pak-guru-ai.html`, sent
+/// 2026-12-27): NOT just a head — a complete classroom scene
+/// (teacher at a desk, chalkboard, monitor, clock, plants) with
+/// its own reaction poses. Embedded byte-identical and used as
+/// the WHOLE stage for the Guru persona, exactly as her file:
+/// no Micin accessories (gift menu/HUD rings/collar/title) are
+/// drawn over it. The chalkboard shows the question, then the
+/// short answer; her control panel is hidden from the stream;
+/// the mouth chatters from the real TTS level through her own
+/// analyser path. Offline three.js (MIT, in-file license).
+pub const GURU_HTML: &str = include_str!("../assets/pak-guru-ai.html");
+
+/// Minimal bridge appended to her Guru scene at runtime (her file
+/// on disk stays byte-identical). Hides `#panel` (board text /
+/// viewer name / sentence inputs + reaction buttons) from the
+/// stream and exposes `window.__adiSet(level, board, viewer,
+/// reaction, seq)`: real TTS level drives her `analis` mouth
+/// path, `board` is written to her chalkboard via her own
+/// `tulis()`, `viewer` fills her name field, and a new `seq`
+/// fires her own `mulaiAksi(reaction)` pose/emoji burst once.
+pub const GURU_BRIDGE_JS: &str = r#"
+<script>
+(function(){
+  var st=document.createElement('style');
+  st.textContent='#panel{display:none!important}';
+  document.documentElement.appendChild(st);
+  var p=document.getElementById('panel'); if(p)p.hidden=true;
+  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1;
+  try{
+    tahan=false; ngomong=false; kalimat='';
+    sampel=new Uint8Array(512);
+    analis={fftSize:512,getByteTimeDomainData:function(a){
+      var lv=Math.max(0,Math.min(1,window.__adiLevel||0));
+      var t=performance.now()/1000;
+      for(var i=0;i<a.length;i++){
+        var v=Math.sin(i*0.55+t*22)*0.7+Math.sin(i*0.23-t*31)*0.3;
+        a[i]=128+Math.round(v*lv*72);
+      }
+    }};
+  }catch(e){}
+  window.__adiSet=function(level,board,viewer,reaction,seq){
+    window.__adiLevel=level;
+    try{
+      if(board&&board!==window.__adiBoard){
+        window.__adiBoard=board;
+        document.getElementById('papan').value=board;
+        if(!aksi) tulis();
+      }
+      if(viewer!==undefined){
+        var n=document.getElementById('nama');
+        if(n&&n.value!==viewer) n.value=viewer;
+      }
+      if(reaction&&seq!==window.__adiSeq){
+        window.__adiSeq=seq;
+        mulaiAksi(reaction);
+      }
+    }catch(e){}
+  };
+})();
+</script>
+"#;
+
 /// Her page + bridge, written to a temp file for the browser source.
-pub fn head_page_html() -> String {
-    let mut html = String::with_capacity(HEAD_HTML.len() + HEAD_BRIDGE_JS.len());
-    if let Some(pos) = HEAD_HTML.rfind("</body>") {
-        html.push_str(&HEAD_HTML[..pos]);
-        html.push_str(HEAD_BRIDGE_JS);
-        html.push_str(&HEAD_HTML[pos..]);
+fn page_with_bridge(page: &str, bridge: &str) -> String {
+    let mut html = String::with_capacity(page.len() + bridge.len());
+    if let Some(pos) = page.rfind("</body>") {
+        html.push_str(&page[..pos]);
+        html.push_str(bridge);
+        html.push_str(&page[pos..]);
     } else {
-        html.push_str(HEAD_HTML);
-        html.push_str(HEAD_BRIDGE_JS);
+        html.push_str(page);
+        html.push_str(bridge);
     }
     html
 }
+pub fn head_page_html() -> String {
+    page_with_bridge(HEAD_HTML, HEAD_BRIDGE_JS)
+}
+/// Stage page for a persona: Guru = her complete Pak Guru AI
+/// classroom scene; every other persona = her Adi AI head page.
+/// Never a substitute/fallback page.
+pub fn stage_page_html(persona: &str) -> String {
+    if persona == "guru" {
+        page_with_bridge(GURU_HTML, GURU_BRIDGE_JS)
+    } else {
+        head_page_html()
+    }
+}
+
+/// Chalkboard lines for the Guru scene: her board renders at most
+/// 3 lines (two big, one small). Wrap the short answer/question
+/// into <=3 lines; idle restores her own default board text.
+pub fn guru_board_text(text: &str) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return "Silakan Bertanya\nApa Saja!\nTulis di kolom komentar ya".into();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in clean.split(' ') {
+        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > 17 {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() == 3 {
+                break;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if lines.len() < 3 && !cur.is_empty() {
+        lines.push(cur);
+    }
+    // Anything that did not fit gets an ellipsis on the last line.
+    let shown: usize = lines.iter().map(|l| l.chars().count()).sum::<usize>()
+        + lines.len().saturating_sub(1);
+    if shown < clean.chars().count() {
+        if let Some(last) = lines.last_mut() {
+            let trimmed: String = last.chars().take(16).collect();
+            *last = format!("{trimmed}\u{2026}");
+        }
+    }
+    lines.join("\n")
+}
 
 /// JS expression the browser thread evaluates ~10x/s to drive her
-/// head from AdiStudio state: TTS level, panel colour, gift burst.
+/// stage from AdiStudio state. Adi AI head: TTS level, panel
+/// colour, gift burst. Guru scene: TTS level, chalkboard text
+/// (question while it is read aloud, then the short answer),
+/// viewer name, and her own reaction pose once per utterance.
 pub fn head_live_eval() -> String {
     let hud = hud();
+    if hud.persona == "guru" {
+        let speaking = hud.speaking();
+        let progress = hud.speak_progress();
+        let reading = speaking && !hud.read_text.is_empty() && progress < hud.read_frac;
+        let board_src = if reading {
+            hud.read_text.clone()
+        } else if speaking || progress < 1.0 {
+            hud.caption.clone()
+        } else {
+            String::new()
+        };
+        let board = guru_board_text(&board_src);
+        return format!(
+            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{})",
+            hud.level().clamp(0.0, 1.0),
+            serde_json::to_string(&board).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&hud.question_user).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&hud.reaction).unwrap_or_else(|_| "\"\"".into()),
+            hud.speak_seq,
+        );
+    }
     let c = head_color(&hud.color);
     format!(
         "window.__adiSet&&window.__adiSet({:.3},'#{:02x}{:02x}{:02x}',{})",

@@ -3,6 +3,22 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.36
+- Pak Guru AI persona now uses Ximena's own complete classroom
+  scene (`pak-guru-ai.html`, embedded byte-identical): teacher at
+  a desk, chalkboard, monitor, clock — shown whole exactly as her
+  file renders it, with NO Micin accessories (gift menu/HUD
+  rings/collar/title/waveform/narration strip) drawn over it.
+- Switching persona switches the stage automatically: Guru =
+  her Pak Guru AI scene, other personas = her Adi AI head page.
+  No fallback head/scene either way.
+- Her chalkboard shows the viewer's question while it is read
+  aloud, then the short answer (max 3 lines); idle restores her
+  own default board text. Her control panel is hidden from the
+  stream; mouth chatters from the real TTS level through her own
+  analyser path; join/comment/gift fire her scene's own reaction
+  poses (REAKSI) once per utterance with the viewer's name.
+
 ## 1.0.35
 - Greetings vary naturally, no more template repeats: large banks
   (24 join / 12 returning / 12 follow / 10 share / 10 like /
