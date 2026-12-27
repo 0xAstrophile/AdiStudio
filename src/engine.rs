@@ -33,6 +33,10 @@ pub struct EngineStats {
     /// a human stage label so the button never looks hung.
     pub stream_connecting: bool,
     pub stream_stage: String,
+    /// 1.0.37: RTMP dropped but the LIVE session is kept and
+    /// auto-reconnecting with backoff; no manual Start click.
+    pub stream_reconnecting: bool,
+    pub stream_reconnect_attempt: u32,
     pub stream_secs: u64,
     pub stream_bitrate_kbps: u32,
     pub dropped_frames: u64,
@@ -225,6 +229,17 @@ struct Output {
     record_path: Option<PathBuf>,
     rtmp: Option<RtmpSink>,
     headers_sent: bool,
+    /// Reconnect state (1.0.37): target kept while the user wants
+    /// to stream; cleared only by manual Stop.
+    stream_target: Option<(String, String)>,
+    youtube_target: Option<(String, String)>,
+    reconnect_at: Option<Instant>,
+    reconnect_attempt: u32,
+    reconnect_rx: Option<std::sync::mpsc::Receiver<Result<RtmpSink, String>>>,
+    youtube_reconnect_at: Option<Instant>,
+    youtube_reconnect_attempt: u32,
+    youtube_reconnect_rx: Option<std::sync::mpsc::Receiver<Result<RtmpSink, String>>>,
+    force_keyframe: bool,
     audio_pts_samples: u64,
     audio_fed_samples: u64,
     last_pts_ms: u64,
@@ -309,6 +324,15 @@ impl Output {
             record_path: None,
             rtmp: None,
             headers_sent: false,
+            stream_target: None,
+            youtube_target: None,
+            reconnect_at: None,
+            reconnect_attempt: 0,
+            reconnect_rx: None,
+            youtube_reconnect_at: None,
+            youtube_reconnect_attempt: 0,
+            youtube_reconnect_rx: None,
+            force_keyframe: false,
             audio_pts_samples: 0,
             audio_fed_samples: 0,
             last_pts_ms: 0,
@@ -546,6 +570,7 @@ fn run_engine(
                         } else {
                             continue;
                         };
+                        out.stream_target = Some((u.clone(), k.clone()));
                         stats.lock().unwrap().stream_stage =
                             "Menghubungkan ke server LIVE...".into();
                         match rtmp::parse_url(&u, &k)
@@ -567,10 +592,22 @@ fn run_engine(
                                 );
                             }
                             Err(e) => {
-                                stats.lock().unwrap().last_error = Some(e.clone());
+                                // Keep trying by itself (1.0.37):
+                                // session wanted, reconnect scheduled.
+                                any_streaming = true;
+                                out.reconnect_attempt = 1;
+                                out.reconnect_at =
+                                    Some(Instant::now() + reconnect_backoff(0));
+                                let mut st = stats.lock().unwrap();
+                                st.last_error = Some(e.clone());
+                                st.stream_reconnecting = true;
+                                st.stream_reconnect_attempt = 1;
+                                st.stream_stage =
+                                    "Koneksi putus, menyambung ulang... (percobaan 1)".into();
+                                drop(st);
                                 log_event(
                                     &stats,
-                                    format!("Stream failed ({}): {e}", out.orientation.label()),
+                                    format!("Stream failed ({}), auto-reconnect: {e}", out.orientation.label()),
                                 );
                             }
                         }
@@ -581,6 +618,8 @@ fn run_engine(
                             .find(|o| o.orientation == profile.orientation)
                         {
                             if out.youtube.is_none() {
+                                out.youtube_target =
+                                    Some((yt_url.clone(), yt_key.clone()));
                                 match rtmp::parse_url(yt_url, yt_key)
                                     .and_then(|parsed| RtmpClient::connect(&parsed))
                                 {
@@ -590,8 +629,13 @@ fn run_engine(
                                         log_event(&stats, "YouTube double stream connected".into());
                                     }
                                     Err(e) => {
-                                        stats.lock().unwrap().last_error =
-                                            Some(format!("YouTube stream failed: {e}"));
+                                        out.youtube_reconnect_attempt = 1;
+                                        out.youtube_reconnect_at = Some(
+                                            Instant::now() + reconnect_backoff(0),
+                                        );
+                                        stats.lock().unwrap().last_error = Some(format!(
+                                            "YouTube stream failed, auto-reconnect: {e}"
+                                        ));
                                     }
                                 }
                             }
@@ -611,6 +655,7 @@ fn run_engine(
                     outputs.retain(|o| {
                         o.rtmp.is_some()
                             || o.youtube.is_some()
+                            || o.stream_target.is_some()
                             || o.record_path.is_some()
                             || o.muxer.is_some()
                     });
@@ -658,11 +703,20 @@ fn run_engine(
                         out.youtube = None;
                         out.youtube_headers_sent = false;
                         out.headers_sent = false;
+                        // Manual stop ends reconnect too, instantly.
+                        out.stream_target = None;
+                        out.youtube_target = None;
+                        out.reconnect_at = None;
+                        out.reconnect_rx = None;
+                        out.youtube_reconnect_at = None;
+                        out.youtube_reconnect_rx = None;
                     }
                     {
                         let mut st = stats.lock().unwrap();
                         st.streaming = false;
                         st.dual_streaming = false;
+                        st.stream_reconnecting = false;
+                        st.stream_stage = String::new();
                         st.stream_bitrate_kbps = 0;
                     }
                     log_event(&stats, "Stream stopped".into());
@@ -688,6 +742,101 @@ fn run_engine(
             if outputs.is_empty() {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
+            }
+        }
+
+        // 1.0.37 auto-reconnect poll: spawn due attempts off-thread,
+        // collect results, resend headers + force a keyframe on
+        // success. Timestamps keep running from the audio clock, so
+        // the republish continues the same LIVE session/room.
+        for out in outputs.iter_mut() {
+            if out.rtmp.is_none() && out.reconnect_rx.is_none() {
+                if let (Some(target), Some(at)) = (&out.stream_target, out.reconnect_at) {
+                    if Instant::now() >= at {
+                        out.reconnect_rx = Some(spawn_reconnect(target.clone()));
+                        out.reconnect_at = None;
+                    }
+                }
+            }
+            if let Some(rx) = &out.reconnect_rx {
+                match rx.try_recv() {
+                    Ok(Ok(sink)) => {
+                        out.rtmp = Some(sink);
+                        out.headers_sent = false;
+                        out.force_keyframe = true;
+                        out.reconnect_attempt = 0;
+                        out.reconnect_rx = None;
+                        let mut st = stats.lock().unwrap();
+                        st.streaming = true;
+                        st.stream_reconnecting = false;
+                        st.stream_reconnect_attempt = 0;
+                        st.stream_stage = String::new();
+                        st.last_error = None;
+                        drop(st);
+                        log_event(&stats, "Stream reconnected automatically".into());
+                    }
+                    Ok(Err(e)) => {
+                        out.reconnect_rx = None;
+                        out.reconnect_attempt += 1;
+                        out.reconnect_at = Some(
+                            Instant::now()
+                                + reconnect_backoff(out.reconnect_attempt - 1),
+                        );
+                        let mut st = stats.lock().unwrap();
+                        st.streaming = true;
+                        st.stream_reconnecting = true;
+                        st.stream_reconnect_attempt = out.reconnect_attempt;
+                        st.stream_stage = format!(
+                            "Koneksi putus, menyambung ulang... (percobaan {})",
+                            out.reconnect_attempt
+                        );
+                        st.last_error = Some(e);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        out.reconnect_rx = None;
+                        out.reconnect_at =
+                            Some(Instant::now() + reconnect_backoff(out.reconnect_attempt));
+                    }
+                }
+            }
+            if out.youtube.is_none() && out.youtube_reconnect_rx.is_none() {
+                if let (Some(target), Some(at)) =
+                    (&out.youtube_target, out.youtube_reconnect_at)
+                {
+                    if Instant::now() >= at {
+                        out.youtube_reconnect_rx =
+                            Some(spawn_reconnect(target.clone()));
+                        out.youtube_reconnect_at = None;
+                    }
+                }
+            }
+            if let Some(rx) = &out.youtube_reconnect_rx {
+                match rx.try_recv() {
+                    Ok(Ok(sink)) => {
+                        out.youtube = Some(sink);
+                        out.youtube_headers_sent = false;
+                        out.youtube_reconnect_attempt = 0;
+                        out.youtube_reconnect_rx = None;
+                        log_event(&stats, "YouTube reconnected automatically".into());
+                    }
+                    Ok(Err(_)) => {
+                        out.youtube_reconnect_rx = None;
+                        out.youtube_reconnect_attempt += 1;
+                        out.youtube_reconnect_at = Some(
+                            Instant::now()
+                                + reconnect_backoff(out.youtube_reconnect_attempt - 1),
+                        );
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        out.youtube_reconnect_rx = None;
+                        out.youtube_reconnect_at = Some(
+                            Instant::now()
+                                + reconnect_backoff(out.youtube_reconnect_attempt),
+                        );
+                    }
+                }
             }
         }
 
@@ -831,7 +980,8 @@ fn run_engine(
             if out.orientation == profile.orientation {
                 crate::vcam::publish_frame(&frame);
             }
-            let force_key = out.frame_index % (out.fps as u64 * 2) == 0;
+            let force_key = out.force_keyframe || out.frame_index % (out.fps as u64 * 2) == 0;
+            out.force_keyframe = false;
             let video_result = if let Some(hw) = out.hw_encoder.as_mut() {
                 let nv12 = compose::rgba_to_nv12(&frame);
                 match hw.encode_nv12(&nv12, pts_ms, force_key) {
@@ -967,15 +1117,12 @@ fn run_engine(
                             }
                         }
                         if let Some(client) = out.youtube.as_ref() {
-                            if out.youtube_headers_sent
-                                && client
-                                    .send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
-                                    .is_err()
-                            {
-                                out.youtube = None;
-                                out.youtube_headers_sent = false;
-                                stats.lock().unwrap().last_error =
-                                    Some("YouTube stream disconnected".into());
+                            if out.youtube_headers_sent {
+                                if let Err(e) =
+                                    client.send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
+                                {
+                                    youtube_failed(out, &stats, e);
+                                }
                             }
                         }
                         out.replay_asc = out.encoders.asc().to_vec();
@@ -1144,6 +1291,7 @@ fn run_engine(
                 || o.record_path.is_some()
                 || o.rtmp.is_some()
                 || o.youtube.is_some()
+                || o.stream_target.is_some()
                 || profile.replay_secs > 0
         });
     }
@@ -1163,15 +1311,70 @@ fn finish_outputs(outputs: &mut Vec<Output>, stats: &SharedStats) {
     st.warning = None;
 }
 
+/// Reconnect backoff: 1,2,4,8,15,30,30... seconds.
+pub fn reconnect_backoff(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(1),
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(4),
+        3 => Duration::from_secs(8),
+        4 => Duration::from_secs(15),
+        _ => Duration::from_secs(30),
+    }
+}
+
 fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
+    // 1.0.37 (Ximena: LIVE gampang terputus, harus klik Start lagi):
+    // a dropped RTMP connection no longer ends the session. The
+    // target is kept, streaming stays true, the platform room is
+    // NOT finished, and the engine reconnects by itself with
+    // backoff. Only manual Stop ends the LIVE.
     out.rtmp = None;
     out.headers_sent = false;
+    out.reconnect_attempt += 1;
+    let wait = reconnect_backoff(out.reconnect_attempt - 1);
+    out.reconnect_at = Some(Instant::now() + wait);
     let mut st = stats.lock().unwrap();
-    st.streaming = false;
+    st.streaming = out.stream_target.is_some();
+    st.stream_reconnecting = out.stream_target.is_some();
+    st.stream_reconnect_attempt = out.reconnect_attempt;
+    st.stream_stage = format!(
+        "Koneksi putus, menyambung ulang... (percobaan {})",
+        out.reconnect_attempt
+    );
     st.stream_bitrate_kbps = 0;
     st.last_error = Some(e.clone());
     drop(st);
-    log_event(stats, format!("Stream disconnected: {e}"));
+    log_event(
+        stats,
+        format!("Stream disconnected, auto-reconnect in {}s: {e}", wait.as_secs()),
+    );
+}
+
+fn youtube_failed(out: &mut Output, stats: &SharedStats, e: String) {
+    out.youtube = None;
+    out.youtube_headers_sent = false;
+    out.youtube_reconnect_attempt += 1;
+    out.youtube_reconnect_at =
+        Some(Instant::now() + reconnect_backoff(out.youtube_reconnect_attempt - 1));
+    stats.lock().unwrap().last_error =
+        Some(format!("YouTube terputus, menyambung ulang otomatis: {e}"));
+    log_event(stats, format!("YouTube disconnected, auto-reconnect: {e}"));
+}
+
+/// Spawn a reconnect attempt off the engine thread (connect can
+/// block up to ~5 s; audio/compose must never wait on it).
+fn spawn_reconnect(
+    target: (String, String),
+) -> std::sync::mpsc::Receiver<Result<RtmpSink, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = rtmp::parse_url(&target.0, &target.1)
+            .and_then(|parsed| RtmpClient::connect(&parsed))
+            .map(RtmpSink::spawn);
+        let _ = tx.send(r);
+    });
+    rx
 }
 
 fn finish_recording(out: &mut Output, stats: &SharedStats) {
@@ -1298,5 +1501,118 @@ mod tests {
         assert!(out.hw_encoder.is_none());
         assert_eq!(out.encoder_name, "OpenH264 (software)");
         assert!(out.encoder_note.is_none());
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::reconnect_backoff;
+    use std::time::Duration;
+    #[test]
+    fn backoff_grows_then_caps() {
+        assert_eq!(reconnect_backoff(0), Duration::from_secs(1));
+        assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff(2), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff(3), Duration::from_secs(8));
+        assert_eq!(reconnect_backoff(4), Duration::from_secs(15));
+        assert_eq!(reconnect_backoff(5), Duration::from_secs(30));
+        assert_eq!(reconnect_backoff(99), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn reconnect_republishes_after_server_drop() {
+        use std::io::{Read, Write};
+        // Fake RTMP server: accepts twice. First connection is
+        // dropped by the server (network blip); the reconnect
+        // attempt must publish again on the same target.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for round in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let mut c0c1 = vec![0u8; 1537];
+                s.read_exact(&mut c0c1).unwrap();
+                let mut resp = vec![3u8];
+                resp.extend(vec![0u8; 3072]);
+                s.write_all(&resp).unwrap();
+                let mut c2 = vec![0u8; 1536];
+                s.read_exact(&mut c2).unwrap();
+                for i in 0..4 {
+                    // fmt0 chunk: 1 + 11 header + payload (chunked 4096)
+                    let mut b0 = [0u8; 1];
+                    s.read_exact(&mut b0).unwrap();
+                    let mut h = [0u8; 11];
+                    s.read_exact(&mut h).unwrap();
+                    let len = u32::from_be_bytes([0, h[3], h[4], h[5]]) as usize;
+                    let mut got = 0usize;
+                    while got < len {
+                        let want = (len - got).min(4096);
+                        let mut chunk = vec![0u8; want];
+                        s.read_exact(&mut chunk).unwrap();
+                        got += want;
+                        if got < len {
+                            let mut c = [0u8; 1];
+                            s.read_exact(&mut c).unwrap();
+                        }
+                    }
+                    let mut p = Vec::new();
+                    match i {
+                        1 => {
+                            crate::rtmp::amf_string(&mut p, "_result");
+                            crate::rtmp::amf_number(&mut p, 1.0);
+                            crate::rtmp::amf_null(&mut p);
+                            crate::rtmp::amf_null(&mut p);
+                        }
+                        2 => {
+                            crate::rtmp::amf_string(&mut p, "_result");
+                            crate::rtmp::amf_number(&mut p, 2.0);
+                            crate::rtmp::amf_null(&mut p);
+                            crate::rtmp::amf_number(&mut p, 1.0);
+                        }
+                        3 => {
+                            crate::rtmp::amf_string(&mut p, "NetStream.Publish.Start");
+                        }
+                        _ => {}
+                    }
+                    if !p.is_empty() {
+                        let mut out = vec![3u8, 0, 0, 0];
+                        out.extend_from_slice(&(p.len() as u32).to_be_bytes()[1..]);
+                        out.push(20);
+                        out.extend_from_slice(&1u32.to_le_bytes());
+                        out.extend_from_slice(&p);
+                        s.write_all(&out).unwrap();
+                    }
+                }
+                if round == 0 {
+                    // Network blip: server drops the connection.
+                    drop(s);
+                } else {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        });
+        let target = (format!("rtmp://127.0.0.1:{port}/live"), "testkey".to_string());
+        let rx = super::spawn_reconnect(target.clone());
+        let sink = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        sink.send_avc_header(&[0x64, 0, 0x1f, 0xac, 1, 2, 3], &[0x68, 1, 2]).unwrap();
+        // Wait for the drop to surface, then reconnect same target.
+        let mut dropped = false;
+        for i in 0..100 {
+            if sink.send_audio(&[1u8; 100], i * 21).is_err() {
+                dropped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(dropped, "server drop must surface as send error");
+        drop(sink);
+        let rx = super::spawn_reconnect(target);
+        let sink2 = rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            .expect("auto-reconnect must republish on same target");
+        sink2.send_avc_header(&[0x64, 0, 0x1f, 0xac, 1, 2, 3], &[0x68, 1, 2]).unwrap();
+        sink2.send_audio(&[1u8; 100], 5000).unwrap();
+        drop(sink2);
+        let _ = server.join();
     }
 }

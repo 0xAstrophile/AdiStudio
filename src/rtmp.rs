@@ -62,16 +62,16 @@ pub fn parse_url(url: &str, key_override: &str) -> Result<RtmpUrl, String> {
 }
 
 // ---------- AMF0 ----------
-fn amf_string(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn amf_string(out: &mut Vec<u8>, s: &str) {
     out.push(0x02);
     out.extend_from_slice(&(s.len() as u16).to_be_bytes());
     out.extend_from_slice(s.as_bytes());
 }
-fn amf_number(out: &mut Vec<u8>, n: f64) {
+pub(crate) fn amf_number(out: &mut Vec<u8>, n: f64) {
     out.push(0x00);
     out.extend_from_slice(&n.to_be_bytes());
 }
-fn amf_null(out: &mut Vec<u8>) {
+pub(crate) fn amf_null(out: &mut Vec<u8>) {
     out.push(0x05);
 }
 fn amf_bool(out: &mut Vec<u8>, b: bool) {

@@ -3,6 +3,26 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.37
+- Performance for low-spec laptops: preview pane repaints ~15 fps
+  while LIVE (output keeps full fps), preview long side 480,
+  headless stage browser 12 fps idle / full 30 fps while speaking
+  (mouth frames prioritised), mouth-level eval 33 ms speaking /
+  100 ms idle, stage JPEG quality 80. Stage visuals unchanged.
+- RTMP auto-reconnect: a dropped connection no longer ends the
+  LIVE or needs a manual Start click. Session/room kept, status
+  "Koneksi putus, menyambung ulang...", backoff 1-30 s, headers +
+  keyframe resent, timestamps continue. Manual Stop still instant.
+- Mouth: stronger envelope for quiet speech + bridge max-hold so
+  the mouth visibly chatters in sync on both stages, never held
+  open, closes when voice stops.
+- Pak Guru AI: answers straight to the point, simple language per
+  SD/SMP/SMA level, one everyday example, short steps, no rambling.
+  Chalkboard text no longer changes: it stays her file's own
+  "Silakan Bertanya / Apa Saja! / Tulis di kolom komentar ya".
+- Per-viewer discussion context: follow-up comments from the same
+  viewer continue their own thread (bounded, no cross-viewer leak).
+
 ## 1.0.36
 - Pak Guru AI persona now uses Ximena's own complete classroom
   scene (`pak-guru-ai.html`, embedded byte-identical): teacher at

@@ -62,7 +62,12 @@ impl Persona {
     }
     pub fn is_known_default_text(text: &str) -> bool {
         let t = text.trim();
-        t.is_empty() || t == DEFAULT_PERSONA_TEXT || t == TEACHER_PERSONA_TEXT
+        t.is_empty()
+            || t == DEFAULT_PERSONA_TEXT
+            || t == TEACHER_PERSONA_TEXT
+            // Pre-1.0.37 teacher text: still a known default, so the
+            // concise Guru text refreshes on preset select.
+            || t.starts_with("Guru Indonesia yang ramah dan sabar untuk siswa SD")
     }
     fn tone(self) -> &'static str {
         match self {
@@ -79,7 +84,7 @@ impl Persona {
 /// Default Adi AI persona: a fun Indonesian LIVE host, not a formal
 /// assistant. Editable in Persona & settings, stored in the profile.
 /// Teacher preset persona text (editable like every preset).
-pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran: matematika, IPA, IPS, bahasa Indonesia, bahasa Inggris, dan lainnya. Menjawab pertanyaan materi sekolah dan pertanyaan sains iseng dengan jelas bertahap sesuai jenjang penanya, pakai contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
+pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran: matematika, IPA, IPS, bahasa Indonesia, bahasa Inggris, dan lainnya. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang. Pertanyaan materi sekolah maupun sains iseng sama-sama dijawab ringkas dan mudah dipahami siswa. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
 pub const DEFAULT_PERSONA_TEXT: &str = "Host LIVE Indonesia yang asik dan ramah: ngobrol santai sama viewer kayak teman nongkrong, lucu secukupnya, hangat, pede, cepat nangkap candaan. Sapa viewer pakai namanya, bikin mereka betah dan mau komentar lagi. Bukan asisten formal, bukan guru, tidak ceramah, tidak kaku.";
 /// Bounded Gemini context: only the last few turns travel with each
 /// request (quota + speed + no rambling from a huge history).
@@ -303,6 +308,12 @@ pub struct Brain {
     learned: Vec<(String, String)>,
     /// Last turns (viewer line, Adi reply), bounded to CONTEXT_TURNS.
     history: VecDeque<(String, String)>,
+    /// Per-viewer discussion context (Ximena 09:15): each viewer's
+    /// own last turns, so follow-up comments continue the same
+    /// discussion instead of starting from zero. Bounded per
+    /// viewer and in viewer count; never leaks across viewers.
+    viewer_turns: std::collections::HashMap<String, VecDeque<(String, String)>>,
+    viewer_order: VecDeque<String>,
 }
 impl Brain {
     pub fn new(persona: Persona, name: &str, topic: &str, banned: &str) -> Self {
@@ -317,6 +328,8 @@ impl Brain {
             recent_skeletons: VecDeque::new(),
             learned: Vec::new(),
             history: VecDeque::new(),
+            viewer_turns: std::collections::HashMap::new(),
+            viewer_order: VecDeque::new(),
         }
     }
     pub fn set_persona_text(&mut self, text: &str) {
@@ -340,12 +353,30 @@ impl Brain {
         };
         self.seen_users.insert(ev.user.to_ascii_lowercase());
         self.note_skeleton(skeleton(reply, &who, &ev.gift_name));
-        self.history.push_back((
-            viewer.chars().take(80).collect(),
-            reply.trim().chars().take(120).collect(),
-        ));
+        let turn = (
+            viewer.chars().take(80).collect::<String>(),
+            reply.trim().chars().take(120).collect::<String>(),
+        );
+        self.history.push_back(turn.clone());
         while self.history.len() > CONTEXT_TURNS {
             self.history.pop_front();
+        }
+        // Per-viewer thread: max 4 turns each, max 64 viewers.
+        let key = ev.user.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            if !self.viewer_turns.contains_key(&key) {
+                self.viewer_order.push_back(key.clone());
+                while self.viewer_order.len() > 64 {
+                    if let Some(old) = self.viewer_order.pop_front() {
+                        self.viewer_turns.remove(&old);
+                    }
+                }
+            }
+            let turns = self.viewer_turns.entry(key).or_default();
+            turns.push_back(turn);
+            while turns.len() > 4 {
+                turns.pop_front();
+            }
         }
     }
     pub fn history_len(&self) -> usize { self.history.len() }
@@ -942,19 +973,23 @@ impl Brain {
                 last.join("\n")
             )
         };
-        let context = if self.history.is_empty() {
-            String::new()
-        } else {
-            let lines: Vec<String> = self
-                .history
-                .iter()
-                .map(|(v, a)| format!("- {v} -> {a}"))
-                .collect();
-            format!(
-                "\nKonteks singkat ({} giliran terakhir saja, jangan diulang):\n{}",
-                lines.len(),
-                lines.join("\n")
-            )
+        // Per-viewer context only (09:15): this viewer's own
+        // discussion thread, never another viewer's.
+        let viewer_key = ev.user.trim().to_ascii_lowercase();
+        let context = match self.viewer_turns.get(&viewer_key) {
+            Some(turns) if !turns.is_empty() => {
+                let lines: Vec<String> = turns
+                    .iter()
+                    .map(|(v, a)| format!("- {v} -> {a}"))
+                    .collect();
+                format!(
+                    "\nPembahasan sebelumnya dengan {} ({} giliran terakhir viewer ini saja):\n{}\nLanjutkan pembahasan itu nyambung, jangan mulai dari nol, jangan ulang jawaban yang sama.",
+                    safe_name(&ev.user),
+                    lines.len(),
+                    lines.join("\n")
+                )
+            }
+            _ => String::new(),
         };
         let wib_hour = ((std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -964,7 +999,7 @@ impl Brain {
             18..=21 => "malam", _ => "tengah malam",
         };
         let teaching = if self.persona == Persona::Guru {
-            "\nCara mengajar wajib: tebak jenjang penanya dari pertanyaannya (SD/SMP/SMA) dan sesuaikan bahasa serta kedalamannya. Jelaskan bertahap langkah demi langkah singkat, beri satu contoh sehari-hari, pertanyaan sains iseng jawab dengan humor ringan tapi tetap benar. Jangan mengarang fakta atau angka: kalau tidak yakin, akui terus terang. Akhiri kadang dengan pertanyaan penuntun biar siswa ikut berpikir. Tetap pendek untuk LIVE, bukan ceramah."
+            "\nCara mengajar wajib: langsung ke inti di kalimat pertama, jangan muter-muter, jangan bertele-tele. Tebak jenjang penanya (SD/SMP/SMA), pakai bahasa sederhana sesuai jenjang itu, langkah pendek-pendek, tepat satu contoh sehari-hari. Pertanyaan sains iseng jawab humor ringan tapi tetap benar. Jangan mengarang fakta atau angka: kalau tidak yakin, akui terus terang. Akhiri kadang dengan pertanyaan penuntun biar siswa ikut berpikir. Tetap pendek untuk LIVE, bukan ceramah."
         } else {
             ""
         };
@@ -1788,6 +1823,9 @@ mod tests {
         let q = ev("Rina", "kak kenapa kentut bau?", Priority::Comment);
         let p = b.gemini_prompt(&q);
         assert!(p.contains("Cara mengajar wajib"), "{p}");
+        assert!(p.contains("langsung ke inti"), "{p}");
+        assert!(p.contains("jangan muter-muter"), "{p}");
+        assert!(Persona::Guru.default_text().contains("tidak bertele-tele"));
         assert!(p.contains("Jangan mengarang"), "{p}");
         assert!(p.contains("MAKSIMAL 3 kalimat pendek dan 320 karakter"), "{p}");
         // Offline template still answers playful science honestly.
@@ -2086,17 +2124,34 @@ mod tests {
         let p = b.gemini_prompt(&comment_ev);
         assert!(p.contains("Host kocak yang suka pantun."), "{p}");
         assert!(p.contains("MAKSIMAL 2 kalimat pendek dan 220 karakter"), "{p}");
-        assert!(!p.contains("Konteks singkat"), "no history yet: {p}");
+        assert!(!p.contains("Pembahasan sebelumnya"), "no history yet: {p}");
         // History is bounded to CONTEXT_TURNS and truncated.
         for i in 0..20 {
             b.remember(&ev(&format!("user{i}"), &"x".repeat(300), Priority::Comment),
                        &"y".repeat(300));
         }
         assert_eq!(b.history_len(), CONTEXT_TURNS);
+        // Per-viewer: Rina has no thread yet, other viewers' turns
+        // must not leak into her prompt (09:15).
         let p = b.gemini_prompt(&comment_ev);
-        assert!(p.contains("8 giliran terakhir"), "{p}");
-        assert!(p.contains("user19") && !p.contains("user0:"), "{p}");
+        assert!(!p.contains("Pembahasan sebelumnya"), "{p}");
+        assert!(!p.contains("user19"), "no cross-viewer leak: {p}");
         assert!(p.chars().count() < 3200, "prompt bounded: {}", p.chars().count());
+        // Same viewer follow-up continues her own discussion.
+        b.remember(&ev("Rina", "kak pecahan itu apa?", Priority::Comment),
+                   "Pecahan itu bagian dari satu utuh, Rina.");
+        b.remember(&ev("Budi", "kak fotosintesis apa?", Priority::Comment),
+                   "Itu tumbuhan bikin makanan sendiri, Budi.");
+        let p = b.gemini_prompt(&ev("Rina", "contohnya dong kak", Priority::Comment));
+        assert!(p.contains("Pembahasan sebelumnya dengan Rina"), "{p}");
+        assert!(p.contains("pecahan"), "{p}");
+        let ctx = p.split("Sapaan/kalimat terakhir").next().unwrap();
+        assert!(!ctx.contains("fotosintesis"), "Budi thread must not leak: {p}");
+        let p = b.gemini_prompt(&ev("Budi", "terus oksigennya dari mana?", Priority::Comment));
+        // Context section is Budi-only (anti-repeat skeletons of
+        // spoken lines may still list other phrases, by design).
+        let ctx = p.split("Sapaan/kalimat terakhir").next().unwrap();
+        assert!(ctx.contains("kak fotosintesis apa") && !ctx.contains("pecahan"), "{p}");
         // Budgets: social shorter than comment, opening longest.
         assert!(Brain::reply_budget(&ev("a", "", Priority::Social)).1
             < Brain::reply_budget(&comment_ev).1);
@@ -2204,12 +2259,12 @@ pub const HEAD_BRIDGE_JS: &str = r#"
       var t=performance.now()/1000;
       for(var i=0;i<a.length;i++){
         var v=Math.sin(i*0.55+t*22)*0.7+Math.sin(i*0.23-t*31)*0.3;
-        a[i]=128+Math.round(v*lv*72);
+        a[i]=128+Math.round(v*lv*112);
       }
     }};
   }catch(e){}
   window.__adiSet=function(level,hex,gift){
-    window.__adiLevel=level;
+    window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     if(hex&&hex!==window.__adiColor){window.__adiColor=hex; try{warnai(hex);}catch(e){}}
     if(gift&&!window.__adiGift){try{aksi='senang'; mulai=performance.now();}catch(e){}} window.__adiGift=!!gift;
   };
@@ -2253,18 +2308,14 @@ pub const GURU_BRIDGE_JS: &str = r#"
       var t=performance.now()/1000;
       for(var i=0;i<a.length;i++){
         var v=Math.sin(i*0.55+t*22)*0.7+Math.sin(i*0.23-t*31)*0.3;
-        a[i]=128+Math.round(v*lv*72);
+        a[i]=128+Math.round(v*lv*112);
       }
     }};
   }catch(e){}
   window.__adiSet=function(level,board,viewer,reaction,seq){
-    window.__adiLevel=level;
+    window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     try{
-      if(board&&board!==window.__adiBoard){
-        window.__adiBoard=board;
-        document.getElementById('papan').value=board;
-        if(!aksi) tulis();
-      }
+      // Board stays exactly as her file: never rewritten.
       if(viewer!==undefined){
         var n=document.getElementById('nama');
         if(n&&n.value!==viewer) n.value=viewer;
@@ -2351,17 +2402,9 @@ pub fn guru_board_text(text: &str) -> String {
 pub fn head_live_eval() -> String {
     let hud = hud();
     if hud.persona == "guru" {
-        let speaking = hud.speaking();
-        let progress = hud.speak_progress();
-        let reading = speaking && !hud.read_text.is_empty() && progress < hud.read_frac;
-        let board_src = if reading {
-            hud.read_text.clone()
-        } else if speaking || progress < 1.0 {
-            hud.caption.clone()
-        } else {
-            String::new()
-        };
-        let board = guru_board_text(&board_src);
+        // Board text NEVER changes (Ximena 09:15): it stays her
+        // file's own default writing, no question/answer on it.
+        let board = guru_board_text("");
         return format!(
             "window.__adiSet&&window.__adiSet({:.3},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),

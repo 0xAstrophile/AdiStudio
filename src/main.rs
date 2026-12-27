@@ -2153,7 +2153,10 @@ impl AdiStudio {
         } else {
             1.0
         };
-        let preview_w = if self.preview_compose_ms > 26.0 { 480.0 } else { 640.0 };
+        // 1.0.37: preview long side 480 (was 640): compose+texture
+        // upload pixels -44% on the low-spec laptop; LIVE output
+        // resolution is untouched.
+        let preview_w = if self.preview_compose_ms > 26.0 { 400.0 } else { 480.0 };
         let scale = preview_w * guard_scale / cw.max(ch) as f32;
         let w = ((cw as f32 * scale) as u32).max(16);
         let h = ((ch as f32 * scale) as u32).max(16);
@@ -2183,7 +2186,17 @@ impl AdiStudio {
             let mut hasher = DefaultHasher::new();
             scene_idx.hash(&mut hasher);
             (w, h).hash(&mut hasher);
-            format!("{:?}", scene).hash(&mut hasher);
+// Cheap scene signature (was format!("{:?}") of the whole
+            // scene every repaint).
+            for src in &scene.sources {
+                src.id.hash(&mut hasher);
+                src.visible.hash(&mut hasher);
+                ((src.x * 1000.0) as i32).hash(&mut hasher);
+                ((src.y * 1000.0) as i32).hash(&mut hasher);
+                ((src.w * 1000.0) as i32).hash(&mut hasher);
+                ((src.h * 1000.0) as i32).hash(&mut hasher);
+                src.text.hash(&mut hasher);
+            }
             let mut ptrs: Vec<(u64, usize)> = frames
                 .iter()
                 .map(|(id, f)| (*id, Arc::as_ptr(f) as usize))
@@ -2825,10 +2838,16 @@ impl eframe::App for AdiStudio {
             .unwrap_or(false);
         let repaint_ms = if self.eco_mode && !active {
             1000
-        } else if active || preview_dynamic {
-            // 33 ms = 30 fps pacing matching capture; if compose is
-            // measurably slow on this laptop, ease to ~20 fps rather
-            // than queueing stale frames (output unaffected).
+        } else if active {
+            // 1.0.37: while LIVE/recording the engine already
+            // composes the real output at full fps; the preview
+            // pane + whole egui UI repaint at ~15 fps instead of
+            // 30, halving UI/compose/upload load. Mouth frames in
+            // the OUTPUT keep full priority (browser stage 30 fps
+            // while speaking); only the local preview eases.
+            let base = if self.preview_compose_ms > 26.0 { 100 } else { 66 };
+            base.max(guard_cap_ms)
+        } else if preview_dynamic {
             let base = if self.preview_compose_ms > 26.0 { 50 } else { 33 };
             base.max(guard_cap_ms)
         } else {
@@ -4063,7 +4082,14 @@ impl AdiStudio {
 
     fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
         dock_header(ui, self.tr("controls"));
-        let stream_label = if stats.stream_connecting {
+        let stream_label = if stats.stream_reconnecting {
+            // Honest status, click still stops (streaming stays true).
+            if stats.stream_stage.is_empty() {
+                self.tr2("Reconnecting... (click to stop)", "Menyambung ulang... (klik untuk berhenti)").into()
+            } else {
+                stats.stream_stage.clone()
+            }
+        } else if stats.stream_connecting {
             if stats.stream_stage.is_empty() {
                 self.tr2("Connecting...", "Menghubungkan...").into()
             } else {

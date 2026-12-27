@@ -301,7 +301,7 @@ pub fn start_provider_cfg(
                     height: 1280,
                     fps_cap: 30,
                     transparent: false,
-                    jpeg_quality: 90,
+                    jpeg_quality: 80, // 1.0.37: less decode CPU on low-spec, stage look unchanged
                     live_eval: Some(crate::cohost::head_live_eval),
                     ..Default::default()
                 };

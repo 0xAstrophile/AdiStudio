@@ -238,7 +238,7 @@ pub fn tts_envelope(stereo: &[f32]) -> Vec<f32> {
     let mut voiced_run = 0usize; // consecutive voiced frames
     for chunk in stereo.chunks(frame.max(2)) {
         let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
-        let target = ((rms - 0.012) * 4.2).clamp(0.0, 1.0);
+        let target = ((rms - 0.008) * 6.5).clamp(0.0, 1.0); // 1.0.37: stronger so mouth visibly chatters, cap below unchanged
         let coeff = if target > smooth { 0.65 } else { 0.45 };
         smooth += (target - smooth) * coeff;
         if target <= 0.0 {
@@ -1170,6 +1170,15 @@ mod tts_sync_tests {
         let closed = env.iter().filter(|l| **l < 0.08).count();
         assert!(closed >= 8, "closes between syllables, closed={closed}");
         assert!(env.iter().filter(|l| **l > 0.1 && **l < 0.35).count() >= 5);
+        // 1.0.37: quiet speech still visibly moves the mouth
+        // (Ximena: mingkem terus). RMS ~0.07 tone must open > 0.15.
+        let mut quiet = Vec::new();
+        for i in 0..48_000 {
+            let v = (i as f32 * 0.11).sin() * 0.1;
+            quiet.push(v); quiet.push(v);
+        }
+        let qenv = tts_envelope(&quiet);
+        assert!(qenv.iter().any(|l| *l > 0.15), "quiet voice opens mouth: {:?}", &qenv[..20]);
     }
 }
 

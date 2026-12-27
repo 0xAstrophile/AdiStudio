@@ -605,6 +605,12 @@ fn session_inner(
         }
     }
 
+    // 1.0.37 adaptive stage pacing: while Adi AI speaks (or a gift
+    // effect runs) the mouth frames are prioritised at full cap;
+    // idle LISTENING drops to 12 fps so the headless browser +
+    // JPEG decode stop eating the low-spec laptop. Output fps and
+    // the stage look are unchanged.
+    let stage_adaptive = cfg.live_eval.is_some();
     let frame_interval = if cfg.fps_cap > 0 {
         Duration::from_secs_f64(1.0 / cfg.fps_cap as f64)
     } else {
@@ -655,7 +661,10 @@ fn session_inner(
         }
 
         if let Some(eval) = cfg.live_eval {
-            if last_live_eval.elapsed() >= Duration::from_millis(33) {
+            // Mouth level first: 33 ms while speaking, 100 ms idle.
+            let hud_now = crate::cohost::hud();
+            let eval_ms = if hud_now.speaking() || hud_now.gift_active() { 33 } else { 100 };
+            if last_live_eval.elapsed() >= Duration::from_millis(eval_ms) {
                 last_live_eval = Instant::now();
                 let _ = cdp.send(
                     "Runtime.evaluate",
@@ -714,7 +723,17 @@ fn session_inner(
                     }
                 }
                 if frame_interval > Duration::ZERO {
-                    let wait = frame_interval.saturating_sub(last_ack.elapsed());
+                    let interval = if stage_adaptive {
+                        let hud_now = crate::cohost::hud();
+                        if hud_now.speaking() || hud_now.gift_active() {
+                            frame_interval
+                        } else {
+                            Duration::from_millis(83) // ~12 fps idle
+                        }
+                    } else {
+                        frame_interval
+                    };
+                    let wait = interval.saturating_sub(last_ack.elapsed());
                     if wait > Duration::ZERO {
                         std::thread::sleep(wait);
                     }
