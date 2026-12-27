@@ -42,12 +42,61 @@ pub struct HwEncoderInfo {
     pub vendor: String,
 }
 
+/// Cached probe result. Enumerating MFTs initializes COM + Media
+/// Foundation and walks the driver store; doing that on every UI
+/// repaint (the old Settings behaviour) burned CPU on exactly the
+/// low-spec laptops this app targets. The hardware set does not
+/// change while the app runs, so probe once and cache; the only
+/// refresh points are explicit: [`probe_hardware_encoders_fresh`]
+/// (Settings Refresh button, Self-Test) and a real encoder open,
+/// which re-enumerates anyway and stores what it saw.
+static PROBE_CACHE: std::sync::Mutex<Option<Vec<HwEncoderInfo>>> =
+    std::sync::Mutex::new(None);
+
+fn cached_probe(
+    cache: &std::sync::Mutex<Option<Vec<HwEncoderInfo>>>,
+    probe_fn: impl FnOnce() -> Vec<HwEncoderInfo>,
+) -> Vec<HwEncoderInfo> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.as_ref() {
+        return hit.clone();
+    }
+    let fresh = probe_fn();
+    *guard = Some(fresh.clone());
+    fresh
+}
+
+fn store_probe_cache(
+    cache: &std::sync::Mutex<Option<Vec<HwEncoderInfo>>>,
+    infos: Vec<HwEncoderInfo>,
+) -> Vec<HwEncoderInfo> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(infos.clone());
+    infos
+}
+
 /// List the hardware H.264 encoder MFTs Windows reports, in Media
 /// Foundation's preference order (`MFT_ENUM_FLAG_SORTANDFILTER`).
 /// Empty on non-Windows, when Media Foundation is unavailable, or when
 /// the machine has no hardware H.264 encoder.
+///
+/// Cached after the first call (see `PROBE_CACHE`): safe and cheap to
+/// call from UI repaint code. Use [`probe_hardware_encoders_fresh`]
+/// when the user explicitly asks to re-check (e.g. after installing
+/// a GPU driver without restarting AdiStudio).
 pub fn probe_hardware_encoders() -> Vec<HwEncoderInfo> {
-    imp::probe()
+    cached_probe(&PROBE_CACHE, imp::probe)
+}
+
+/// Re-enumerate hardware encoders now and replace the cached result.
+pub fn probe_hardware_encoders_fresh() -> Vec<HwEncoderInfo> {
+    store_probe_cache(&PROBE_CACHE, imp::probe())
+}
+
+/// Record what a real encoder open enumerated, so Settings never
+/// shows a stale list after an output start proved otherwise.
+pub(crate) fn note_enumerated_encoders(infos: Vec<HwEncoderInfo>) {
+    store_probe_cache(&PROBE_CACHE, infos);
 }
 
 /// A live hardware H.264 encoder. See the module docs for the
@@ -106,7 +155,14 @@ impl MfH264Encoder {
 }
 
 /// Vendor label guessed from an MFT friendly name.
-fn vendor_from_name(name: &str) -> &'static str {
+///
+/// Real-world AMD names seen in the wild include `AMDh264Encoder`
+/// (no spaces, older AMF MFT), `AMD H.264 Encoder MFT`, and
+/// `Radeon ...` variants; all must classify as AMD so a Ryzen/Vega
+/// laptop is never reported as a mystery "Hardware" encoder. The
+/// check is substring-based on the lowercased name, so the spaceless
+/// form matches via `amd`.
+pub(crate) fn vendor_from_name(name: &str) -> &'static str {
     let n = name.to_ascii_lowercase();
     if n.contains("nvidia") || n.contains("nvenc") {
         "NVIDIA (NVENC)"
@@ -119,10 +175,12 @@ fn vendor_from_name(name: &str) -> &'static str {
     } else if n.contains("amd")
         || n.contains("radeon")
         || n.contains("amf")
+        || n.contains("vega")
+        || n.contains("ryzen")
         || n.contains("advanced micro")
     {
         "AMD (AMF)"
-    } else if n.contains("qualcomm") {
+    } else if n.contains("qualcomm") || n.contains("snapdragon") {
         "Qualcomm"
     } else {
         "Hardware"
@@ -160,16 +218,167 @@ pub(crate) fn parse_sequence_header(blob: &[u8]) -> (Option<Vec<u8>>, Option<Vec
     (None, None)
 }
 
-/// Encoder choice logic shared by Settings/diagnostics: prefer the
-/// first hardware MFT when the user asked for hardware, else software.
-pub(crate) fn choose_encoder(prefer_hardware: bool, hw: &[HwEncoderInfo]) -> String {
-    if prefer_hardware {
-        if let Some(first) = hw.first() {
-            return format!("{} ({})", first.name, first.vendor);
-        }
-        return "OpenH264 software (no hardware encoder found)".into();
+/// What the configured encoder preference will actually do on this
+/// machine, for honest Settings labelling. The three modes differ
+/// when no hardware encoder exists, and the label must say so:
+/// Auto falls back to software, Hardware-only fails to start (it
+/// must never be labelled as if software were "selected").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncoderChoice<'a> {
+    /// A hardware MFT will be tried first (Media Foundation order;
+    /// on a single-GPU laptop such as Ryzen/Vega that is the AMD
+    /// MFT). Opening can still fail per-size, which Auto then
+    /// reports as a software fallback with the exact reason.
+    Hardware(&'a HwEncoderInfo),
+    /// Software mode: OpenH264 only, hardware never probed.
+    Software,
+    /// Auto mode with no hardware encoder: OpenH264 fallback.
+    AutoSoftwareFallback,
+    /// Hardware-only mode with no hardware encoder: output will
+    /// refuse to start until the user picks Auto or Software.
+    HardwareUnavailable,
+}
+
+/// Resolve `Profile::encoder_pref` ("auto" | "hardware" | "software",
+/// same forgiving parse as `engine::EncoderPref`) against the probed
+/// hardware list.
+pub(crate) fn choose_encoder<'a>(encoder_pref: &str, hw: &'a [HwEncoderInfo]) -> EncoderChoice<'a> {
+    match encoder_pref.trim().to_ascii_lowercase().as_str() {
+        "software" | "sw" | "openh264" => EncoderChoice::Software,
+        "hardware" | "hw" | "mf" => match hw.first() {
+            Some(first) => EncoderChoice::Hardware(first),
+            None => EncoderChoice::HardwareUnavailable,
+        },
+        // "auto" and anything unrecognised (legacy/hand-edited).
+        _ => match hw.first() {
+            Some(first) => EncoderChoice::Hardware(first),
+            None => EncoderChoice::AutoSoftwareFallback,
+        },
     }
-    "OpenH264 software".into()
+}
+
+/// One synthetic NV12 frame (moving luma gradient + flat chroma) for
+/// the hardware self-test: real motion so the encoder does real work,
+/// deterministic so results are comparable between runs.
+pub(crate) fn synthetic_nv12(width: u32, height: u32, frame_index: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut nv12 = vec![128u8; w * h * 3 / 2];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            nv12[row + x] = ((x + y + frame_index as usize * 7) % 256) as u8;
+        }
+    }
+    nv12
+}
+
+/// Result of a real hardware-encode self-test (opened the MFT and
+/// encoded synthetic frames through it — not just a name probe).
+#[derive(Debug, Clone)]
+pub struct HwEncodeProbe {
+    /// Exact MFT friendly name that encoded, e.g. "AMDh264Encoder".
+    pub name: String,
+    pub vendor: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames_in: u32,
+    pub frames_out: u32,
+    pub bytes_out: usize,
+    /// Wall-clock encode throughput (frames submitted / elapsed).
+    pub fps: f64,
+    /// Sizes that failed before the one that worked (empty when the
+    /// first, portrait 720x1280, size worked). Kept so a portrait
+    /// failure on the user's GPU is reported, not hidden by a
+    /// landscape success.
+    pub failed_attempts: Vec<String>,
+}
+
+/// Really open a hardware encoder and encode synthetic NV12 frames.
+///
+/// Tries the app's portrait output size first (720x1280), then
+/// 1280x720 and 640x480, because some iGPU MFTs reject portrait or
+/// large frames while accepting landscape. Success requires at
+/// least one output sample after draining; an encoder that opens
+/// but produces nothing is an `Err` with that exact fact. On
+/// non-Windows this is an honest `Err` — Media Foundation/AMF can
+/// only be proven on the Windows laptop itself.
+pub fn self_test_hardware_encoder() -> Result<HwEncodeProbe, String> {
+    #[cfg(not(windows))]
+    {
+        Err(
+            "not Windows: Media Foundation hardware encoding cannot be tested here; \
+             run Self-Test on the Windows laptop to prove the AMD/Intel/NVIDIA encoder"
+                .to_string(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        const FRAMES: u32 = 30;
+        let mut failed_attempts: Vec<String> = Vec::new();
+        for (width, height) in [(720u32, 1280u32), (1280, 720), (640, 480)] {
+            let mut enc = match MfH264Encoder::new(width, height, 30, 4500, None) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    failed_attempts.push(format!("{width}x{height}: {e}"));
+                    continue;
+                }
+            };
+            let name = enc.name().to_string();
+            let started = std::time::Instant::now();
+            let mut frames_out = 0u32;
+            let mut bytes_out = 0usize;
+            let mut encode_err: Option<String> = None;
+            for i in 0..FRAMES {
+                let frame = synthetic_nv12(width, height, i);
+                match enc.encode_nv12(&frame, (i as u64) * 1000 / 30, i == 0) {
+                    Ok(samples) => {
+                        frames_out += samples.len() as u32;
+                        bytes_out += samples.iter().map(|s| s.avcc.len()).sum::<usize>();
+                    }
+                    Err(e) => {
+                        encode_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if encode_err.is_none() {
+                match enc.drain() {
+                    Ok(samples) => {
+                        frames_out += samples.len() as u32;
+                        bytes_out += samples.iter().map(|s| s.avcc.len()).sum::<usize>();
+                    }
+                    Err(e) => encode_err = Some(format!("drain: {e}")),
+                }
+            }
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            if let Some(e) = encode_err {
+                failed_attempts.push(format!("{width}x{height} ({name}): {e}"));
+                continue;
+            }
+            if frames_out == 0 {
+                failed_attempts.push(format!(
+                    "{width}x{height} ({name}): encoder opened but produced no output \
+                     for {FRAMES} frames"
+                ));
+                continue;
+            }
+            return Ok(HwEncodeProbe {
+                vendor: vendor_from_name(&name).to_string(),
+                name,
+                width,
+                height,
+                frames_in: FRAMES,
+                frames_out,
+                bytes_out,
+                fps: FRAMES as f64 / elapsed,
+                failed_attempts,
+            });
+        }
+        Err(format!(
+            "no hardware encoder could encode ({})",
+            failed_attempts.join("; ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +398,19 @@ mod tests {
             "Intel (Quick Sync)"
         );
         assert_eq!(vendor_from_name("AMD AMF H264"), "AMD (AMF)");
+        // Real AMD MFT friendly names, incl. the spaceless AMF one a
+        // Ryzen/Vega laptop reports.
+        assert_eq!(vendor_from_name("AMDh264Encoder"), "AMD (AMF)");
+        assert_eq!(vendor_from_name("AMD H.264 Encoder MFT"), "AMD (AMF)");
+        assert_eq!(
+            vendor_from_name("Radeon RX Vega H.264 Encoder"),
+            "AMD (AMF)"
+        );
+        assert_eq!(
+            vendor_from_name("Intel(R) Quick Sync Video H.264 Encoder MFT"),
+            "Intel (Quick Sync)"
+        );
+        assert_eq!(vendor_from_name("Snapdragon H.264 Encoder"), "Qualcomm");
         assert_eq!(vendor_from_name("Some Encoder"), "Hardware");
         // avcC blob
         let sps = [0x67u8, 0x64, 0x00, 0x1f];
@@ -204,12 +426,77 @@ mod tests {
         assert_eq!(parse_sequence_header(&[]), (None, None));
         assert_eq!(parse_sequence_header(&[1, 2, 3]), (None, None));
         let hw = vec![HwEncoderInfo {
-            name: "NVIDIA H.264 Encoder MFT".into(),
-            vendor: "NVIDIA (NVENC)".into(),
+            name: "AMDh264Encoder".into(),
+            vendor: "AMD (AMF)".into(),
         }];
-        assert!(choose_encoder(true, &hw).contains("NVENC"));
-        assert!(choose_encoder(true, &[]).contains("no hardware"));
-        assert_eq!(choose_encoder(false, &hw), "OpenH264 software");
+        // Auto + hardware present: hardware first.
+        assert_eq!(
+            choose_encoder("auto", &hw),
+            EncoderChoice::Hardware(&hw[0])
+        );
+        assert_eq!(
+            choose_encoder("hardware", &hw),
+            EncoderChoice::Hardware(&hw[0])
+        );
+        // Software never picks hardware, even when present.
+        assert_eq!(choose_encoder("software", &hw), EncoderChoice::Software);
+        // No hardware: Auto falls back, Hardware-only is unavailable
+        // (and must not be labelled as software-selected).
+        assert_eq!(
+            choose_encoder("auto", &[]),
+            EncoderChoice::AutoSoftwareFallback
+        );
+        assert_eq!(
+            choose_encoder("hardware", &[]),
+            EncoderChoice::HardwareUnavailable
+        );
+        assert_eq!(choose_encoder("software", &[]), EncoderChoice::Software);
+        // Legacy/hand-edited values parse like engine::EncoderPref.
+        assert_eq!(choose_encoder(" Hardware ", &[]), EncoderChoice::HardwareUnavailable);
+        assert_eq!(choose_encoder("", &hw), EncoderChoice::Hardware(&hw[0]));
+        assert_eq!(choose_encoder("nvenc-please", &[]), EncoderChoice::AutoSoftwareFallback);
+    }
+
+    #[test]
+    fn probe_cache_enumerates_once_until_refreshed() {
+        use std::cell::Cell;
+        let cache = std::sync::Mutex::new(None);
+        let calls = Cell::new(0u32);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            vec![HwEncoderInfo {
+                name: "AMDh264Encoder".into(),
+                vendor: "AMD (AMF)".into(),
+            }]
+        };
+        // Repaint-style repeated calls hit the cache, not COM/MF.
+        for _ in 0..50 {
+            assert_eq!(cached_probe(&cache, probe).len(), 1);
+        }
+        assert_eq!(calls.get(), 1);
+        // Explicit refresh replaces the cached result.
+        let refreshed = store_probe_cache(&cache, Vec::new());
+        assert!(refreshed.is_empty());
+        assert!(cached_probe(&cache, probe).is_empty());
+        assert_eq!(calls.get(), 1, "refresh result must be served from cache");
+    }
+
+    #[test]
+    fn synthetic_nv12_shape_and_motion() {
+        let a = synthetic_nv12(720, 1280, 0);
+        assert_eq!(a.len(), 720 * 1280 * 3 / 2);
+        // Chroma plane flat, luma moves between frames.
+        assert!(a[720 * 1280..].iter().all(|&b| b == 128));
+        let b = synthetic_nv12(720, 1280, 1);
+        assert_ne!(a[..720 * 1280], b[..720 * 1280]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn self_test_is_honest_off_windows() {
+        let err = self_test_hardware_encoder().unwrap_err();
+        assert!(err.contains("not Windows"), "{err}");
+        assert!(probe_hardware_encoders().is_empty());
     }
 }
 
@@ -522,6 +809,20 @@ mod imp {
             // its own refcounted guard (see try_open call below).
             let _guard = MfGuard::new()?;
             let activates = enum_hardware_h264_encoders()?;
+            // A real open just enumerated for real: refresh the UI
+            // probe cache with exactly what Windows reported, so
+            // Settings can never show hardware that is not there
+            // (or miss hardware that is) after an output start.
+            super::note_enumerated_encoders(
+                activates
+                    .iter()
+                    .map(|act| {
+                        let name = friendly_name(act);
+                        let vendor = vendor_from_name(&name).to_string();
+                        HwEncoderInfo { name, vendor }
+                    })
+                    .collect(),
+            );
             if activates.is_empty() {
                 return Err(
                     "no hardware H.264 encoder MFT found (no NVENC/Quick Sync/AMF); \

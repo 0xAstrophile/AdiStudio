@@ -227,25 +227,17 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
         },
         "Windows 11 WASAPI process loopback: pick an app in Settings > Audio and verify only that app is heard".into(),
     ));
-    // Hardware encoder probe (Media Foundation MFTs on Windows).
-    let hw = crate::mfenc::probe_hardware_encoders();
-    if hw.is_empty() {
-        out.push(check(
-            g,
-            "Hardware encoder (NVENC/QSV/AMF via Media Foundation)",
-            Status::Warn,
-            "none reported; OpenH264 software encoder will be used".into(),
-        ));
+    // Hardware encoder: fresh probe (Self-Test is an explicit
+    // re-check point) plus a REAL encode through the MFT — a name
+    // in the probe list alone never proved the AMD/Intel/NVIDIA
+    // encoder can open at portrait size and produce output.
+    let hw = crate::mfenc::probe_hardware_encoders_fresh();
+    let encode_result = if cfg!(windows) && !hw.is_empty() {
+        Some(crate::mfenc::self_test_hardware_encoder())
     } else {
-        for info in &hw {
-            out.push(check(
-                g,
-                "Hardware encoder (NVENC/QSV/AMF via Media Foundation)",
-                Status::Pass,
-                format!("{} ({})", info.name, info.vendor),
-            ));
-        }
-    }
+        None
+    };
+    out.extend(hw_encoder_checks(&hw, encode_result, cfg!(windows)));
     #[cfg(windows)]
     out.push(check(
         g,
@@ -384,6 +376,86 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
             Status::Manual,
             "tick in Self-Test after testing on this laptop/account".into(),
         ));
+    }
+    out
+}
+
+/// Hardware-encoder Self-Test lines, split out for unit tests.
+/// `encode` is the real-encode result when it was attempted
+/// (Windows + at least one probed MFT); off Windows the honest
+/// answer is Warn — AMF/Quick Sync/NVENC via Media Foundation can
+/// only be proven on the Windows laptop itself.
+fn hw_encoder_checks(
+    hw: &[crate::mfenc::HwEncoderInfo],
+    encode: Option<Result<crate::mfenc::HwEncodeProbe, String>>,
+    is_windows: bool,
+) -> Vec<Check> {
+    let g = "Hardware";
+    let mut out = Vec::new();
+    if !is_windows {
+        out.push(check(
+            g,
+            "Hardware encoder real encode test (Media Foundation)",
+            Status::Warn,
+            "not Windows: cannot prove the AMD/Intel/NVIDIA hardware encoder here; run Self-Test on the Windows laptop. OpenH264 software is used on this platform.".into(),
+        ));
+        return out;
+    }
+    if hw.is_empty() {
+        out.push(check(
+            g,
+            "Hardware encoder (NVENC/QSV/AMF via Media Foundation)",
+            Status::Warn,
+            "none reported by Media Foundation; Auto will use the OpenH264 software encoder and Hardware-only mode will refuse to start. Check the GPU driver (AMD Adrenalin / Intel / NVIDIA) is installed.".into(),
+        ));
+        return out;
+    }
+    for info in hw {
+        out.push(check(
+            g,
+            "Hardware encoder (NVENC/QSV/AMF via Media Foundation)",
+            Status::Pass,
+            format!("{} ({})", info.name, info.vendor),
+        ));
+    }
+    match encode {
+        Some(Ok(p)) => {
+            // Opened and produced output. Warn (not Pass) when most
+            // frames never came out or throughput is under realtime
+            // 30 fps, so a struggling iGPU is visible, not hidden.
+            let healthy = p.frames_out * 2 >= p.frames_in && p.fps >= 30.0;
+            let mut detail = format!(
+                "{} ({}) encoded {}x{}: {}/{} frames out, {} bytes, {:.1} fps encode",
+                p.name, p.vendor, p.width, p.height, p.frames_out, p.frames_in, p.bytes_out,
+                p.fps
+            );
+            if !p.failed_attempts.is_empty() {
+                detail.push_str(&format!(
+                    "; earlier sizes failed: {}",
+                    p.failed_attempts.join("; ")
+                ));
+            }
+            out.push(check(
+                g,
+                "Hardware encoder real encode test (Media Foundation)",
+                if healthy { Status::Pass } else { Status::Warn },
+                detail,
+            ));
+        }
+        Some(Err(e)) => out.push(check(
+            g,
+            "Hardware encoder real encode test (Media Foundation)",
+            Status::Fail,
+            format!(
+                "encoder(s) reported but none could encode: {e}. Auto will fall back to OpenH264 software; Hardware-only will refuse to start."
+            ),
+        )),
+        None => out.push(check(
+            g,
+            "Hardware encoder real encode test (Media Foundation)",
+            Status::Warn,
+            "not attempted".into(),
+        )),
     }
     out
 }
@@ -668,6 +740,63 @@ mod tests {
         assert!(!clean.contains("abc123"));
         assert!(!clean.contains("xyz"));
         assert!(clean.contains("ok line"));
+    }
+
+    #[test]
+    fn hw_encoder_checks_are_honest() {
+        let amd = vec![crate::mfenc::HwEncoderInfo {
+            name: "AMDh264Encoder".into(),
+            vendor: "AMD (AMF)".into(),
+        }];
+        // Off Windows: Warn, never a fake Pass.
+        let checks = hw_encoder_checks(&[], None, false);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(checks[0].detail.contains("not Windows"), "{}", checks[0].detail);
+        // Windows, no MFT: Warn naming both mode consequences.
+        let checks = hw_encoder_checks(&[], None, true);
+        assert_eq!(checks[0].status, Status::Warn);
+        assert!(checks[0].detail.contains("Hardware-only"), "{}", checks[0].detail);
+        // Real encode success: exact name, size and fps reported.
+        let probe = crate::mfenc::HwEncodeProbe {
+            name: "AMDh264Encoder".into(),
+            vendor: "AMD (AMF)".into(),
+            width: 720,
+            height: 1280,
+            frames_in: 30,
+            frames_out: 30,
+            bytes_out: 123_456,
+            fps: 240.0,
+            failed_attempts: vec![],
+        };
+        let checks = hw_encoder_checks(&amd, Some(Ok(probe)), true);
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[1].status, Status::Pass);
+        assert!(checks[1].detail.contains("AMDh264Encoder (AMD (AMF)) encoded 720x1280"), "{}", checks[1].detail);
+        assert!(checks[1].detail.contains("240.0 fps"), "{}", checks[1].detail);
+        // Portrait failed, landscape worked: success but the failed
+        // size stays in the report.
+        let probe = crate::mfenc::HwEncodeProbe {
+            name: "AMDh264Encoder".into(),
+            vendor: "AMD (AMF)".into(),
+            width: 1280,
+            height: 720,
+            frames_in: 30,
+            frames_out: 29,
+            bytes_out: 99_000,
+            fps: 180.0,
+            failed_attempts: vec!["720x1280: SetOutputType(H.264) failed".into()],
+        };
+        let checks = hw_encoder_checks(&amd, Some(Ok(probe)), true);
+        assert!(checks[1].detail.contains("720x1280"), "{}", checks[1].detail);
+        // Reported but cannot encode: Fail with the exact reason.
+        let checks = hw_encoder_checks(
+            &amd,
+            Some(Err("720x1280 (AMDh264Encoder): encoder opened but produced no output".into())),
+            true,
+        );
+        assert_eq!(checks[1].status, Status::Fail);
+        assert!(checks[1].detail.contains("produced no output"), "{}", checks[1].detail);
     }
 
     #[test]

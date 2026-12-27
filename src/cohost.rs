@@ -167,8 +167,24 @@ pub fn contains_bad(text: &str, extra_banned: &str) -> bool {
 }
 
 /// Risky display names (profanity, links, phone-like, all symbols)
-/// are masked as "kak" before being spoken/shown.
+/// are masked as "kak" before being spoken/shown. An aggregated
+/// greeting list ("Rina, Budi") is cleaned per person: the whole
+/// list is longer than one name, so checking it as one name used
+/// to mask every group greeting as just "kak".
 pub fn safe_name(user: &str) -> String {
+    if user.contains(',') {
+        let parts: Vec<String> = user
+            .split(',')
+            .map(|part| safe_name_single(part))
+            .collect();
+        if parts.is_empty() {
+            return "kak".into();
+        }
+        return parts.join(", ");
+    }
+    safe_name_single(user)
+}
+fn safe_name_single(user: &str) -> String {
     let u = user.trim().trim_start_matches('@');
     let lower = u.to_ascii_lowercase();
     let digits = u.chars().filter(|c| c.is_ascii_digit()).count();
@@ -351,7 +367,14 @@ impl Brain {
             Priority::NewViewer => format!("{who} baru gabung"),
             Priority::Idle => return,
         };
-        self.seen_users.insert(ev.user.to_ascii_lowercase());
+        // Aggregated greetings name several viewers: mark each as
+        // seen, but never file the group under one viewer's thread.
+        for part in ev.user.split(',') {
+            let part = part.trim().to_ascii_lowercase();
+            if !part.is_empty() {
+                self.seen_users.insert(part);
+            }
+        }
         self.note_skeleton(skeleton(reply, &who, &ev.gift_name));
         let turn = (
             viewer.chars().take(80).collect::<String>(),
@@ -363,7 +386,7 @@ impl Brain {
         }
         // Per-viewer thread: max 4 turns each, max 64 viewers.
         let key = ev.user.trim().to_ascii_lowercase();
-        if !key.is_empty() {
+        if !key.is_empty() && !key.contains(',') {
             if !self.viewer_turns.contains_key(&key) {
                 self.viewer_order.push_back(key.clone());
                 while self.viewer_order.len() > 64 {
@@ -1022,10 +1045,87 @@ impl Brain {
 }
 
 /// Priority queue with dedupe + spam filter. Gift first.
+///
+/// Anti-pileup (1.0.40 audit): one utterance cycle (preread +
+/// Gemini + spoken reply) takes roughly 12-18 s and `pop` is
+/// gated on speech/Gemini finishing, so anything queued deep is
+/// stale by the time it would be spoken. The old queue kept the
+/// OLDEST comments/gifts at its caps and dropped the freshest
+/// arrivals, and nothing ever expired: in a flood (60 joins, 40
+/// likes, 20 comments, 5 questions, 10 gifts while speaking) it
+/// held 12 utterances, dropped the newest question and newest
+/// gift, and would greet the first four joiners minutes later.
+/// Now: comments are a sliding window of the freshest few
+/// (questions ahead of chatter), a viewer's newer comment
+/// supersedes their queued older one, repeat gifts from one
+/// viewer merge into one thanks, join/social greetings aggregate
+/// naming the LATEST arrivals, big gifts jump small queued
+/// gifts, and every kind expires at `pop` instead of being
+/// spoken stale. Manual test events and the opening greeting
+/// never expire and are never evicted by caps.
 pub struct Queue {
-    items: VecDeque<Event>,
+    items: VecDeque<Queued>,
     seen: std::collections::HashMap<u64, Instant>,
+    seen_pruned: Option<Instant>,
+    next_seq: u64,
     pub dropped: u64,
+    pub merged: u64,
+}
+struct Queued {
+    at: Instant,
+    seq: u64,
+    manual: bool,
+    ev: Event,
+}
+/// Spoken-freshness budget per kind, from queueing to `pop`.
+fn ttl(ev: &Event, manual: bool) -> Option<Duration> {
+    if manual || (ev.priority == Priority::Idle && ev.text == "__opening__") {
+        return None; // operator action / show opening: never stale
+    }
+    Some(match ev.priority {
+        // Paid thanks late beats never; cap bounds the wait anyway.
+        Priority::Gift => Duration::from_secs(240),
+        // A real question (Pak Guru included) is worth answering
+        // late; chatter ("halo bang") is not.
+        Priority::Comment if is_question(&ev.text) => Duration::from_secs(90),
+        Priority::Comment => Duration::from_secs(35),
+        Priority::Social | Priority::NewViewer => Duration::from_secs(45),
+        Priority::Idle => Duration::ZERO,
+    })
+}
+/// One question test for ordering, TTL and supersede alike (the
+/// old queue jumped "?" comments ahead but treated question-word
+/// comments as chatter once queued).
+fn is_question(text: &str) -> bool {
+    text.contains('?')
+        || has_any_word(
+            &text.to_ascii_lowercase(),
+            &["apa", "apakah", "kenapa", "mengapa", "gimana", "bagaimana",
+              "kapan", "siapa", "dimana", "berapa", "bisakah", "bolehkah"],
+        )
+        || has_phrase(&text.to_ascii_lowercase(), "di mana")
+}
+/// Pop order class; FIFO inside a class. Big gifts (>= 100 coins,
+/// the same threshold the Gemini prompt calls "nilainya besar")
+/// jump small queued gifts; questions jump chatter; follow >
+/// share > like thanks.
+fn rank(ev: &Event) -> u8 {
+    match ev.priority {
+        Priority::Gift if ev.gift_coins >= 100 => 0,
+        Priority::Gift => 1,
+        Priority::Comment if is_question(&ev.text) => 2,
+        Priority::Comment => 3,
+        Priority::Social => match ev.gift_name.as_str() {
+            "follow" => 4,
+            "share" => 5,
+            _ => 6,
+        },
+        Priority::NewViewer => 7,
+        Priority::Idle => 8,
+    }
+}
+fn user_key(user: &str) -> String {
+    user.trim().trim_start_matches('@').to_ascii_lowercase()
 }
 impl Default for Queue {
     fn default() -> Self {
@@ -1037,10 +1137,101 @@ impl Queue {
         Self {
             items: VecDeque::new(),
             seen: std::collections::HashMap::new(),
+            seen_pruned: None,
+            next_seq: 0,
             dropped: 0,
+            merged: 0,
         }
     }
+    fn stale(q: &Queued, now: Instant) -> bool {
+        ttl(&q.ev, q.manual)
+            .map(|t| now.duration_since(q.at) > t)
+            .unwrap_or(false)
+    }
+    fn prune_stale(&mut self, now: Instant) {
+        let before = self.items.len();
+        self.items.retain(|q| !Self::stale(q, now));
+        self.dropped += (before - self.items.len()) as u64;
+    }
+    fn insert_sorted(&mut self, item: Queued) {
+        let r = rank(&item.ev);
+        // FIFO inside a class, except manual test events go ahead
+        // of queued non-manual events of their class (but stay in
+        // click order among themselves).
+        let pos = self
+            .items
+            .iter()
+            .position(|q| {
+                rank(&q.ev) > r || (item.manual && rank(&q.ev) == r && !q.manual)
+            })
+            .unwrap_or(self.items.len());
+        self.items.insert(pos, item);
+    }
+    /// Enforce per-kind caps over non-manual items. Returns false
+    /// when the just-inserted event itself was the cap victim.
+    fn enforce_caps(&mut self, inserted_seq: u64) -> bool {
+        let mut accepted = true;
+        // (kind, cap, victim picker) — victim rules differ by kind:
+        // comments evict the stalest chatter first (sliding window
+        // of the freshest), gifts evict the smallest value (ties:
+        // newest, so equal gifts stay first-come), social evicts
+        // the lowest-value thanks kind.
+        for (kind, cap) in [
+            (Priority::Comment, 3usize),
+            (Priority::Gift, 5),
+            (Priority::Social, 2),
+            (Priority::NewViewer, 1),
+            (Priority::Idle, 1),
+        ] {
+            loop {
+                let count = self
+                    .items
+                    .iter()
+                    .filter(|q| !q.manual && q.ev.priority == kind)
+                    .count();
+                if count <= cap {
+                    break;
+                }
+                let victim = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| !q.manual && q.ev.priority == kind)
+                    .min_by_key(|(_, q)| match kind {
+                        // Stalest chatter, then stalest question.
+                        Priority::Comment => {
+                            (is_question(&q.ev.text) as u8, q.seq, 0u64)
+                        }
+                        // Smallest gift; equal value: newest goes.
+                        Priority::Gift => {
+                            (0u8, q.ev.gift_coins, u64::MAX - q.seq)
+                        }
+                        // Lowest-value social kind; then newest.
+                        Priority::Social => {
+                            (u8::MAX - rank(&q.ev), q.seq, 0u64)
+                        }
+                        // The opening greeting is evicted last.
+                        Priority::Idle => {
+                            ((q.ev.text == "__opening__") as u8, q.seq, 0u64)
+                        }
+                        _ => (0u8, q.seq, 0u64),
+                    })
+                    .map(|(i, q)| (i, q.seq));
+                let Some((idx, seq)) = victim else { break };
+                self.items.remove(idx);
+                self.dropped += 1;
+                if seq == inserted_seq {
+                    accepted = false;
+                }
+            }
+        }
+        accepted
+    }
     pub fn push(&mut self, ev: Event, banned: &str) -> bool {
+        self.push_at(ev, banned, Instant::now())
+    }
+    fn push_at(&mut self, mut ev: Event, banned: &str, now: Instant) -> bool {
+        self.prune_stale(now);
         if ev.priority == Priority::Comment {
             let t = ev.text.trim();
             if t.is_empty()
@@ -1054,95 +1245,119 @@ impl Queue {
         }
         // Dedupe across the two event paths (websocket + DOM reader,
         // Ximena 00:39: everything arrived twice). Same kind + user +
-        // text/gift inside 20 s = same event, answer once. Gift is
-        // included (combo count changes make legit repeats distinct).
+        // text/gift = same event, answer once. The DOM copy lags
+        // the websocket by one ~3 s poll, so gifts only dedupe for
+        // 6 s: a legit repeat gift after that merges into the
+        // queued thanks below instead of vanishing for 20 s.
+        // User/text are normalised ("@Rina" vs "rina", spacing) so
+        // the two paths still match each other.
+        let opening = ev.priority == Priority::Idle && ev.text == "__opening__";
         let key = seed_of(&format!(
             "{:?}|{}|{}|{}|{}",
             ev.priority,
-            ev.user.to_ascii_lowercase(),
-            ev.text.trim().to_ascii_lowercase(),
-            ev.gift_name.to_ascii_lowercase(),
+            user_key(&ev.user),
+            ev.text.trim().to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" "),
+            ev.gift_name.trim().to_ascii_lowercase(),
             ev.gift_coins
         ));
-        let now = Instant::now();
-        if let Some(at) = self.seen.get(&key) {
-            if now.duration_since(*at) < Duration::from_secs(20) {
-                self.dropped += 1;
-                return false;
+        let window = if ev.priority == Priority::Gift {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(20)
+        };
+        if !opening {
+            if let Some(at) = self.seen.get(&key) {
+                if now.duration_since(*at) < window {
+                    self.dropped += 1;
+                    return false;
+                }
+            }
+            self.seen.insert(key, now);
+            // Bound the dedupe map without an O(n) scan per push
+            // during a flood: prune at most every 5 s.
+            if self.seen.len() > 1024
+                && self.seen_pruned.map(|t| now.duration_since(t) >= Duration::from_secs(5)).unwrap_or(true)
+            {
+                self.seen_pruned = Some(now);
+                self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(20));
             }
         }
-        // Burst aggregation (1.0.33): join/like/share/follow floods
-        // merge into ONE queued greeting naming a few people,
-        // never one utterance per person.
+        // Burst aggregation: join/like/share/follow floods merge
+        // into ONE queued greeting naming the LATEST few people
+        // (the old list kept the first four names and greeted
+        // them however late), refreshed so it stays fresh for the
+        // people actually named.
         if matches!(ev.priority, Priority::Social | Priority::NewViewer) {
-            if let Some(existing) = self.items.iter_mut().find(|e| {
-                e.priority == ev.priority && e.gift_name == ev.gift_name
+            ev.user = safe_name(&ev.user);
+            if let Some(existing) = self.items.iter_mut().find(|q| {
+                !q.manual && q.ev.priority == ev.priority && q.ev.gift_name == ev.gift_name
             }) {
-                let name = safe_name(&ev.user);
-                if !existing.user.contains(&name) && existing.user.matches(',').count() < 3 {
-                    existing.user = format!("{}, {}", existing.user, name);
+                let mut names: Vec<String> =
+                    existing.ev.user.split(", ").map(|n| n.to_string()).collect();
+                if !names.iter().any(|n| n == &ev.user) {
+                    names.push(ev.user.clone());
                 }
-                self.seen.insert(key, now);
+                while names.len() > 4 {
+                    names.remove(0);
+                }
+                existing.ev.user = names.join(", ");
+                if !ev.avatar_url.is_empty() {
+                    existing.ev.avatar_url = ev.avatar_url.clone();
+                }
+                existing.at = now;
+                self.merged += 1;
                 return true;
             }
         }
-        self.seen.insert(key, now);
-        if self.seen.len() > 4000 {
-            self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(20));
-        }
-        // Insert keeping priority order (gift front). Comments are
-        // LIFO (newest first, 1.0.32 latency): a fresh comment must
-        // not wait behind a long stale queue; older comments beyond
-        // the newest five are dropped instead of answered late.
-        let is_question = ev.priority == Priority::Comment
-            && (ev.text.contains('?')
-                || has_any_word(&ev.text.to_ascii_lowercase(), &["apa", "kenapa", "gimana", "bagaimana", "kapan", "siapa", "dimana", "berapa"]));
-        let pos = self
-            .items
-            .iter()
-            .position(|e| {
-                e.priority < ev.priority
-                    || (is_question && e.priority == Priority::Comment && !e.text.contains('?'))
-            })
-            .unwrap_or(self.items.len());
-        self.items.insert(pos, ev);
-        let mut comments = 0;
-        self.items.retain(|e| {
-            if e.priority == Priority::Comment {
-                comments += 1;
-                comments <= 4
-            } else {
-                true
-            }
-        });
-        // Hard caps per kind: queue never piles up for minutes;
-        // lowest priority is dropped first when full.
-        let cap = |p: Priority| match p {
-            Priority::Gift => 6,
-            Priority::Comment => 4,
-            Priority::Social => 2,
-            Priority::NewViewer => 1,
-            Priority::Idle => 1,
-        };
-        for p in [Priority::Idle, Priority::NewViewer, Priority::Social, Priority::Comment, Priority::Gift] {
-            let mut n = 0;
-            self.items.retain(|e| {
-                if e.priority == p {
-                    n += 1;
-                    n <= cap(p)
-                } else {
-                    true
+        // Repeat gift from the same viewer while the first is
+        // still queued: one thanks for the total, re-ranked if
+        // the total crosses the big-gift threshold, instead of
+        // one utterance per tap.
+        if ev.priority == Priority::Gift {
+            if let Some(idx) = self.items.iter().position(|q| {
+                !q.manual
+                    && q.ev.priority == Priority::Gift
+                    && user_key(&q.ev.user) == user_key(&ev.user)
+                    && q.ev.gift_name.trim().eq_ignore_ascii_case(ev.gift_name.trim())
+            }) {
+                let mut q = self.items.remove(idx).unwrap();
+                q.ev.gift_coins = q.ev.gift_coins.saturating_add(ev.gift_coins);
+                if !ev.text.trim().is_empty() {
+                    q.ev.text = ev.text.clone();
                 }
+                if !ev.avatar_url.is_empty() {
+                    q.ev.avatar_url = ev.avatar_url.clone();
+                }
+                q.at = now;
+                self.insert_sorted(q);
+                self.merged += 1;
+                return true;
+            }
+        }
+        // A viewer's newer comment supersedes their queued older
+        // one (correction/follow-up), so Adi AI answers them once,
+        // fresh. A queued question survives later chatter from the
+        // same viewer; only a newer question replaces it.
+        if ev.priority == Priority::Comment {
+            let new_q = is_question(&ev.text);
+            let before = self.items.len();
+            self.items.retain(|q| {
+                q.manual
+                    || q.ev.priority != Priority::Comment
+                    || user_key(&q.ev.user) != user_key(&ev.user)
+                    || (is_question(&q.ev.text) && !new_q)
             });
+            self.dropped += (before - self.items.len()) as u64;
         }
-        while self.items.len() > 12 {
-            self.items.pop_back();
-            self.dropped += 1;
-        }
-        true
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.insert_sorted(Queued { at: now, seq, manual: false, ev });
+        self.enforce_caps(seq)
     }
     /// Manual test comments always get through (repeat clicks too);
     /// only empty/profanity are refused, with the exact reason.
+    /// They never expire, never supersede/merge, and caps never
+    /// evict them: the operator asked for exactly this utterance.
     pub fn push_manual(&mut self, ev: Event, banned: &str) -> Result<(), &'static str> {
         let t = ev.text.trim();
         if t.is_empty() {
@@ -1151,34 +1366,45 @@ impl Queue {
         if contains_bad(t, banned) {
             return Err("profanity");
         }
-        let key = seed_of(&format!(
-            "{:?}|{}|{}|{}|{}",
-            ev.priority,
-            ev.user.to_ascii_lowercase(),
-            ev.text.trim().to_ascii_lowercase(),
-            ev.gift_name.to_ascii_lowercase(),
-            ev.gift_coins
-        ));
-        self.seen.remove(&key);
-        let pos = self
-            .items
-            .iter()
-            .position(|e| e.priority < ev.priority)
-            .unwrap_or(self.items.len());
-        self.items.insert(pos, ev);
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.insert_sorted(Queued { at: Instant::now(), seq, manual: true, ev });
         Ok(())
     }
     pub fn pop(&mut self) -> Option<Event> {
-        self.items.pop_front()
+        self.pop_at(Instant::now())
+    }
+    fn pop_at(&mut self, now: Instant) -> Option<Event> {
+        // Stale events are dropped here, never spoken late; the
+        // next fresh event is returned in the same call so a
+        // stale head cannot waste a speech slot.
+        self.prune_stale(now);
+        self.items.pop_front().map(|q| q.ev)
     }
     pub fn peek_priority(&self) -> Option<Priority> {
-        self.items.front().map(|e| e.priority)
+        self.peek_at(Instant::now())
+    }
+    fn peek_at(&self, now: Instant) -> Option<Priority> {
+        self.items
+            .iter()
+            .find(|q| !Self::stale(q, now))
+            .map(|q| q.ev.priority)
     }
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.len_at(Instant::now())
+    }
+    fn len_at(&self, now: Instant) -> usize {
+        self.items.iter().filter(|q| !Self::stale(q, now)).count()
     }
     pub fn clear(&mut self) {
+        // New session: dedupe memory goes too, or toggling Adi AI
+        // off/on inside 20 s would swallow the opening greeting
+        // and fresh comments identical to the last session's.
         self.items.clear();
+        self.seen.clear();
+        self.seen_pruned = None;
+        self.dropped = 0;
+        self.merged = 0;
     }
 }
 
@@ -2020,6 +2246,182 @@ mod tests {
         assert!(q.push(ev("b", "", Priority::Gift), ""));
         assert_eq!(q.pop().unwrap().priority, Priority::Gift);
         assert!(!q.push(ev("c", "anjing", Priority::Comment), ""));
+    }
+    #[test]
+    fn queue_flood_keeps_freshest_and_bounds_pileup() {
+        // Flood while one utterance is speaking. 1.0.39 kept 12
+        // queued utterances: oldest gifts g0-g5 and questions
+        // q0-q3, dropped the newest question q4 and gift g9, and
+        // the join greeting named user0-user3 however late it
+        // finally spoke. Now the queue is a fresh sliding window.
+        let mut q = Queue::new();
+        for i in 0..60 {
+            q.push(Event::new(&format!("user{i}"), "", Priority::NewViewer), "");
+        }
+        for i in 0..40 {
+            let mut e = Event::new(&format!("liker{i}"), "", Priority::Social);
+            e.gift_name = "like".into();
+            q.push(e, "");
+        }
+        for i in 0..20 {
+            q.push(ev(&format!("c{i}"), &format!("komentar nomor {i} halo"), Priority::Comment), "");
+        }
+        for i in 0..5 {
+            q.push(ev(&format!("q{i}"), &format!("pertanyaan nomor {i}?"), Priority::Comment), "");
+        }
+        for i in 0..10 {
+            let mut e = Event::new(&format!("g{i}"), "", Priority::Gift);
+            e.gift_name = "Rose".into();
+            e.gift_coins = i + 1;
+            q.push(e, "");
+        }
+        // 5 gifts + 3 questions + 1 like-thanks + 1 join greeting.
+        assert_eq!(q.len(), 10);
+        assert_eq!(q.merged, 59 + 39, "joins/likes aggregate, not queue");
+        assert_eq!(q.dropped, 22 + 5, "stale comments + smallest gifts evicted");
+        let order: Vec<String> = std::iter::from_fn(|| q.pop())
+            .map(|e| format!("{}:{}", e.user, e.gift_coins))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "g5:6", "g6:7", "g7:8", "g8:9", "g9:10", // biggest gifts kept
+                "q2:0", "q3:0", "q4:0",                   // freshest questions
+                "liker36, liker37, liker38, liker39:0",    // latest likers named
+                "user56, user57, user58, user59:0",        // latest joiners named
+            ]
+        );
+    }
+    #[test]
+    fn queue_stale_events_expire_instead_of_speaking_late() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        // Chatter expires at 35 s, greeting at 45 s, question and
+        // gift survive; pop skips the stale head in the same call.
+        let mut q = Queue::new();
+        q.push_at(ev("joiner", "", Priority::NewViewer), "", t0);
+        q.push_at(ev("Rina", "halo bang", Priority::Comment), "", t0);
+        q.push_at(ev("Budi", "kenapa langit biru", Priority::Comment), "", t0);
+        let mut g = ev("Sari", "", Priority::Gift);
+        g.gift_name = "Rose".into();
+        q.push_at(g, "", t0);
+        assert_eq!(q.len_at(at(36)), 3, "chatter already stale");
+        assert_eq!(q.peek_at(at(36)), Some(Priority::Gift));
+        assert_eq!(q.pop_at(at(36)).unwrap().user, "Sari");
+        // Question-word comment without "?" is a question: still
+        // fresh at 60 s, gone after 90 s.
+        assert_eq!(q.pop_at(at(60)).unwrap().user, "Budi");
+        assert!(q.pop_at(at(46)).is_none(), "join greeting expired at 45 s");
+        assert_eq!(q.dropped, 2);
+        let mut q = Queue::new();
+        q.push_at(ev("Budi", "pecahan itu apa?", Priority::Comment), "", t0);
+        assert!(q.pop_at(at(91)).is_none(), "question expires after 90 s");
+        // Gift thanks survive longest, but not forever.
+        let mut q = Queue::new();
+        let mut g = ev("Sari", "", Priority::Gift);
+        g.gift_name = "Rose".into();
+        q.push_at(g, "", t0);
+        assert!(q.pop_at(at(239)).is_some());
+        // Manual test + opening never expire.
+        let mut q = Queue::new();
+        q.push_manual(ev("Rina", "halo bang", Priority::Comment), "").unwrap();
+        q.push_at(ev("", "__opening__", Priority::Idle), "", t0);
+        assert_eq!(q.pop_at(at(3600)).unwrap().user, "Rina");
+        assert_eq!(q.pop_at(at(3600)).unwrap().text, "__opening__");
+    }
+    #[test]
+    fn queue_gift_priority_merge_and_big_gift_jump() {
+        let t0 = Instant::now();
+        // Gift never waits behind queued comments.
+        let mut q = Queue::new();
+        q.push(ev("a", "halo semua", Priority::Comment), "");
+        q.push(ev("b", "pertanyaan penting?", Priority::Comment), "");
+        let mut g = ev("c", "", Priority::Gift);
+        g.gift_name = "Rose".into();
+        q.push(g, "");
+        assert_eq!(q.pop().unwrap().user, "c");
+        // Big gift jumps five small queued gifts and evicts the
+        // smallest instead of being dropped at the cap.
+        let mut q = Queue::new();
+        for i in 1..=5u64 {
+            let mut g = ev(&format!("g{i}"), "", Priority::Gift);
+            g.gift_name = "Rose".into();
+            g.gift_coins = i;
+            assert!(q.push(g, ""));
+        }
+        let mut big = ev("sultan", "", Priority::Gift);
+        big.gift_name = "Galaxy".into();
+        big.gift_coins = 1000;
+        assert!(q.push(big, ""));
+        assert_eq!(q.len(), 5);
+        assert_eq!(q.pop().unwrap().user, "sultan");
+        let rest: Vec<u64> = std::iter::from_fn(|| q.pop()).map(|e| e.gift_coins).collect();
+        assert_eq!(rest, vec![2, 3, 4, 5], "smallest gift evicted, FIFO kept");
+        // Equal small gift at a full cap is dropped, first-come kept.
+        let mut q = Queue::new();
+        for i in 0..5 {
+            let mut g = ev(&format!("g{i}"), "", Priority::Gift);
+            g.gift_name = "Rose".into();
+            g.gift_coins = 1;
+            assert!(q.push(g, ""));
+        }
+        let mut late = ev("late", "", Priority::Gift);
+        late.gift_name = "Rose".into();
+        late.gift_coins = 1;
+        assert!(!q.push(late, ""), "cap victim reports not-accepted");
+        // Repeat gift from one viewer: websocket/DOM copy inside
+        // 6 s dedupes; a legit repeat after that merges into one
+        // thanks for the total instead of a second utterance.
+        let rose = |coins| {
+            let mut g = ev("Rina", "sent Rose", Priority::Gift);
+            g.gift_name = "Rose".into();
+            g.gift_coins = coins;
+            g
+        };
+        let mut q = Queue::new();
+        assert!(q.push_at(rose(1), "", t0));
+        assert!(!q.push_at(rose(1), "", t0 + Duration::from_secs(2)), "DOM copy");
+        assert!(q.push_at(rose(1), "", t0 + Duration::from_secs(7)), "legit repeat");
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.merged, 1);
+        assert_eq!(q.pop().unwrap().gift_coins, 2);
+    }
+    #[test]
+    fn queue_same_viewer_supersede_keeps_question() {
+        // Correction/follow-up replaces the queued older comment:
+        // answered once, with the fresh text.
+        let mut q = Queue::new();
+        q.push(ev("Rina", "halo kak", Priority::Comment), "");
+        q.push(ev("Rina", "pecahan itu apa?", Priority::Comment), "");
+        q.push(ev("Budi", "halo juga", Priority::Comment), "");
+        assert_eq!(q.len(), 2, "Rina once + Budi, no pileup per viewer");
+        assert_eq!(q.pop().unwrap().text, "pecahan itu apa?");
+        // Later chatter from the same viewer does not kill their
+        // queued question (Pak Guru Q&A stays answerable).
+        let mut q = Queue::new();
+        q.push(ev("Rina", "pecahan itu apa?", Priority::Comment), "");
+        q.push(ev("Rina", "halo kak", Priority::Comment), "");
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop().unwrap().text, "pecahan itu apa?");
+        // Dedupe matches across paths despite @/case/spacing.
+        let mut q = Queue::new();
+        assert!(q.push(ev("@Rina", "halo  bang", Priority::Comment), ""));
+        assert!(!q.push(ev("rina", "halo bang", Priority::Comment), ""));
+        // Clear starts a new session: opening + same comment again.
+        q.clear();
+        assert!(q.push(ev("", "__opening__", Priority::Idle), ""));
+        assert!(q.push(ev("rina", "halo bang", Priority::Comment), ""));
+    }
+    #[test]
+    fn aggregated_greeting_names_people_and_stays_out_of_threads() {
+        assert_eq!(safe_name("Rina, Budi"), "Rina, Budi");
+        assert_eq!(safe_name("anjing123, Budi"), "kak, Budi");
+        let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
+        b.remember(&ev("Rina, Budi", "", Priority::NewViewer), "Halo Rina, Budi!");
+        assert!(b.is_returning("Rina") && b.is_returning("Budi"));
+        // Group greeting must not become Rina's discussion thread.
+        let p = b.gemini_prompt(&ev("Rina", "halo kak", Priority::Comment));
+        assert!(!p.contains("Pembahasan sebelumnya"), "{p}");
     }
     #[test]
     fn manual_test_sentences_answered_on_topic_not_lag() {

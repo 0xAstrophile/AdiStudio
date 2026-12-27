@@ -64,6 +64,11 @@ pub struct EngineStats {
     pub output_height: u32,
     pub output_fps: u32,
     pub encoder_name: String,
+    /// 1.0.40: why the active encoder is a software fallback (exact
+    /// Media Foundation failure), `None` when hardware is encoding
+    /// or software was chosen deliberately. Shown in the status bar
+    /// hover / Settings so "software fallback" is never a mystery.
+    pub encoder_fallback_reason: Option<String>,
     pub replay_buffered_secs: f32,
     /// Non-fatal warning the UI should surface (e.g. as a notice):
     /// output is running, but not exactly as configured. Set when a
@@ -219,6 +224,7 @@ struct Output {
     track_encoders: Vec<crate::encode::AacTrackEncoder>,
     hw_encoder: Option<crate::mfenc::MfH264Encoder>,
     encoder_name: String,
+    encoder_fallback_reason: Option<String>,
     encoder_pref: EncoderPref,
     /// One-time note for the event log (Auto software fallback).
     encoder_note: Option<String>,
@@ -272,8 +278,8 @@ impl Output {
             profile.audio_bitrate_kbps,
         )?;
         let encoder_pref = EncoderPref::parse(&profile.encoder_pref);
-        let (hw_encoder, encoder_name, encoder_note) = match encoder_pref {
-            EncoderPref::Software => (None, "OpenH264 (software)".into(), None),
+        let (hw_encoder, encoder_name, encoder_note, encoder_fallback_reason) = match encoder_pref {
+            EncoderPref::Software => (None, "OpenH264 (software)".into(), None, None),
             EncoderPref::Auto | EncoderPref::Hardware => {
                 match crate::mfenc::MfH264Encoder::new(
                     width,
@@ -283,8 +289,15 @@ impl Output {
                     None,
                 ) {
                     Ok(hw) => {
-                        let name = format!("{} (Media Foundation hardware)", hw.name());
-                        (Some(hw), name, None)
+                        // Exact MFT name + vendor, e.g.
+                        // "AMDh264Encoder (AMD (AMF), Media Foundation
+                        // hardware)" on a Ryzen/Vega laptop.
+                        let name = format!(
+                            "{} ({}, Media Foundation hardware)",
+                            hw.name(),
+                            crate::mfenc::vendor_from_name(hw.name())
+                        );
+                        (Some(hw), name, None, None)
                     }
                     Err(e) if encoder_pref == EncoderPref::Hardware => {
                         // Hardware means hardware: fail honestly
@@ -305,6 +318,7 @@ impl Output {
                         Some(format!(
                             "Auto encoder: no Media Foundation hardware encoder available ({e}); using OpenH264 software."
                         )),
+                        Some(e),
                     ),
                 }
             }
@@ -326,6 +340,7 @@ impl Output {
             track_encoders: Vec::new(),
             hw_encoder,
             encoder_name,
+            encoder_fallback_reason,
             encoder_pref,
             encoder_note,
             multitrack_active: false,
@@ -1189,8 +1204,12 @@ fn run_engine(
                             log_event(&stats, msg);
                             Ok(Vec::new())
                         } else {
-                            // Auto: fall back to software, visibly.
+                            // Auto: fall back to software, visibly,
+                            // with the exact failure kept for the UI.
                             out.encoder_name = "OpenH264 (software fallback)".into();
+                            out.encoder_fallback_reason = Some(format!(
+                                "hardware encoder failed mid-output: {e}"
+                            ));
                             stats.lock().unwrap().last_error = Some(format!(
                                 "Hardware encoder failed ({e}); using software"
                             ));
@@ -1426,6 +1445,12 @@ fn run_engine(
                 st.dual_recording = false;
                 st.warning = None;
             }
+            if outputs.is_empty() {
+                // No output left: do not keep showing the dead
+                // hardware encoder as if it were still active.
+                st.encoder_name.clear();
+                st.encoder_fallback_reason = None;
+            }
             drop(st);
             if outputs.is_empty() {
                 continue;
@@ -1437,6 +1462,7 @@ fn run_engine(
             st.output_height = outputs[0].height;
             st.output_fps = outputs[0].fps;
             st.encoder_name = outputs[0].encoder_name.clone();
+            st.encoder_fallback_reason = outputs[0].encoder_fallback_reason.clone();
             st.replay_buffered_secs = outputs[0].replay.buffered_secs();
             if st.recording {
                 st.record_secs = outputs[0].started.elapsed().as_secs();
@@ -1498,6 +1524,8 @@ fn finish_outputs(outputs: &mut Vec<Output>, stats: &SharedStats) {
     }
     outputs.clear();
     let mut st = stats.lock().unwrap();
+    st.encoder_name.clear();
+    st.encoder_fallback_reason = None;
     st.streaming = false;
     st.dual_streaming = false;
     st.dual_recording = false;
@@ -1710,6 +1738,11 @@ mod tests {
         assert!(out.hw_encoder.is_none());
         assert_eq!(out.encoder_name, "OpenH264 (software fallback)");
         assert!(out.encoder_note.is_some());
+        let reason = out
+            .encoder_fallback_reason
+            .clone()
+            .expect("Auto fallback must keep the exact MF failure reason");
+        assert!(!reason.is_empty(), "{reason}");
         drop(out);
 
         profile.encoder_pref = "software".into();
@@ -1717,6 +1750,7 @@ mod tests {
         assert!(out.hw_encoder.is_none());
         assert_eq!(out.encoder_name, "OpenH264 (software)");
         assert!(out.encoder_note.is_none());
+        assert!(out.encoder_fallback_reason.is_none());
     }
 }
 

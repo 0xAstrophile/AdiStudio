@@ -3436,6 +3436,53 @@ impl eframe::App for AdiStudio {
                                 "AdiStudio mengukur CPU jenuh dan membuang frame video bertahap supaya audio tetap lancar dan lag tidak menumpuk. Pulih sendiri saat CPU longgar. Menutup aplikasi berat (tab browser) membantu pulih lebih cepat.",
                             ));
                         }
+                        if (stats.streaming || stats.recording)
+                            && !stats.encoder_name.is_empty()
+                        {
+                            // 1.0.40: the encoder actually encoding,
+                            // exact MFT name from the engine (never
+                            // the Settings probe guess). Amber +
+                            // hover reason when it is a fallback.
+                            let is_hw =
+                                stats.encoder_name.contains("Media Foundation hardware");
+                            let color = if is_hw {
+                                GREEN
+                            } else if stats.encoder_fallback_reason.is_some() {
+                                AMBER
+                            } else {
+                                DIM
+                            };
+                            let hover = match &stats.encoder_fallback_reason {
+                                Some(reason) => format!(
+                                    "{}: {reason}",
+                                    self.tr2(
+                                        "Software fallback because the hardware encoder could not be used",
+                                        "Cadangan software karena encoder hardware tidak bisa dipakai",
+                                    )
+                                ),
+                                None if is_hw => self
+                                    .tr2(
+                                        "Hardware encoder is encoding (GPU), CPU stays free for the stage.",
+                                        "Encoder hardware yang encode (GPU), CPU bebas untuk stage.",
+                                    )
+                                    .to_string(),
+                                None => self
+                                    .tr2(
+                                        "Software encoder chosen in Settings > Output.",
+                                        "Encoder software dipilih di Pengaturan > Output.",
+                                    )
+                                    .to_string(),
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Encoder: {}",
+                                    stats.encoder_name
+                                ))
+                                .color(color)
+                                .size(11.5),
+                            )
+                            .on_hover_text(hover);
+                        }
                         if stats.streaming {
                             ui.label(
                                 egui::RichText::new(format!(
@@ -5100,6 +5147,14 @@ impl AdiStudio {
                             (
                                 "Stream bitrate",
                                 format!("{} kbps", stats.stream_bitrate_kbps),
+                            ),
+                            (
+                                "Encoder",
+                                if stats.encoder_name.is_empty() {
+                                    "-".into()
+                                } else {
+                                    stats.encoder_name.clone()
+                                },
                             ),
                             ("Encoded frames", stats.encoded_frames.to_string()),
                             ("Dropped frames", stats.dropped_frames.to_string()),
@@ -8992,21 +9047,83 @@ impl AdiStudio {
                         });
                         hint_text(ui, self.tr2("Auto: hardware encoder if present, else software silently. Hardware only: fails honestly if none. Applies next output start.", "Auto: encoder hardware bila ada, kalau tidak software diam-diam. Hardware saja: gagal jujur kalau tidak ada. Berlaku saat output berikutnya dimulai."));
                         {
+                            // 1.0.40: cached probe (no COM/MF
+                            // enumeration per repaint); Refresh is
+                            // the explicit re-check after a driver
+                            // install. The label states what the
+                            // chosen mode will really do.
                             let hw = mfenc::probe_hardware_encoders();
-                            let chosen = mfenc::choose_encoder(
-                                self.profile.encoder_pref != "software",
-                                &hw,
-                            );
+                            let (chosen, chosen_color) =
+                                match mfenc::choose_encoder(&self.profile.encoder_pref, &hw) {
+                                    mfenc::EncoderChoice::Hardware(info) => (
+                                        format!(
+                                            "{} ({}) - {}",
+                                            info.name,
+                                            info.vendor,
+                                            self.tr2(
+                                                "hardware will be used",
+                                                "hardware akan dipakai"
+                                            )
+                                        ),
+                                        GREEN,
+                                    ),
+                                    mfenc::EncoderChoice::Software => (
+                                        self.tr2(
+                                            "OpenH264 software (hardware not used)",
+                                            "Software OpenH264 (hardware tidak dipakai)",
+                                        )
+                                        .to_string(),
+                                        DIM,
+                                    ),
+                                    mfenc::EncoderChoice::AutoSoftwareFallback => (
+                                        self.tr2(
+                                            "OpenH264 software fallback (no hardware encoder found)",
+                                            "Cadangan software OpenH264 (encoder hardware tidak ditemukan)",
+                                        )
+                                        .to_string(),
+                                        AMBER,
+                                    ),
+                                    mfenc::EncoderChoice::HardwareUnavailable => (
+                                        self.tr2(
+                                            "NONE - Hardware only will refuse to start (no hardware encoder found). Choose Auto or Software.",
+                                            "TIDAK ADA - mode Hardware saja akan menolak mulai (encoder hardware tidak ditemukan). Pilih Auto atau Software.",
+                                        )
+                                        .to_string(),
+                                        AMBER,
+                                    ),
+                                };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {} {}",
+                                        self.tr2("GPU encoder probe", "Cek encoder GPU"),
+                                        hw.len(),
+                                        self.tr2(
+                                            "hardware encoder(s) found",
+                                            "encoder hardware ditemukan"
+                                        ),
+                                    ))
+                                    .size(11.0)
+                                    .color(DIM),
+                                );
+                                if ui
+                                    .small_button(self.tr2("Refresh", "Periksa ulang"))
+                                    .on_hover_text(self.tr2(
+                                        "Re-check hardware encoders now (e.g. after installing a GPU driver).",
+                                        "Periksa ulang encoder hardware sekarang (mis. setelah pasang driver GPU).",
+                                    ))
+                                    .clicked()
+                                {
+                                    mfenc::probe_hardware_encoders_fresh();
+                                }
+                            });
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}: {} {}; {}: {chosen}",
-                                    self.tr2("GPU encoder probe", "Cek encoder GPU"),
-                                    hw.len(),
-                                    self.tr2("hardware encoder(s) found", "encoder hardware ditemukan"),
-                                    self.tr2("selected", "terpilih")
+                                    "{}: {chosen}",
+                                    self.tr2("Will use", "Akan memakai")
                                 ))
                                 .size(11.0)
-                                .color(DIM),
+                                .color(chosen_color),
                             );
                             for info in &hw {
                                 ui.label(
@@ -9017,6 +9134,32 @@ impl AdiStudio {
                                     .size(11.0)
                                     .color(DIM),
                                 );
+                            }
+                            if (stats.streaming || stats.recording)
+                                && !stats.encoder_name.is_empty()
+                            {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {}",
+                                        self.tr2("Encoding now", "Sedang encode"),
+                                        stats.encoder_name
+                                    ))
+                                    .size(11.0)
+                                    .color(GREEN),
+                                );
+                                if let Some(reason) = &stats.encoder_fallback_reason {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}: {reason}",
+                                            self.tr2(
+                                                "Fallback reason",
+                                                "Alasan cadangan software"
+                                            )
+                                        ))
+                                        .size(11.0)
+                                        .color(AMBER),
+                                    );
+                                }
                             }
                         }
                         ui.add_space(6.0);

@@ -3,6 +3,36 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.40
+- Hardware encoder (AMD Vega / AMF, Quick Sync, NVENC) honesty +
+  performance: Settings no longer enumerates Media Foundation
+  encoders on every repaint (probe is cached; Refresh button and
+  Self-Test re-check explicitly, a real output start refreshes it
+  too). Status bar, Settings > Output and the Live Feed panel now
+  show the encoder actually encoding with its exact MFT name
+  (e.g. "AMDh264Encoder (AMD (AMF), Media Foundation hardware)"),
+  amber with the exact failure reason when Auto fell back to
+  OpenH264 software. Settings label now states what each mode will
+  really do: Hardware-only with no hardware encoder says it will
+  refuse to start instead of implying software was selected.
+  Self-Test really opens the hardware encoder and encodes 30
+  synthetic NV12 frames (720x1280 portrait first, then 1280x720 /
+  640x480), reporting exact name, frames out and encode fps, or
+  the exact failure; failed sizes stay in the report. AMD MFT
+  names (AMDh264Encoder, AMD H.264 Encoder MFT, Radeon/Vega) are
+  detected as AMD (AMF).
+- Speech queue anti-pileup: the queue kept the oldest events at
+  its caps and dropped the freshest question/gift, and nothing
+  expired, so greetings could be spoken minutes stale. Now
+  comments are a sliding window of the freshest few (questions
+  ahead of chatter), a viewer's newer comment supersedes their
+  queued older one, repeat gifts from one viewer merge into one
+  thanks, join/social greetings name the latest arrivals, big
+  gifts (>=100 coins) jump small queued gifts, and every kind
+  expires instead of being spoken stale (chatter 35 s, questions
+  90 s, social/join 45 s, gifts 240 s; manual test events and
+  the opening greeting never expire). Flood simulation in tests.
+
 ## 1.0.39
 - Performance round 3 + improv (Acer Aspire 3 Ryzen 3 target):
   adaptive CPU governor measures whole-tick load live and sheds
