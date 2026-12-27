@@ -729,9 +729,49 @@ fn put_px(dst: &mut Frame, x: i32, y: i32, c: [u8; 4]) {
 }
 
 fn fill_rect_px(dst: &mut Frame, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
-    for y in y0.max(0)..y1.min(dst.height as i32) {
-        for x in x0.max(0)..x1.min(dst.width as i32) {
-            put_px(dst, x, y, c);
+    // 1.0.41: row-slice fill instead of per-pixel put_px (clip +
+    // bounds + branch per pixel). Pixel-identical to put_px:
+    // alpha 255 copies RGB, alpha 0 leaves RGB, in between the
+    // same (c*a + dst*(255-a)) / 255 integer blend, and the
+    // destination alpha is always forced to 255.
+    let (xa, xb) = (x0.max(0), x1.min(dst.width as i32));
+    let (ya, yb) = (y0.max(0), y1.min(dst.height as i32));
+    if xa >= xb || ya >= yb {
+        return;
+    }
+    let (xa, xb, ya, yb) = (xa as usize, xb as usize, ya as usize, yb as usize);
+    let stride = dst.width as usize * 4;
+    let a = c[3] as u32;
+    if a >= 255 {
+        // Fill the first row, then memcpy it down (identical
+        // rows by construction).
+        let first = ya * stride + xa * 4..ya * stride + xb * 4;
+        for px in dst.rgba[first.clone()].chunks_exact_mut(4) {
+            px.copy_from_slice(&c);
+        }
+        for y in ya + 1..yb {
+            dst.rgba.copy_within(first.clone(), y * stride + xa * 4);
+        }
+    } else if a == 0 {
+        for y in ya..yb {
+            let row = &mut dst.rgba[y * stride + xa * 4..y * stride + xb * 4];
+            for px in row.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+    } else {
+        // Constant-alpha blend: c*a and 255-a hoisted out of the
+        // pixel loop; per-row slices, no per-pixel clipping.
+        let inv = 255 - a;
+        let ca = [c[0] as u32 * a, c[1] as u32 * a, c[2] as u32 * a];
+        for y in ya..yb {
+            let row = &mut dst.rgba[y * stride + xa * 4..y * stride + xb * 4];
+            for px in row.chunks_exact_mut(4) {
+                px[0] = ((ca[0] + px[0] as u32 * inv) / 255) as u8;
+                px[1] = ((ca[1] + px[1] as u32 * inv) / 255) as u8;
+                px[2] = ((ca[2] + px[2] as u32 * inv) / 255) as u8;
+                px[3] = 255;
+            }
         }
     }
 }
@@ -2260,7 +2300,34 @@ pub fn rgba_to_nv12_into(frame: &Frame, out: &mut Vec<u8>) {
     let h = frame.height as usize;
     out.resize(w * h + w * h / 2, 0);
     let (y, uv) = out.split_at_mut(w * h);
-    nv12_band(&frame.rgba, y, uv, w);
+    // 1.0.41: same row-pair band split as rgba_to_yuv420_into
+    // (NV12 was the last serial conversion on the hardware
+    // encoder path). Bands are independent row pairs, so the
+    // output is byte-identical to the serial nv12_band --
+    // including odd sizes, where the last row/column and the
+    // spare UV bytes stay untouched exactly as before.
+    let pairs = h / 2;
+    let threads = if w * h >= 540 * 960 && pairs >= 64 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        nv12_band(&frame.rgba, y, uv, w);
+        return;
+    }
+    let band = pairs.div_ceil(threads);
+    let px_bands: Vec<&[u8]> = frame.rgba.chunks(band * 2 * w * 4).collect();
+    let y_bands: Vec<&mut [u8]> = y.chunks_mut(band * 2 * w).collect();
+    let uv_bands: Vec<&mut [u8]> = uv.chunks_mut(band * w).collect();
+    std::thread::scope(|scope| {
+        for ((px, yb), uvb) in px_bands.into_iter().zip(y_bands).zip(uv_bands) {
+            scope.spawn(move || nv12_band(px, yb, uvb, w));
+        }
+    });
 }
 
 fn nv12_band(px: &[u8], y: &mut [u8], uv: &mut [u8], w: usize) {
@@ -2452,5 +2519,86 @@ mod chatbox_tests {
         let t = std::time::Instant::now();
         for _ in 0..60 { std::hint::black_box(frame2.clone()); }
         println!("BENCH frame clone 720x1280={:.2}ms/frame", t.elapsed().as_secs_f64()*1000.0/60.0);
+    }
+}
+
+#[cfg(test)]
+mod perf_1041_tests {
+    use super::*;
+
+    /// Pre-1.0.41 fill_rect_px, verbatim (per-pixel put_px).
+    fn fill_rect_px_reference(dst: &mut Frame, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 4]) {
+        for y in y0.max(0)..y1.min(dst.height as i32) {
+            for x in x0.max(0)..x1.min(dst.width as i32) {
+                put_px(dst, x, y, c);
+            }
+        }
+    }
+
+    fn patterned(w: u32, h: u32) -> Frame {
+        let mut f = Frame::new(w, h);
+        for (i, px) in f.rgba.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(&[
+                (i % 251) as u8,
+                ((i * 7) % 241) as u8,
+                ((i * 13) % 239) as u8,
+                (i % 256) as u8,
+            ]);
+        }
+        f
+    }
+
+    #[test]
+    fn fill_rect_px_row_slice_pixel_identical() {
+        // Every alpha class (0, blend, 254, 255) x clipping
+        // shapes (inside, negative origin, overflow, empty,
+        // inverted, single pixel/row/column, full frame).
+        let rects = [
+            (2, 3, 30, 20),
+            (-10, -5, 17, 9),
+            (40, 25, 500, 500),
+            (-500, -500, 500, 500),
+            (5, 5, 5, 20),
+            (5, 5, 20, 5),
+            (20, 20, 5, 5),
+            (7, 7, 8, 8),
+            (0, 11, 64, 12),
+            (13, 0, 14, 48),
+            (0, 0, 64, 48),
+            (-1, -1, 0, 0),
+            (64, 48, 100, 100),
+        ];
+        for alpha in [0u8, 1, 63, 128, 200, 254, 255] {
+            for (x0, y0, x1, y1) in rects {
+                let c = [201, 37, 99, alpha];
+                let mut got = patterned(64, 48);
+                let mut want = patterned(64, 48);
+                fill_rect_px(&mut got, x0, y0, x1, y1, c);
+                fill_rect_px_reference(&mut want, x0, y0, x1, y1, c);
+                assert_eq!(
+                    got.rgba, want.rgba,
+                    "alpha={alpha} rect=({x0},{y0},{x1},{y1})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_parallel_band_byte_identical_to_serial() {
+        // Sizes above the parallel threshold (720x1280 is the
+        // real output), odd width/height, and a small serial
+        // size. Sentinel pre-fill catches any byte the parallel
+        // path touches (or misses) that serial does not.
+        for (w, h) in [(720u32, 1280u32), (721, 1279), (540, 960), (64, 48)] {
+            let f = patterned(w, h);
+            let (wu, hu) = (w as usize, h as usize);
+            let len = wu * hu + wu * hu / 2;
+            let mut got = vec![0xABu8; len];
+            rgba_to_nv12_into(&f, &mut got);
+            let mut want = vec![0xABu8; len];
+            let (y, uv) = want.split_at_mut(wu * hu);
+            nv12_band(&f.rgba, y, uv, wu);
+            assert_eq!(got, want, "nv12 {w}x{h} differs from serial");
+        }
     }
 }

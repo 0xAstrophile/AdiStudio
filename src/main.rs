@@ -231,6 +231,10 @@ struct AdiStudio {
     prelive_confirmed: bool,
     snap_guides: (Option<f32>, Option<f32>),
     show_manage_broadcast: bool,
+    /// 1.0.41: Create Room succeeded; persistent (non-expiring)
+    /// "Room siap" status in Manage + dock until LIVE starts.
+    /// Session-only, like the stream key it belongs to.
+    room_ready: bool,
     show_boost: bool,
     show_account: bool,
     chat_input: String,
@@ -357,7 +361,7 @@ struct AdiStudio {
     cohost_reader_stop: Arc<AtomicBool>,
     cohost_reader_last_try: Instant,
     cohost_reader_status: Arc<std::sync::Mutex<String>>,
-    cohost_gemini_rx: Option<mpsc::Receiver<Result<(String, String, usize, usize), String>>>,
+    cohost_gemini_rx: Option<mpsc::Receiver<(u64, Result<(String, String, usize, usize), String>)>>,
     cohost_brain_detail: String,
     cohost_gemini_answers: u64,
     cohost_key_test_rx: Option<mpsc::Receiver<String>>,
@@ -451,6 +455,7 @@ impl AdiStudio {
             prelive_confirmed: false,
             snap_guides: (None, None),
             show_manage_broadcast: false,
+            room_ready: false,
             show_boost: false,
             show_account: false,
             chat_input: String::new(),
@@ -1036,6 +1041,9 @@ impl AdiStudio {
             self.cohost_queue.push(greet, "");
             self.cohost_last_event = Instant::now();
         } else {
+            cohost::gemini_generation_invalidate();
+            self.cohost_gemini_rx = None;
+            self.cohost_gemini_event = None;
             self.cohost_reader_stop.store(true, Ordering::Relaxed);
             self.cohost_reader_rx = None;
             self.cohost_queue.clear();
@@ -1073,7 +1081,7 @@ impl AdiStudio {
                 let st = self.live.state.lock().unwrap();
                 st.events
                     .iter()
-                    .filter(|e| e.seq > self.cohost_feed_seq)
+                    .filter(|e| e.seq > self.cohost_feed_seq && !e.history)
                     .cloned()
                     .collect()
             };
@@ -1093,11 +1101,7 @@ impl AdiStudio {
                         }
                     }
                     "gift" => {
-                        self.cohost_gift_coins += if e.diamond_count > 0 {
-                            e.diamond_count * e.gift_count.max(1)
-                        } else {
-                            e.gift_count.max(1)
-                        };
+                        self.cohost_gift_coins += e.goal_coins();
                         if self.cohost_queue.push(
                             cohost::Event {
                                 gift_name: e.gift_name.clone(),
@@ -1171,8 +1175,11 @@ impl AdiStudio {
         self.cohost_sync_hud_meta();
         // Gemini async result (fallback to template on any failure).
         if let Some(rx) = &self.cohost_gemini_rx {
-            if let Ok(result) = rx.try_recv() {
+            if let Ok((gen, result)) = rx.try_recv() {
                 self.cohost_gemini_rx = None;
+                if !cohost::gemini_generation_is_current(gen) {
+                    self.cohost_gemini_event = None;
+                } else
                 if let Some(ev) = self.cohost_gemini_event.take() {
                     match result {
                         Ok((reply, masked, n, total))
@@ -1274,12 +1281,13 @@ impl AdiStudio {
             let prompt = self.cohost_brain().gemini_prompt(&ev);
             let (_, max_chars, max_tokens) = self.cohost_brain().budget_for(&ev);
             let (tx, rx) = mpsc::channel();
+            let gen = cohost::gemini_generation_next();
             self.cohost_gemini_rx = Some(rx);
             self.cohost_gemini_event = Some(ev);
             std::thread::spawn(move || {
-                let _ = tx.send(cohost::gemini_reply_rotating_budget(
+                let _ = tx.send((gen, cohost::gemini_reply_rotating_budget(
                     &prompt, max_tokens, max_chars,
-                ));
+                )));
             });
             return;
         }
@@ -1688,7 +1696,14 @@ impl AdiStudio {
                 ui.label(egui::RichText::new(format!(
                     "{}: {}",
                     self.tr2("Gemini model", "Model Gemini"),
-                    cohost::gemini_active_model()
+                    {
+                        let m = cohost::gemini_active_model();
+                        if m.is_empty() {
+                            self.tr2("(no proven reply yet)", "(belum ada jawaban terbukti)").to_string()
+                        } else {
+                            m
+                        }
+                    }
                 )).color(DIM).size(11.5));
                 {
                     let gs = cohost::gemini_status();
@@ -1830,6 +1845,12 @@ impl AdiStudio {
             }
             self.notice = Some(self.tr2("LIVE stopped.", "LIVE dihentikan.").into());
         } else {
+            // 1.0.41: pressing Go LIVE closes Manage Broadcast and
+            // Settings wherever it was pressed (dock, Manage,
+            // Settings > Stream, hotkey). The missing-key path
+            // below reopens Manage/Sign In only as guidance.
+            self.show_manage_broadcast = false;
+            self.show_settings = false;
             if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
                 // Account path first: a logged-in user never needs
                 // to type a stream key. Manage Broadcast creates
@@ -1869,6 +1890,7 @@ impl AdiStudio {
                 return;
             }
             self.prelive_confirmed = false;
+            self.room_ready = false;
             let youtube = if self.profile.youtube_enabled {
                 match extras::validate_youtube_key(&self.youtube_key) {
                     Ok(()) => Some((
@@ -3214,8 +3236,9 @@ impl eframe::App for AdiStudio {
                                 ui.close();
                             }
                             if ui.button("AI Co-host").clicked() {
-                        self.show_cohost = true;
-                    }
+                                self.show_cohost = true;
+                                ui.close();
+                            }
                     if ui.button(self.tr("tutorial")).clicked() {
                                 self.show_tutorial = true;
                                 ui.close();
@@ -3319,7 +3342,8 @@ impl eframe::App for AdiStudio {
                         self.settings_tab = SettingsTab::Audio;
                         self.show_settings = true;
                     }
-                    if ui.button(self.tr("live_widgets")).clicked() {
+                    // Same name as the dialog it opens (1.0.41).
+                    if ui.button(self.tr2("Live Feed Settings / LIVE Widgets", "Pengaturan Live Feed / Widget LIVE")).clicked() {
                         self.show_live_feed_settings = true;
                     }
                     if ui.button(self.tr2("Extras & Remote", "Tambahan & Remote")).clicked() {
@@ -4233,6 +4257,17 @@ impl AdiStudio {
                     self.show_manage_broadcast = true;
                 }
             }
+        }
+        if self.room_ready && !stats.streaming {
+            ui.label(
+                egui::RichText::new(self.tr2(
+                    "✓ Room ready — press Go LIVE",
+                    "✓ Room siap — tekan Mulai LIVE",
+                ))
+                .color(GREEN)
+                .strong()
+                .size(12.0),
+            );
         }
         ui.horizontal(|ui| {
             if ui
@@ -5252,6 +5287,10 @@ impl AdiStudio {
                 if let Ok(ok) = rx.try_recv() {
                     self.prelive_net_ok = ok;
                     self.prelive_net_rx = None;
+                } else {
+                    // Internet check still running: keep repainting
+                    // so "Mengecek internet..." flips to its result.
+                    ctx.request_repaint_after(Duration::from_millis(200));
                 }
             }
             let (mic_running, mic_recent, mic_err) = {
@@ -5285,8 +5324,14 @@ impl AdiStudio {
                         .as_ref()
                         .map(|x| x.is_logged_in())
                         .unwrap_or(false),
-                self.prelive_net_ok,
+                // None while the async check runs (pending, not \u{2717}).
+                if self.prelive_net_rx.is_some() {
+                    None
+                } else {
+                    Some(self.prelive_net_ok)
+                },
             );
+            let has_fail = checks.iter().any(|c| !c.ok && !c.pending);
             let mut go = false;
             let mut cancel = false;
             egui::Window::new(self.tr2("Before you go LIVE", "Cek sebelum LIVE"))
@@ -5296,10 +5341,22 @@ impl AdiStudio {
                     for c in &checks {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(if c.ok { "\u{2713}" } else { "\u{2717}" })
-                                    .color(if c.ok { GREEN } else { RED })
-                                    .strong()
-                                    .size(14.0),
+                                egui::RichText::new(if c.pending {
+                                    "\u{2026}"
+                                } else if c.ok {
+                                    "\u{2713}"
+                                } else {
+                                    "\u{2717}"
+                                })
+                                .color(if c.pending {
+                                    AMBER
+                                } else if c.ok {
+                                    GREEN
+                                } else {
+                                    RED
+                                })
+                                .strong()
+                                .size(14.0),
                             );
                             ui.label(
                                 egui::RichText::new(if self.language_id {
@@ -5310,7 +5367,15 @@ impl AdiStudio {
                                 .size(13.0)
                                 .color(TEXT),
                             );
-                            ui.label(egui::RichText::new(&c.detail).size(11.5).color(DIM));
+                            ui.label(
+                                egui::RichText::new(if self.language_id {
+                                    c.detail_id
+                                } else {
+                                    c.detail.as_str()
+                                })
+                                .size(11.5)
+                                .color(DIM),
+                            );
                         });
                     }
                     ui.add_space(8.0);
@@ -5319,9 +5384,11 @@ impl AdiStudio {
                             .add_sized(
                                 [150.0, 34.0],
                                 egui::Button::new(
-                                    egui::RichText::new(
-                                        self.tr2("Go LIVE", "Mulai LIVE"),
-                                    )
+                                    egui::RichText::new(if has_fail {
+                                        self.tr2("Go LIVE anyway", "Tetap Mulai LIVE")
+                                    } else {
+                                        self.tr2("Go LIVE", "Mulai LIVE")
+                                    })
                                     .color(egui::Color32::WHITE)
                                     .strong(),
                                 )
@@ -5344,9 +5411,11 @@ impl AdiStudio {
                 });
             if cancel {
                 self.show_prelive = false;
+                self.prelive_net_rx = None;
             }
             if go {
                 self.show_prelive = false;
+                self.prelive_net_rx = None;
                 self.prelive_confirmed = true;
                 self.toggle_stream();
             }
@@ -5754,7 +5823,7 @@ impl AdiStudio {
         };
         // Cursor on monotonic seq: ring caps at 300 so length-based
         // cursor froze TTS/observe forever once full.
-        for ev in events.iter().filter(|e| e.seq > self.last_event_seq) {
+        for ev in events.iter().filter(|e| e.seq > self.last_event_seq && !e.history) {
             self.live_extras.observe(&ev.kind, &ev.user);
             // Per-event alert sound (built-in pad, into the mix)
             let pad = match ev.kind.as_str() {
@@ -7267,22 +7336,23 @@ impl AdiStudio {
                             .color(AMBER),
                     );
                 }
+                // 1.0.41: main path first and biggest; adding a
+                // fresh account is the small secondary option below.
                 if ui
                     .add_enabled(
                         self.auto_consent && self.auto_rx.is_none(),
                         egui::Button::new(
-                            egui::RichText::new("Tambah Akun Baru (profil kosong, bukan akun lama)")
+                            egui::RichText::new("Login di Jendela TikTok (QR/Password) + Otomatis")
                                 .strong()
-                                .size(13.0),
+                                .size(15.0),
                         )
-                        .min_size(egui::vec2(ui.available_width(), 34.0)),
+                        .min_size(egui::vec2(ui.available_width(), 48.0)),
                     )
                     .clicked()
                 {
-                    // Fresh empty browser profile: never lands in
-                    // the previous account's Edge session.
-                    browser_login::close_login_window();
-                    browser_login::new_account_profile();
+                    // Proven pattern: isolated login window (own
+                    // profile, real visible QR page), then poll
+                    // that profile + user browsers.
                     match browser_login::open_login_window() {
                         Ok(_) => {}
                         Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
@@ -7293,17 +7363,17 @@ impl AdiStudio {
                     .add_enabled(
                         self.auto_consent && self.auto_rx.is_none(),
                         egui::Button::new(
-                            egui::RichText::new("Login di Jendela TikTok (QR/Password) + Otomatis")
-                                .strong()
-                                .size(14.0),
+                            egui::RichText::new("Tambah Akun Baru (profil kosong, bukan akun lama)")
+                                .size(11.5),
                         )
-                        .min_size(egui::vec2(ui.available_width(), 38.0)),
+                        .min_size(egui::vec2(0.0, 24.0)),
                     )
                     .clicked()
                 {
-                    // Proven pattern: isolated login window (own
-                    // profile, real visible QR page), then poll
-                    // that profile + user browsers.
+                    // Fresh empty browser profile: never lands in
+                    // the previous account's Edge session.
+                    browser_login::close_login_window();
+                    browser_login::new_account_profile();
                     match browser_login::open_login_window() {
                         Ok(_) => {}
                         Err(_) => open_url("https://www.tiktok.com/login/qrcode"),
@@ -7543,8 +7613,34 @@ impl AdiStudio {
                     .size(11.5)
                     .color(DIM),
                 );
-                ui.horizontal(|ui| {
-                    if ui.button(self.tr2("Create LIVE Room from My Account (automatic)", "Buat Room LIVE dari Akunku (otomatis)")).clicked() {
+                // 1.0.41: Create Room full-width on its own row;
+                // the two mid-live Updates share the row below and
+                // are only enabled while actually streaming.
+                let streaming = self.engine.stats.lock().unwrap().streaming;
+                let title_empty = self.profile.broadcast_title.trim().is_empty();
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 36.0],
+                        egui::Button::new(
+                            egui::RichText::new(self.tr2(
+                                "Create LIVE Room from My Account (automatic)",
+                                "Buat Room LIVE dari Akunku (otomatis)",
+                            ))
+                            .strong(),
+                        ),
+                    )
+                    .clicked()
+                {
+                    if title_empty {
+                        // Validate before any request leaves the PC.
+                        self.notice = Some(
+                            self.tr2(
+                                "Title is empty — type a LIVE title first, then Create Room.",
+                                "Judul masih kosong — ketik judul LIVE dulu, lalu Buat Room.",
+                            )
+                            .into(),
+                        );
+                    } else {
                         match &self.session {
                             Some(sess) if sess.is_logged_in() => {
                                 match platform::create_broadcast(
@@ -7557,6 +7653,9 @@ impl AdiStudio {
                                         self.profile.rtmp_url = info.rtmp_url;
                                         self.stream_key = info.stream_key;
                                         self.live.state.lock().unwrap().room_id = info.room_id;
+                                        // Persistent status (below + dock),
+                                        // unlike the expiring notice.
+                                        self.room_ready = true;
                                         self.notice = Some(format!(
                                             "{} - {}",
                                             info.message,
@@ -7576,60 +7675,168 @@ impl AdiStudio {
                             }
                         }
                     }
-                    if ui.button(self.tr2("Update Title (mid-live)", "Update Judul (mid-live)")).clicked() {
-                        match &self.session {
-                            Some(sess) if sess.is_logged_in() => {
-                                let room_id = self.live.state.lock().unwrap().room_id.clone();
-                                if room_id.is_empty() {
-                                    self.notice = Some(
-                                        "Create a LIVE room or Connect Live Feed first.".into(),
-                                    );
-                                } else {
-                                    // First path: room/update_room {title, room_id}.
-                                    // Unverified until tested on your own LIVE;
-                                    // platform refusal is shown honestly.
-                                    match platform::update_room_title_mid_live(
-                                        sess,
-                                        &room_id,
-                                        &self.profile.broadcast_title.clone(),
-                                    ) {
-                                        Ok(msg) => self.notice = Some(msg),
-                                        Err(e) => self.notice = Some(e),
+                }
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    if ui
+                        .add_enabled(
+                            streaming,
+                            egui::Button::new(self.tr2(
+                                "Update Title (mid-live)",
+                                "Update Judul (mid-live)",
+                            ))
+                            .min_size(egui::vec2(w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        if title_empty {
+                            self.notice = Some(
+                                self.tr2(
+                                    "Title is empty — type a LIVE title first, then Update.",
+                                    "Judul masih kosong — ketik judul LIVE dulu, lalu Update.",
+                                )
+                                .into(),
+                            );
+                        } else {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id =
+                                        self.live.state.lock().unwrap().room_id.clone();
+                                    if room_id.is_empty() {
+                                        self.notice = Some(
+                                            self.tr2(
+                                                "No LIVE room yet — create a room or connect Live Feed first.",
+                                                "Belum ada room LIVE — buat room atau hubungkan Live Feed dulu.",
+                                            )
+                                            .into(),
+                                        );
+                                    } else {
+                                        // First path: room/update_room {title, room_id}.
+                                        // Unverified until tested on your own LIVE;
+                                        // platform refusal is shown honestly.
+                                        match platform::update_room_title_mid_live(
+                                            sess,
+                                            &room_id,
+                                            &self.profile.broadcast_title.clone(),
+                                        ) {
+                                            Ok(msg) => self.notice = Some(msg),
+                                            Err(e) => {
+                                                self.notice = Some(format!(
+                                                    "{}: {e}",
+                                                    self.tr2(
+                                                        "Update title failed",
+                                                        "Update judul gagal"
+                                                    )
+                                                ))
+                                            }
+                                        }
                                     }
                                 }
+                                _ => {
+                                    self.show_signin = true;
+                                    self.notice = Some(
+                                        self.tr2(
+                                            "Sign in with your own account first.",
+                                            "Masuk dengan akunmu dulu.",
+                                        )
+                                        .into(),
+                                    );
+                                }
                             }
-                            _ => self.show_signin = true,
                         }
                     }
-                    if ui.button(self.tr2("Update Category/Topic (best effort)", "Update Kategori/Topik (best effort)")).clicked() {
-                        match &self.session {
-                            Some(sess) if sess.is_logged_in() => {
-                                let room_id = self.live.state.lock().unwrap().room_id.clone();
-                                if room_id.is_empty() {
-                                    self.notice = Some(
-                                        "Create a LIVE room or Connect Live Feed first.".into(),
-                                    );
-                                } else {
-                                    let metadata = platform::BroadcastMetadata {
-                                        title: self.profile.broadcast_title.clone(),
-                                        category: self.profile.broadcast_category.clone(),
-                                        topic: self.profile.broadcast_topic.clone(),
-                                        introduction: String::new(),
-                                    };
-                                    match metadata.validate().and_then(|()| {
-                                        platform::update_broadcast_metadata(
-                                            sess, &room_id, &metadata,
-                                        )
-                                    }) {
-                                        Ok(msg) => self.notice = Some(msg),
-                                        Err(e) => self.notice = Some(e),
+                    if ui
+                        .add_enabled(
+                            streaming,
+                            egui::Button::new(self.tr2(
+                                "Update Category/Topic (best effort)",
+                                "Update Kategori/Topik (best effort)",
+                            ))
+                            .min_size(egui::vec2(w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        if title_empty {
+                            self.notice = Some(
+                                self.tr2(
+                                    "Title is empty — type a LIVE title first, then Update.",
+                                    "Judul masih kosong — ketik judul LIVE dulu, lalu Update.",
+                                )
+                                .into(),
+                            );
+                        } else {
+                            match &self.session {
+                                Some(sess) if sess.is_logged_in() => {
+                                    let room_id =
+                                        self.live.state.lock().unwrap().room_id.clone();
+                                    if room_id.is_empty() {
+                                        self.notice = Some(
+                                            self.tr2(
+                                                "No LIVE room yet — create a room or connect Live Feed first.",
+                                                "Belum ada room LIVE — buat room atau hubungkan Live Feed dulu.",
+                                            )
+                                            .into(),
+                                        );
+                                    } else {
+                                        let metadata = platform::BroadcastMetadata {
+                                            title: self.profile.broadcast_title.clone(),
+                                            category: self.profile.broadcast_category.clone(),
+                                            topic: self.profile.broadcast_topic.clone(),
+                                            introduction: String::new(),
+                                        };
+                                        match metadata.validate().and_then(|()| {
+                                            platform::update_broadcast_metadata(
+                                                sess, &room_id, &metadata,
+                                            )
+                                        }) {
+                                            Ok(msg) => self.notice = Some(msg),
+                                            Err(e) => {
+                                                self.notice = Some(format!(
+                                                    "{}: {e}",
+                                                    self.tr2(
+                                                        "Update category/topic failed",
+                                                        "Update kategori/topik gagal"
+                                                    )
+                                                ))
+                                            }
+                                        }
                                     }
                                 }
+                                _ => {
+                                    self.show_signin = true;
+                                    self.notice = Some(
+                                        self.tr2(
+                                            "Sign in with your own account first.",
+                                            "Masuk dengan akunmu dulu.",
+                                        )
+                                        .into(),
+                                    );
+                                }
                             }
-                            _ => self.show_signin = true,
                         }
                     }
                 });
+                if !streaming {
+                    ui.label(
+                        egui::RichText::new(self.tr2(
+                            "Update title/category only works while LIVE is running.",
+                            "Update judul/kategori hanya aktif saat LIVE berjalan.",
+                        ))
+                        .size(11.5)
+                        .color(DIM),
+                    );
+                }
+                if self.room_ready && !streaming {
+                    ui.label(
+                        egui::RichText::new(self.tr2(
+                            "✓ Room ready — press Go LIVE",
+                            "✓ Room siap — tekan Mulai LIVE",
+                        ))
+                        .color(GREEN)
+                        .strong()
+                        .size(13.0),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(self.tr2("Server URL (auto-filled from your account; manual entry = alternative path)", "Server URL (terisi otomatis dari akunmu; isi manual = jalur alternatif)")).size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.rtmp_url);
@@ -7639,7 +7846,6 @@ impl AdiStudio {
                         .color(DIM),
                 );
                 ui.add(egui::TextEdit::singleline(&mut self.stream_key).password(true));
-                let streaming = self.engine.stats.lock().unwrap().streaming;
                 if ui
                     .add(
                         egui::Button::new(
@@ -8080,18 +8286,50 @@ impl AdiStudio {
                 let lbl_vis = self.tr2("Make source visible", "Tampilkan sumber");
                 ui.checkbox(&mut self.add_visible, lbl_vis);
                 ui.add_space(8.0);
+                // 1.0.41: Image/NestedScene with an empty path/scene
+                // name can no longer be added (dead source), and a
+                // disabled Add always says why.
+                let add_blocked_hint: Option<&str> = match self.add_kind {
+                    SourceKind::Image if self.add_device_id.trim().is_empty() => Some(self.tr2(
+                        "Fill in the image path first — Add stays off while it is empty.",
+                        "Isi path gambar dulu — tombol Tambah mati selama masih kosong.",
+                    )),
+                    SourceKind::NestedScene if self.add_device_id.trim().is_empty() => {
+                        Some(self.tr2(
+                            "Type the scene name to nest first — Add stays off while it is empty.",
+                            "Ketik nama scene yang mau di-nest dulu — tombol Tambah mati selama masih kosong.",
+                        ))
+                    }
+                    SourceKind::Media | SourceKind::Browser | SourceKind::PluginOverlay
+                        if self.add_device_id.trim().is_empty() =>
+                    {
+                        Some(self.tr2(
+                            "Fill in the file path/URL first — Add stays off while it is empty.",
+                            "Isi path file/URL dulu — tombol Tambah mati selama masih kosong.",
+                        ))
+                    }
+                    kind if kind.is_capture()
+                        && !matches!(
+                            kind,
+                            SourceKind::MobileCast | SourceKind::IphoneUsb | SourceKind::Guest
+                        )
+                        && self.add_device_id.trim().is_empty() =>
+                    {
+                        Some(self.tr2(
+                            "Pick a device/window first (none detected yet) — Add stays off until one is chosen.",
+                            "Pilih perangkat/jendela dulu (belum ada yang terdeteksi) — tombol Tambah mati sampai ada yang dipilih.",
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(hint) = add_blocked_hint {
+                    ui.label(egui::RichText::new(hint).size(11.5).color(AMBER));
+                }
                 ui.horizontal(|ui| {
                     if ui.button(self.tr2("Cancel", "Batal")).clicked() {
                         self.show_add_source = false;
                     }
-                    let can_add = match self.add_kind {
-                        SourceKind::MobileCast
-                        | SourceKind::IphoneUsb
-                        | SourceKind::Guest
-                        | SourceKind::Chatbox
-                        | SourceKind::Counter => true,
-                        _ => !self.add_kind.is_capture() || !self.add_device_id.trim().is_empty(),
-                    };
+                    let can_add = add_blocked_hint.is_none();
                     if ui
                         .add_enabled(
                             can_add,

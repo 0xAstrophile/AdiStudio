@@ -5,6 +5,14 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+/// Poison-tolerant lock (1.0.41): the sink error slot must stay
+/// readable after any sender-thread panic.
+pub(crate) fn poison_lock<T>(
+    m: &std::sync::Mutex<T>,
+) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct RtmpUrl {
     pub tls: bool,
     pub host: String,
@@ -626,7 +634,7 @@ impl RtmpSink {
                     queued.fetch_sub(len.min(queued.load(Ordering::Relaxed)), Ordering::Relaxed);
                     bitrate.store(client.bitrate_kbps() as u64, Ordering::Relaxed);
                     if let Err(e) = result {
-                        *error.lock().unwrap() = Some(e);
+                        *poison_lock(&error) = Some(e);
                         break;
                     }
                 }
@@ -638,10 +646,7 @@ impl RtmpSink {
 
     fn enqueue(&self, msg: RtmpMsg, len: usize) -> Result<(), String> {
         if !self.alive.load(Ordering::Relaxed) {
-            return Err(self
-                .error
-                .lock()
-                .unwrap()
+            return Err(poison_lock(&self.error)
                 .clone()
                 .unwrap_or_else(|| "RTMP sender stopped".into()));
         }
@@ -697,11 +702,11 @@ impl RtmpSink {
             queued_bytes: self.queued.load(Ordering::Relaxed),
             dropped_video: self.dropped_video.load(Ordering::Relaxed),
             sent_bitrate_kbps: self.bitrate_kbps(),
-            error: self.error.lock().unwrap().clone(),
+            error: poison_lock(&self.error).clone(),
         }
     }
     pub fn take_error(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
+        poison_lock(&self.error).clone()
     }
 }
 

@@ -16,6 +16,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Poison-tolerant lock (1.0.41): a panicked feed/pool thread must
+/// not wedge live events or the HTTPS pool forever.
+pub(crate) fn poison_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
     pub cookies: HashMap<String, String>,
@@ -397,7 +403,9 @@ fn tls_connect_timed(
         tcp_connect(host, 443, connect_timeout)?
     };
     tcp.set_read_timeout(Some(read_timeout)).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    // Write shares the caller's budget (1.0.41): a Gemini attempt
+    // deadline must bound writes too, not just reads.
+    tcp.set_write_timeout(Some(read_timeout)).ok();
     tcp.set_nodelay(true).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -519,7 +527,7 @@ fn read_http_response_framed(io: &mut TlsStream) -> Result<HttpResponse, String>
 }
 
 /// HTTPS request on a pooled keep-alive connection (Gemini path):
-/// connect 8 s, read 20 s, system proxy honoured, dead pooled
+/// connect 4 s, read/write 10 s, system proxy honoured, dead pooled
 /// connections evicted so the caller's retry gets a fresh one.
 pub fn https_request_pooled(
     method: &str,
@@ -528,14 +536,53 @@ pub fn https_request_pooled(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
+    https_request_pooled_timeout(
+        method,
+        host,
+        path_and_query,
+        headers,
+        body,
+        Duration::from_secs(10),
+    )
+}
+
+/// Pooled HTTPS with a caller deadline budget (1.0.41 Gemini total
+/// deadline): `budget` bounds connect (capped 4 s) and read/write,
+/// including on a REUSED pooled socket whose timeouts are reset to
+/// this attempt's budget instead of a previous call's.
+pub fn https_request_pooled_timeout(
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    budget: Duration,
+) -> Result<HttpResponse, String> {
+    let budget = budget.max(Duration::from_millis(200));
     let mut io = {
-        let mut pool = HTTPS_POOL.lock().unwrap();
+        let mut pool = poison_lock(&HTTPS_POOL);
         pool.get_or_insert_with(HashMap::new).remove(host)
     };
+    // Split the budget so connect + read together stay inside it
+    // (1.0.41): a fresh socket gets connect<=budget/2 and the
+    // remainder for TLS+response; a reused pooled socket gets
+    // the whole budget for read/write.
+    let connect_cap = (budget / 2).min(Duration::from_secs(3));
+    let pooled = io.is_some();
     if io.is_none() {
-        io = Some(tls_connect_timed(host, Duration::from_secs(4), Duration::from_secs(10))?);
+        io = Some(tls_connect_timed(
+            host,
+            connect_cap,
+            budget
+                .saturating_sub(connect_cap)
+                .max(Duration::from_millis(200)),
+        )?);
     }
     let mut io = io.unwrap();
+    if pooled {
+        io.get_mut().set_read_timeout(Some(budget)).ok();
+        io.get_mut().set_write_timeout(Some(budget)).ok();
+    }
     let mut hdrs: Vec<(String, String)> = headers.to_vec();
     hdrs.push(("Connection".into(), "keep-alive".into()));
     let result = write_request(&mut io, method, host, path_and_query, &hdrs, body)
@@ -548,7 +595,7 @@ pub fn https_request_pooled(
                 .map(|v| v.to_lowercase().contains("close"))
                 .unwrap_or(false);
             if !close {
-                let mut pool = HTTPS_POOL.lock().unwrap();
+                let mut pool = poison_lock(&HTTPS_POOL);
                 pool.get_or_insert_with(HashMap::new).insert(host.to_string(), io);
             }
             Ok(resp)
@@ -985,7 +1032,7 @@ mod tests {
         for i in 0..305 {
             feed.push("chat", "u", &format!("m{i}"));
         }
-        let st = feed.state.lock().unwrap();
+        let st = poison_lock(&feed.state);
         assert_eq!(st.events.len(), 300);
         let fresh: Vec<u64> = st
             .events
@@ -1266,6 +1313,26 @@ pub struct LiveEvent {
     pub avatar_url: String,
     /// Real gift name when known ("" = unknown, never invented).
     pub gift_name: String,
+    /// True when this event came from the initial history batch
+    /// of a (re)connect, not from the live stream (1.0.41).
+    /// Consumers that react (Adi AI co-host, TTS, alerts, gift
+    /// goal) MUST skip history events; the feed panel may show
+    /// them. History is never forwarded as a fresh event.
+    pub history: bool,
+}
+
+impl LiveEvent {
+    /// Gift-goal coins this event may add (1.0.41): unknown
+    /// diamond value (0) or history adds ZERO — never invent
+    /// 1 coin per gift.
+    pub fn goal_coins(&self) -> u64 {
+        if self.history || self.kind != "gift" {
+            0
+        } else {
+            self.diamond_count
+                .saturating_mul(self.gift_count.max(1))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1307,10 +1374,16 @@ impl LiveFeed {
         st.recent_keys.push((key, now));
         false
     }
-    pub fn push(&self, kind: &str, user: &str, text: &str) {
-        let mut st = self.state.lock().unwrap();
+    fn push_inner(
+        &self,
+        kind: &str,
+        user: &str,
+        text: &str,
+        history: bool,
+    ) -> Option<u64> {
+        let mut st = poison_lock(&self.state);
         if Self::is_duplicate(&mut st, kind, user, text) {
-            return;
+            return None;
         }
         st.next_seq += 1;
         let seq = st.next_seq;
@@ -1324,36 +1397,110 @@ impl LiveFeed {
             diamond_count: 0,
             avatar_url: String::new(),
             gift_name: String::new(),
+            history,
         });
         if st.events.len() > 300 {
             let excess = st.events.len() - 300;
             st.events.drain(..excess);
         }
+        Some(seq)
+    }
+    pub fn push(&self, kind: &str, user: &str, text: &str) {
+        let _ = self.push_inner(kind, user, text, false);
+    }
+    /// Push and return the new event's seq (`None` when deduped),
+    /// so callers mutate exactly that event (1.0.41).
+    pub fn push_seq(&self, kind: &str, user: &str, text: &str) -> Option<u64> {
+        self.push_inner(kind, user, text, false)
+    }
+    /// Initial-history variant: flagged `history`, never fresh.
+    pub fn push_history(&self, kind: &str, user: &str, text: &str) -> Option<u64> {
+        self.push_inner(kind, user, text, true)
+    }
+    fn mutate_seq(&self, seq: u64, f: impl FnOnce(&mut LiveEvent)) {
+        let mut st = poison_lock(&self.state);
+        if let Some(e) = st.events.iter_mut().find(|e| e.seq == seq) {
+            f(e);
+        }
     }
     pub fn push_with_avatar(&self, kind: &str, user: &str, text: &str, avatar_url: &str) {
-        self.push(kind, user, text);
-        if !avatar_url.is_empty() {
-            if let Some(e) = self.state.lock().unwrap().events.last_mut() {
-                e.avatar_url = avatar_url.to_string();
+        self.push_with_avatar_history(kind, user, text, avatar_url, false);
+    }
+    pub fn push_with_avatar_history(
+        &self,
+        kind: &str,
+        user: &str,
+        text: &str,
+        avatar_url: &str,
+        history: bool,
+    ) {
+        // Dedupe returns None: the PREVIOUS event must not be
+        // mutated with this duplicate's avatar (1.0.41).
+        if let Some(seq) = self.push_inner(kind, user, text, history) {
+            if !avatar_url.is_empty() {
+                let avatar_url = avatar_url.to_string();
+                self.mutate_seq(seq, |e| e.avatar_url = avatar_url);
             }
         }
     }
     /// Record a real gift event with its platform gift id/count so
     /// Viewer Wishes and Alert Box can match on ids, not text.
     pub fn push_gift_full(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64, gift_name: &str, avatar_url: &str) {
-        self.push_gift(user, gift_id, gift_count, diamond_count);
-        if let Some(e) = self.state.lock().unwrap().events.last_mut() {
-            e.gift_name = gift_name.to_string();
-            e.avatar_url = avatar_url.to_string();
-            if !gift_name.is_empty() {
-                e.text = format!("sent {gift_name} x{}", gift_count.max(1));
-            }
+        self.push_gift_full_history(user, gift_id, gift_count, diamond_count, gift_name, avatar_url, false);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_gift_full_history(
+        &self,
+        user: &str,
+        gift_id: u64,
+        gift_count: u64,
+        diamond_count: u64,
+        gift_name: &str,
+        avatar_url: &str,
+        history: bool,
+    ) {
+        // Only the event this call actually inserted (by seq) is
+        // enriched; a deduped gift touches nothing (1.0.41).
+        if let Some(seq) =
+            self.push_gift_inner(user, gift_id, gift_count, diamond_count, history)
+        {
+            let gift_name = gift_name.to_string();
+            let avatar_url = avatar_url.to_string();
+            self.mutate_seq(seq, |e| {
+                if !gift_name.is_empty() {
+                    e.text = format!("sent {gift_name} x{}", gift_count.max(1));
+                    e.gift_name = gift_name;
+                }
+                if !avatar_url.is_empty() {
+                    e.avatar_url = avatar_url;
+                }
+            });
         }
     }
     pub fn push_gift(&self, user: &str, gift_id: u64, gift_count: u64, diamond_count: u64) {
-        let mut st = self.state.lock().unwrap();
+        let _ = self.push_gift_inner(user, gift_id, gift_count, diamond_count, false);
+    }
+    /// Gift push returning the inserted seq (`None` = deduped).
+    pub fn push_gift_seq(
+        &self,
+        user: &str,
+        gift_id: u64,
+        gift_count: u64,
+        diamond_count: u64,
+    ) -> Option<u64> {
+        self.push_gift_inner(user, gift_id, gift_count, diamond_count, false)
+    }
+    fn push_gift_inner(
+        &self,
+        user: &str,
+        gift_id: u64,
+        gift_count: u64,
+        diamond_count: u64,
+        history: bool,
+    ) -> Option<u64> {
+        let mut st = poison_lock(&self.state);
         if Self::is_duplicate(&mut st, "gift", user, &format!("{gift_id}x{gift_count}")) {
-            return;
+            return None;
         }
         st.next_seq += 1;
         let seq = st.next_seq;
@@ -1367,24 +1514,26 @@ impl LiveFeed {
             diamond_count,
             avatar_url: String::new(),
             gift_name: String::new(),
+            history,
         });
         if st.events.len() > 300 {
             let excess = st.events.len() - 300;
             st.events.drain(..excess);
         }
+        Some(seq)
     }
     pub fn disconnect(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut st = self.state.lock().unwrap();
+        let mut st = poison_lock(&self.state);
         st.connected = false;
         st.status = "Disconnected".into();
     }
     /// Connect to the live room of `username` (own account) and stream
     /// chat/gift/follow/like/viewer events over the webcast websocket.
     pub fn connect(&self, session: Session, username: String) {
-        let known = self.state.lock().unwrap().room_id.clone();
+        let known = poison_lock(&self.state).room_id.clone();
         self.connect_room(session, username, known);
     }
 
@@ -1426,49 +1575,71 @@ impl LiveFeed {
                         Ok(known_room_id.clone())
                     }
                 });
-                let result = resolved.and_then(|room_id| {
-                    {
-                        let mut st = feed.state.lock().unwrap();
-                        st.room_id = room_id.clone();
-                        st.status = "Room found, opening event stream...".into();
+                let result: Result<WsExit, (String, bool)> = match resolved {
+                    Ok(room_id) => {
+                        {
+                            let mut st = poison_lock(&feed.state);
+                            st.room_id = room_id.clone();
+                            st.status = "Room found, opening event stream...".into();
+                        }
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_webcast_ws(&feed, &session, &room_id)
+                        })) {
+                            Ok(r) => r,
+                            Err(_) => Err((
+                                "Live event thread panicked; reconnecting".into(),
+                                false,
+                            )),
+                        }
                     }
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_webcast_ws(&feed, &session, &room_id)
-                    })) {
-                        Ok(r) => r,
-                        Err(_) => Err(
-                            "Live event thread panicked; reconnecting".into(),
-                        ),
-                    }
-                });
+                    Err(e) => Err((e, false)),
+                };
                 if !alive(&feed) {
                     return;
                 }
-                match result {
-                    Ok(()) => {
-                        let mut st = feed.state.lock().unwrap();
-                        st.connected = false;
-                        st.status = "Live event stream closed".into();
+                // 1.0.41: a clean websocket close reconnects too
+                // (only manual stop / fatal errors end the feed),
+                // and a connection that proved stable (handshake +
+                // first frame, or 20 s connected) resets the
+                // attempt counter instead of marching to the cap
+                // across unrelated drops hours apart.
+                let (msg, stable, fatal) = match result {
+                    Ok(exit) => (
+                        "Live event stream closed".to_string(),
+                        exit.stable,
+                        false,
+                    ),
+                    Err((e, stable)) => {
+                        let fatal = live_feed_error_is_fatal(&e);
+                        (e, stable, fatal)
+                    }
+                };
+                match feed_reconnect_decision(attempt, stable, fatal) {
+                    None => {
+                        {
+                            let mut st = poison_lock(&feed.state);
+                            st.connected = false;
+                            st.status = msg.clone();
+                        }
+                        feed.push(
+                            "system",
+                            "",
+                            &format!("Live event stream ended: {msg}"),
+                        );
                         return;
                     }
-                    Err(e) => {
-                        attempt += 1;
-                        // Auth / not-live errors will not heal by retrying.
-                        let fatal = live_feed_error_is_fatal(&e) || attempt > 8;
-                        let mut st = feed.state.lock().unwrap();
-                        st.connected = false;
-                        st.status = e.clone();
-                        drop(st);
-                        if fatal {
-                            feed.push("system", "", &format!("Live event stream ended: {e}"));
-                            return;
+                    Some((next_attempt, delay)) => {
+                        attempt = next_attempt;
+                        {
+                            let mut st = poison_lock(&feed.state);
+                            st.connected = false;
+                            st.status = msg.clone();
                         }
-                        let delay = backoff_delay(attempt);
                         feed.push(
                             "system",
                             "",
                             &format!(
-                                "Live stream dropped ({e}); reconnecting in {}s...",
+                                "Live stream dropped ({msg}); reconnecting in {}s...",
                                 delay.as_secs()
                             ),
                         );
@@ -1492,6 +1663,34 @@ pub fn backoff_delay(attempt: u32) -> std::time::Duration {
     // URLs expire ~30s, so every retry re-signs from scratch).
     let secs = (10u64 << attempt.saturating_sub(1).min(3)).min(60);
     std::time::Duration::from_secs(secs)
+}
+
+/// How one websocket session ended (1.0.41). `stable` = handshake
+/// succeeded and at least one real frame arrived (or the socket
+/// stayed connected 20 s+), so the reconnect attempt counter
+/// resets instead of accumulating across unrelated drops.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WsExit {
+    pub stable: bool,
+}
+
+/// Reconnect decision (1.0.41), pure + tested: fatal errors stop;
+/// a stable session resets attempts to 1; clean closes reconnect
+/// like drops; more than 8 consecutive unstable failures stop.
+pub fn feed_reconnect_decision(
+    attempt: u32,
+    stable: bool,
+    fatal: bool,
+) -> Option<(u32, std::time::Duration)> {
+    if fatal {
+        return None;
+    }
+    let next = if stable { 1 } else { attempt + 1 };
+    if next > 8 {
+        None
+    } else {
+        Some((next, backoff_delay(next)))
+    }
 }
 
 fn auth_headers(session: &Session) -> Vec<(String, String)> {
@@ -1784,21 +1983,25 @@ fn fetch_ws_url(session: &Session, room_id: &str) -> Result<(String, String, Vec
     ))
 }
 
-fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(), String> {
+fn run_webcast_ws(
+    feed: &LiveFeed,
+    session: &Session,
+    room_id: &str,
+) -> Result<WsExit, (String, bool)> {
     {
-        let mut st = feed.state.lock().unwrap();
+        let mut st = poison_lock(&feed.state);
         st.status = "Signing live event websocket (Euler)...".into();
     }
     let (ws_url, ws_cookies, initial_messages, heartbeat_ms) =
-        fetch_ws_url(session, room_id)?;
+        fetch_ws_url(session, room_id).map_err(|e| (e, false))?;
     // parse wss://host/path?query
     let rest = ws_url.trim_start_matches("wss://");
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let tcp =
-        TcpStream::connect((host, 443)).map_err(|e| format!("Websocket connect failed: {e}"))?;
+    let tcp = TcpStream::connect((host, 443))
+        .map_err(|e| (format!("Websocket connect failed: {e}"), false))?;
     tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1806,25 +2009,30 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
         .with_root_certificates(roots)
         .with_no_client_auth();
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|_| "Invalid websocket host")?;
+        .map_err(|_| ("Invalid websocket host".to_string(), false))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| format!("TLS failed: {e}"))?;
+        .map_err(|e| (format!("TLS failed: {e}"), false))?;
     let mut io = rustls::StreamOwned::new(conn, tcp);
     let key = base64_encode(&[7u8; 16]);
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: echo-protocol\r\nUser-Agent: {USER_AGENT}\r\nCookie: {}\r\n\r\n",
         ws_cookies
     );
-    io.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    io.write_all(req.as_bytes())
+        .map_err(|e| (e.to_string(), false))?;
     io.flush().ok();
     // read handshake headers
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
         match io.read(&mut byte) {
-            Ok(0) => return Err("Websocket closed during handshake".into()),
+            Ok(0) => {
+                return Err(("Websocket closed during handshake".into(), false))
+            }
             Ok(_) => head.push(byte[0]),
-            Err(e) => return Err(format!("Websocket handshake failed: {e}")),
+            Err(e) => {
+                return Err((format!("Websocket handshake failed: {e}"), false))
+            }
         }
     }
     let head_text = String::from_utf8_lossy(&head).into_owned();
@@ -1841,7 +2049,7 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
                 }
             })
             .unwrap_or_default();
-        return Err(format!(
+        return Err((format!(
             "Live event websocket refused at handshake: {}{}",
             head_text.lines().next().unwrap_or(""),
             if reason.is_empty() {
@@ -1849,18 +2057,21 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
             } else {
                 format!(" ({reason})")
             }
-        ));
+        ), false));
     }
+    let connected_at = std::time::Instant::now();
+    let mut got_frame = false;
     {
-        let mut st = feed.state.lock().unwrap();
+        let mut st = poison_lock(&feed.state);
         st.connected = true;
         st.status = "Live Feed connected".into();
     }
     feed.push("system", "", "Live Feed connected.");
-    // Initial batch from the signing response is dispatched first
-    // (connector processInitialData), then im_enter_room + hb.
+    // Initial batch from the signing response is HISTORY
+    // (1.0.41): flagged as such so Adi AI/TTS/alerts never react
+    // to it as fresh events. Then im_enter_room + hb.
     for msg in &initial_messages {
-        dispatch_webcast_message(feed, msg);
+        dispatch_webcast_message(feed, msg, true);
     }
     let room_num: u64 = room_id.parse().unwrap_or(0);
     let _ = ws_write_frame(&mut io, 2, &enter_room_frame(room_num));
@@ -1876,7 +2087,13 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
     let mut frag: Vec<u8> = Vec::new();
     let mut frag_opcode: u8 = 0;
     while !feed.stop.load(std::sync::atomic::Ordering::SeqCst) {
-        let Some((raw_opcode, payload)) = ws_read_frame(&mut io)? else {
+        let frame = ws_read_frame(&mut io).map_err(|e| {
+            (
+                e,
+                got_frame || connected_at.elapsed() >= Duration::from_secs(20),
+            )
+        })?;
+        let Some((raw_opcode, payload)) = frame else {
             break;
         };
         if last_hb.elapsed() >= hb_interval {
@@ -1885,12 +2102,16 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
             last_hb = std::time::Instant::now();
         }
         if last_frame.elapsed() > Duration::from_secs(35) {
-            return Err("Live event websocket silent 35s, reconnecting".into());
+            return Err((
+                "Live event websocket silent 35s, reconnecting".into(),
+                got_frame || connected_at.elapsed() >= Duration::from_secs(20),
+            ));
         }
         if raw_opcode == 0xFF {
             continue;
         }
         last_frame = std::time::Instant::now();
+        got_frame = true;
         let fin = raw_opcode & 0x80 != 0;
         let opcode = raw_opcode & 0x0f;
         match opcode {
@@ -1922,7 +2143,11 @@ fn run_webcast_ws(feed: &LiveFeed, session: &Session, room_id: &str) -> Result<(
             _ => {}
         }
     }
-    Ok(())
+    // Clean close (or manual stop): caller reconnects unless the
+    // feed was stopped; stable resets its attempt counter.
+    Ok(WsExit {
+        stable: got_frame || connected_at.elapsed() >= Duration::from_secs(20),
+    })
 }
 
 pub(crate) fn ws_read_frame(io: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>, String> {
@@ -2068,7 +2293,7 @@ pub fn heartbeat_frame(room_id: u64, seq: u64) -> Vec<u8> {
     proto_varint_field(&mut payload, 2, seq);
     push_frame("hb", &payload, 0)
 }
-fn dispatch_webcast_message(feed: &LiveFeed, msg: &[u8]) {
+fn dispatch_webcast_message(feed: &LiveFeed, msg: &[u8], history: bool) {
     let mf = proto_decode(msg);
     let Some(mtype) = proto_string(&mf, 1) else {
         return;
@@ -2076,7 +2301,7 @@ fn dispatch_webcast_message(feed: &LiveFeed, msg: &[u8]) {
     let Some(body) = proto_bytes(&mf, 2) else {
         return;
     };
-    handle_live_message(feed, &mtype, body);
+    handle_live_message(feed, &mtype, body, history);
 }
 /// Returns an ack frame to send when the batch asks for one.
 fn handle_push_frame(feed: &LiveFeed, data: &[u8]) -> Option<Vec<u8>> {
@@ -2106,7 +2331,7 @@ fn handle_push_frame(feed: &LiveFeed, data: &[u8]) -> Option<Vec<u8>> {
     }
     let result = parse_fetch_result(&payload);
     for msg in &result.messages {
-        dispatch_webcast_message(feed, msg);
+        dispatch_webcast_message(feed, msg, false);
     }
     if result.need_ack {
         let ack_payload = if result.internal_ext.is_empty() {
@@ -2209,14 +2434,14 @@ fn gift_name_scan(body: &[u8]) -> String {
     scan(body, 0).unwrap_or_default()
 }
 
-fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
+fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8], history: bool) {
     let f = proto_decode(body);
     match mtype {
         "WebcastChatMessage" => {
             let user = user_name(&f, 2);
             let text = proto_string(&f, 3).unwrap_or_default();
             if !text.is_empty() {
-                feed.push_with_avatar("chat", &user, &text, &user_avatar(&f, 2));
+                feed.push_with_avatar_history("chat", &user, &text, &user_avatar(&f, 2), history);
             }
         }
         "WebcastGiftMessage" => {
@@ -2225,7 +2450,7 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             let count = proto_varint(&f, 5).unwrap_or(1);
             // diamond_count stays 0 here: the value comes from the
             // room gift catalog (fetch_gift_catalog), not a guess.
-            feed.push_gift_full(&user, gift_id, count, 0, &gift_name_scan(body), &user_avatar(&f, 7));
+            feed.push_gift_full_history(&user, gift_id, count, 0, &gift_name_scan(body), &user_avatar(&f, 7), history);
         }
         "WebcastSocialMessage" => {
             // Follow vs share is decided by common.displayText.key
@@ -2238,13 +2463,13 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             } else {
                 "followed the host"
             };
-            feed.push_with_avatar(kind, &user, text, &user_avatar(&f, 2));
+            feed.push_with_avatar_history(kind, &user, text, &user_avatar(&f, 2), history);
         }
         "WebcastLikeMessage" => {
             let count = proto_varint(&f, 2).unwrap_or(1);
             let total = proto_varint(&f, 3).unwrap_or(0);
             {
-                let mut st = feed.state.lock().unwrap();
+                let mut st = poison_lock(&feed.state);
                 if total > 0 {
                     st.likes = total;
                 } else {
@@ -2253,15 +2478,19 @@ fn handle_live_message(feed: &LiveFeed, mtype: &str, body: &[u8]) {
             }
             // User is field 5; Adi AI aggregates bursts, never spams.
             let user = user_name(&f, 5);
-            feed.push("like", &user, &count.to_string());
+            if history {
+                let _ = feed.push_history("like", &user, &count.to_string());
+            } else {
+                feed.push("like", &user, &count.to_string());
+            }
         }
         "WebcastMemberMessage" => {
             let user = user_name(&f, 2);
-            feed.push_with_avatar("join", &user, "joined", &user_avatar(&f, 2));
+            feed.push_with_avatar_history("join", &user, "joined", &user_avatar(&f, 2), history);
         }
         "WebcastRoomUserSeqMessage" => {
             if let Some(viewers) = proto_varint(&f, 3).or_else(|| proto_varint(&f, 2)) {
-                feed.state.lock().unwrap().viewers = viewers;
+                poison_lock(&feed.state).viewers = viewers;
             }
         }
         _ => {}
@@ -3157,17 +3386,18 @@ impl ViewerWishes {
             return false;
         }
         let count = gift_count.max(1);
-        let pts = if diamond_count > 0 {
-            diamond_count * count
-        } else {
-            count
-        };
+        // Unknown diamond value adds ZERO points (1.0.41): the
+        // gift count is real and tallied, but coins are never
+        // invented as 1-per-gift.
+        let pts = diamond_count.saturating_mul(count);
         *self.points.entry(gift_id).or_default() += pts;
         *self.counts.entry(gift_id).or_default() += count;
         true
     }
     pub fn apply_event(&mut self, event: &LiveEvent) -> bool {
-        event.kind == "gift"
+        // History gifts (initial batch) never vote (1.0.41).
+        !event.history
+            && event.kind == "gift"
             && self.apply_gift(event.gift_id, event.gift_count, event.diamond_count)
     }
     /// Standings, most points first (stable by option order on ties).
@@ -4029,12 +4259,13 @@ mod platform_gap_tests {
         assert!(!w.apply_gift(1, 3, 10)); // not started yet
         w.start();
         assert!(w.apply_gift(1, 3, 10)); // 30 points
-        assert!(w.apply_gift(2, 5, 0)); // unknown value: count points
+        assert!(w.apply_gift(2, 5, 0)); // unknown value: zero points, count kept
         assert!(!w.apply_gift(99, 1, 100)); // unmapped gift
         let board = w.leaderboard();
         assert_eq!(board[0].label, "Dance");
         assert_eq!(board[0].points, 30);
-        assert_eq!(board[1].points, 5);
+        assert_eq!(board[1].points, 0, "unknown value must not invent coins");
+        assert_eq!(board[1].gift_count, 5);
         assert_eq!(
             recommended_wish_layout(true, true),
             WishGiftBarLayout::Vertical
@@ -4213,7 +4444,64 @@ mod dedupe_tests {
         feed.push_gift("Rina", 5655, 1, 1);
         feed.push_gift("Rina", 5655, 2, 1); // combo grows: distinct
         feed.push("chat", "Rina", "beda teks");
-        let st = feed.state.lock().unwrap();
+        let st = poison_lock(&feed.state);
         assert_eq!(st.events.len(), 6, "events: {:?}", st.events.iter().map(|e| &e.kind).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn deduped_gift_and_avatar_never_mutate_previous_event() {
+        let feed = LiveFeed::new();
+        // First gift lands with its name/avatar.
+        feed.push_gift_full("Rina", 5655, 1, 1, "Rose", "https://a/1.png");
+        // Duplicate (same user/id/count) with DIFFERENT name/avatar
+        // must be dropped without touching the first event.
+        feed.push_gift_full("Rina", 5655, 1, 1, "Galaxy", "https://a/2.png");
+        // Same for chat avatar enrichment.
+        feed.push_with_avatar("chat", "Budi", "halo", "https://a/b1.png");
+        feed.push_with_avatar("chat", "Budi", "halo", "https://a/b2.png");
+        let st = poison_lock(&feed.state);
+        assert_eq!(st.events.len(), 2);
+        assert_eq!(st.events[0].gift_name, "Rose");
+        assert_eq!(st.events[0].avatar_url, "https://a/1.png");
+        assert_eq!(st.events[0].text, "sent Rose x1");
+        assert_eq!(st.events[1].avatar_url, "https://a/b1.png");
+        drop(st);
+        // push returns seq / None on dedupe.
+        assert!(feed.push_seq("chat", "Sari", "hai").is_some());
+        assert!(feed.push_seq("chat", "Sari", "hai").is_none());
+        assert!(feed.push_gift_seq("Sari", 7, 1, 5).is_some());
+        assert!(feed.push_gift_seq("Sari", 7, 1, 5).is_none());
+    }
+
+    #[test]
+    fn history_events_flagged_and_never_count_goal() {
+        let feed = LiveFeed::new();
+        let _ = feed.push_history("chat", "Rina", "pesan lama");
+        feed.push_gift_full_history("Rina", 5655, 3, 10, "Rose", "", true);
+        feed.push_gift_full("Budi", 5655, 2, 0, "Rose", ""); // unknown value
+        feed.push_gift_full("Sari", 5655, 2, 10, "Rose", ""); // known value
+        let st = poison_lock(&feed.state);
+        assert!(st.events[0].history && st.events[1].history);
+        assert!(!st.events[2].history && !st.events[3].history);
+        // History gift: 0. Unknown value: 0. Known: 10 x 2.
+        assert_eq!(st.events[1].goal_coins(), 0);
+        assert_eq!(st.events[2].goal_coins(), 0);
+        assert_eq!(st.events[3].goal_coins(), 20);
+    }
+
+    #[test]
+    fn feed_reconnect_decision_resets_after_stable() {
+        // Unstable failures climb, cap at 8.
+        assert_eq!(feed_reconnect_decision(0, false, false).unwrap().0, 1);
+        assert_eq!(feed_reconnect_decision(7, false, false).unwrap().0, 8);
+        assert!(feed_reconnect_decision(8, false, false).is_none());
+        // Stable session (first frame seen) resets to attempt 1,
+        // even after many prior failures; clean close reconnects.
+        let (next, delay) = feed_reconnect_decision(8, true, false).unwrap();
+        assert_eq!(next, 1);
+        assert_eq!(delay, backoff_delay(1));
+        // Fatal never reconnects, stable or not.
+        assert!(feed_reconnect_decision(0, true, true).is_none());
+        assert!(feed_reconnect_decision(0, false, true).is_none());
     }
 }

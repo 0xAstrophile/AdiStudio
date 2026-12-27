@@ -735,8 +735,14 @@ pub struct ProChain {
     eq_cfg: (f32, f32, f32),
     makeup_gain: f32,
     denoise: Box<nnnoiseless::DenoiseState<'static>>,
+    // 1.0.41: cursor queues (consumed prefix tracked by *_pos,
+    // compacted once per call) instead of drain(..480).collect()
+    // per RNNoise frame + remove(0) per output sample (O(n^2)
+    // memmove on every mic drain).
     denoise_in: Vec<f32>,
+    denoise_in_pos: usize,
     denoise_out: Vec<f32>,
+    denoise_out_pos: usize,
 }
 impl ProChain {
     pub fn new(cfg: ProAudio) -> Self {
@@ -754,7 +760,9 @@ impl ProChain {
             makeup_gain: 1.0,
             denoise: nnnoiseless::DenoiseState::new(),
             denoise_in: Vec::new(),
+            denoise_in_pos: 0,
             denoise_out: Vec::new(),
+            denoise_out_pos: 0,
         }
     }
     fn refresh_eq(&mut self) {
@@ -777,23 +785,60 @@ impl ProChain {
         for pair in pcm.chunks_exact(2) {
             self.denoise_in.push((pair[0] + pair[1]) * 0.5 * 32768.0);
         }
-        while self.denoise_in.len() >= FRAME {
-            let chunk: Vec<f32> = self.denoise_in.drain(..FRAME).collect();
+        // Same frames, same float ops, same order as before --
+        // only the queue mechanics changed (slice by cursor, no
+        // per-frame collect, no remove(0) per sample).
+        while self.denoise_in.len() - self.denoise_in_pos >= FRAME {
             let mut out = [0f32; FRAME];
-            self.denoise.process_frame(&mut out, &chunk);
+            let start = self.denoise_in_pos;
+            self.denoise
+                .process_frame(&mut out, &self.denoise_in[start..start + FRAME]);
+            self.denoise_in_pos += FRAME;
             self.denoise_out.extend(out.iter().map(|v| v / 32768.0));
         }
         for pair in pcm.chunks_exact_mut(2) {
-            let v = if self.denoise_out.is_empty() {
-                0.0
+            let v = if self.denoise_out_pos < self.denoise_out.len() {
+                let v = self.denoise_out[self.denoise_out_pos];
+                self.denoise_out_pos += 1;
+                v
             } else {
-                self.denoise_out.remove(0)
+                0.0
             };
             pair[0] = v;
             pair[1] = v;
         }
+        // Compact the consumed prefixes once per call. The
+        // remainders are sub-frame (in) / bounded (out), so this
+        // memmove is tiny next to the old per-sample remove(0).
+        if self.denoise_in_pos > 0 {
+            self.denoise_in.drain(..self.denoise_in_pos);
+            self.denoise_in_pos = 0;
+        }
+        if self.denoise_out_pos > 0 {
+            self.denoise_out.drain(..self.denoise_out_pos);
+            self.denoise_out_pos = 0;
+        }
     }
-    pub fn process_mic(&mut self, pcm: &mut [f32]) -> f32 {
+    /// `mic_muted_or_absent`: caller (audio::drain_tracks) knows
+    /// the mic bus is muted, gain-zero, or had no real mic
+    /// samples this drain (no mic / silent capture -- the common
+    /// Adi AI case, where only TTS speaks). 1.0.41: then RNNoise
+    /// (and the rest of the chain) is skipped entirely instead
+    /// of denoising digital silence every drain; output is
+    /// exact zeros and any queued pre-mute denoise tail is
+    /// dropped so unmuting never replays a stale fragment.
+    /// TTS/desktop/extras buses never pass through here, so
+    /// their sound is unchanged.
+    pub fn process_mic(&mut self, pcm: &mut [f32], mic_muted_or_absent: bool) -> f32 {
+        if mic_muted_or_absent {
+            pcm.fill(0.0);
+            self.denoise_in.clear();
+            self.denoise_in_pos = 0;
+            self.denoise_out.clear();
+            self.denoise_out_pos = 0;
+            self.gain_reduction_db = 0.0;
+            return 0.0;
+        }
         if self.cfg.noise_suppression {
             self.denoise_mic(pcm);
         }
@@ -4014,13 +4059,104 @@ mod tests {
                 ((seed as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.1
             }).collect();
             rms_in += pcm.iter().map(|v| v * v).sum::<f32>();
-            chain.process_mic(&mut pcm);
+            chain.process_mic(&mut pcm, false);
             rms_out += pcm.iter().map(|v| v * v).sum::<f32>();
             n += pcm.len();
         }
         let (ri, ro) = ((rms_in / n as f32).sqrt(), (rms_out / n as f32).sqrt());
         assert!(ro < ri * 0.7, "fan noise not reduced: in {ri} out {ro}");
     }
+
+    #[test]
+    fn rnnoise_muted_or_absent_is_exact_zero_and_skips() {
+        // 1.0.41: muted/absent mic must not run RNNoise on
+        // silence (or replay its queued tail): exact zeros,
+        // peak 0, queues dropped.
+        let cfg = ProAudio {
+            enabled: true,
+            noise_suppression: true,
+            ..Default::default()
+        };
+        let mut chain = ProChain::new(cfg);
+        // Build up denoise state + queued samples unmuted first.
+        let mut seed = 0x9e3779b9u32;
+        for _ in 0..20 {
+            let mut pcm: Vec<f32> = (0..3200)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    ((seed as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.5
+                })
+                .collect();
+            chain.process_mic(&mut pcm, false);
+        }
+        // Muted drain (even with loud samples in the buffer):
+        let mut pcm = vec![0.9f32; 3200];
+        let peak = chain.process_mic(&mut pcm, true);
+        assert_eq!(peak, 0.0);
+        assert!(pcm.iter().all(|v| *v == 0.0), "muted mic not zero");
+        assert!(chain.denoise_in.is_empty() && chain.denoise_out.is_empty());
+        assert_eq!((chain.denoise_in_pos, chain.denoise_out_pos), (0, 0));
+        // Absent-mic drains (digital silence) stay exact zero too.
+        for _ in 0..10 {
+            let mut silence = vec![0f32; 3200];
+            assert_eq!(chain.process_mic(&mut silence, true), 0.0);
+            assert!(silence.iter().all(|v| *v == 0.0));
+        }
+    }
+
+    #[test]
+    fn denoise_cursor_matches_old_queue_reference() {
+        // 1.0.41 cursor queues must be sample-identical to the
+        // old drain(..480).collect() + remove(0) implementation,
+        // across awkward drain sizes around the 480 frame.
+        const FRAME: usize = nnnoiseless::FRAME_SIZE;
+        let cfg = ProAudio {
+            noise_suppression: true,
+            ..Default::default()
+        };
+        let mut chain = ProChain::new(cfg);
+        let mut ref_state = nnnoiseless::DenoiseState::new();
+        let (mut ref_in, mut ref_out): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        let mut seed = 0x2545f491u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            ((seed as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.4
+        };
+        for frames in [100usize, 479, 1, 480, 1600, 333, 960, 17, 2400, 481] {
+            let input: Vec<f32> = (0..frames * 2).map(|_| next()).collect();
+            let mut got = input.clone();
+            chain.process_mic(&mut got, false);
+            // Old implementation, verbatim mechanics:
+            let mut want = input;
+            for pair in want.chunks_exact(2) {
+                ref_in.push((pair[0] + pair[1]) * 0.5 * 32768.0);
+            }
+            while ref_in.len() >= FRAME {
+                let chunk: Vec<f32> = ref_in.drain(..FRAME).collect();
+                let mut out = [0f32; FRAME];
+                ref_state.process_frame(&mut out, &chunk);
+                ref_out.extend(out.iter().map(|v| v / 32768.0));
+            }
+            for pair in want.chunks_exact_mut(2) {
+                let v = if ref_out.is_empty() {
+                    0.0
+                } else {
+                    ref_out.remove(0)
+                };
+                pair[0] = v;
+                pair[1] = v;
+            }
+            assert_eq!(got.len(), want.len());
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "frames={frames} sample {i}");
+            }
+        }
+    }
+
 
     #[test]
     fn pro_audio_gate_comp_limiter_ducking() {
@@ -4038,7 +4174,7 @@ mod tests {
                 [s, s]
             })
             .collect();
-        let peak = chain.process_mic(&mut mic);
+        let peak = chain.process_mic(&mut mic, false);
         assert!(peak <= db_to_lin(-1.5) + 0.02, "peak {peak}");
         assert!(
             chain.gain_reduction_db > 1.0,
@@ -4053,7 +4189,7 @@ mod tests {
         assert!(chain.duck_gain_db() < -6.0);
         // gate: silence-ish noise below threshold is attenuated
         let mut quiet = vec![0.001f32; 48000 * 2];
-        let qpeak = chain.process_mic(&mut quiet);
+        let qpeak = chain.process_mic(&mut quiet, false);
         assert!(qpeak < 0.001, "gate peak {qpeak}");
     }
 
@@ -4354,7 +4490,7 @@ mod loudness_tests {
         let mut last_rms = 0.0f32;
         for _ in 0..200 {
             let mut pcm: Vec<f32> = (0..960).map(|i| 0.02 * ((i as f32) * 0.1).sin()).collect();
-            chain.process_mic(&mut pcm);
+            chain.process_mic(&mut pcm, false);
             last_rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
         }
         assert!(last_rms > 0.08, "makeup should raise level, rms={last_rms}");

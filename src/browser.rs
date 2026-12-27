@@ -672,19 +672,28 @@ fn session_inner(
                 );
             }
         }
-        let msg = match cdp.next_message(Duration::from_millis(50)) {
+        let mut msg = match cdp.next_message(Duration::from_millis(50)) {
             Ok(Some(m)) => m,
             Ok(None) => continue, // timeout tick: re-check stop/control
             Err(e) => return Err(e),
         };
+        // 1.0.41: take params out by remove, never cloned -- a
+        // screencastFrame params object carries the whole base64
+        // frame, so cloning it copied the frame every tick.
+        let mut params = msg
+            .as_object_mut()
+            .and_then(|o| o.remove("params"))
+            .unwrap_or_default();
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
         if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
             eprintln!("[browser-debug] event: {method}");
         }
         match method {
             "Page.screencastFrame" => {
-                let params = msg.get("params").cloned().unwrap_or_default();
-                let session_id = params.get("sessionId").cloned().unwrap_or_default();
+                let session_id = params
+                    .as_object_mut()
+                    .and_then(|o| o.remove("sessionId"))
+                    .unwrap_or_default();
                 // Uncapped: ack first so the browser paints the next
                 // frame while we decode this one (throughput =
                 // max(paint, decode), not the sum). Capped: ack after
@@ -695,8 +704,10 @@ fn session_inner(
                         serde_json::json!({ "sessionId": session_id }),
                     )?;
                 }
-                if let Some(data) = params.get("data").and_then(|v| v.as_str()) {
-                    if let Some(bytes) = base64_decode(data) {
+                if let Some(serde_json::Value::String(data)) =
+                    params.as_object_mut().and_then(|o| o.remove("data"))
+                {
+                    if let Some(bytes) = base64_decode(&data) {
                         if let Ok(img) = image::load_from_memory(&bytes) {
                             let rgba = img.into_rgba8(); // 1.0.39: no extra copy
                             let (w, h) = (rgba.width(), rgba.height());
@@ -766,14 +777,15 @@ fn session_inner(
                 }
             }
             "Runtime.bindingCalled" => {
-                let params = msg.get("params").cloned().unwrap_or_default();
                 if params.get("name").and_then(|v| v.as_str()) == Some("adiAudio") {
-                    if let Some(payload) = params.get("payload").and_then(|v| v.as_str()) {
+                    if let Some(serde_json::Value::String(payload)) =
+                        params.as_object_mut().and_then(|o| o.remove("payload"))
+                    {
                         if payload.starts_with("DIAG") {
                             if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
                                 eprintln!("[browser-audio] {payload}");
                             }
-                        } else if let Some(bytes) = base64_decode(payload) {
+                        } else if let Some(bytes) = base64_decode(&payload) {
                             if bytes.len() >= 8 && bytes.len() % 4 == 0 {
                                 let samples: Vec<f32> = bytes
                                     .chunks_exact(4)
@@ -1170,7 +1182,7 @@ impl Cdp {
         loop {
             match self.ws.next_text(Duration::from_millis(250))? {
                 Some(text) => {
-                    let v: serde_json::Value =
+                    let mut v: serde_json::Value =
                         serde_json::from_str(&text).map_err(|e| format!("bad CDP message: {e}"))?;
                     if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
                         if let Some(err) = v.get("error") {
@@ -1181,7 +1193,11 @@ impl Cdp {
                                     .unwrap_or("unknown error")
                             ));
                         }
-                        return Ok(v.get("result").cloned().unwrap_or_default());
+                        // 1.0.41: remove, not cloned (same as params).
+                        return Ok(v
+                            .as_object_mut()
+                            .and_then(|o| o.remove("result"))
+                            .unwrap_or_default());
                     }
                     if v.get("method").is_some() {
                         self.queued_events.push(v);

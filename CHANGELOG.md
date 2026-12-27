@@ -3,6 +3,34 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.41
+- Anti-lag: RNNoise denoise no longer runs when the mic is muted or
+  absent (the target laptop has no microphone) and its O(n^2) queue
+  is now a cursor; compose fills are row-slice/memcpy
+  (pixel-identical), NV12 conversion for the hardware encoder is
+  parallel-banded (byte-identical), and browser stage frames no
+  longer clone the whole base64 CDP payload per frame.
+- Stability: Gemini replies have a 12-second total deadline, at
+  most 2 keys x 2 models per utterance, network circuit breaker,
+  empty/safety answers are not retried, stale replies from a
+  previous session are dropped, and the panel only claims a model
+  after a proven answer. RTMP reconnect results from an old
+  session are discarded (generation guard), Stop Record no longer
+  kills a reconnecting stream, Live Feed reconnects after clean
+  closes and resets its failure count after a stable connection,
+  initial history events are no longer reacted to as fresh, gift
+  dedupe cannot mutate another viewer's event, and unknown-value
+  gifts no longer inflate the gift goal. Poisoned locks recover
+  instead of cascading panics.
+- UI clarity: Go LIVE closes Manage Broadcast/Settings, a
+  persistent "Room ready" status shows after room creation, the
+  main TikTok login button is first in Sign In, Manage update
+  buttons only enable while LIVE with empty-title validation,
+  Add Source explains why Add is disabled (empty image/scene path
+  can no longer be added), and the pre-LIVE checklist is bilingual
+  with a real "checking internet" state and "Go LIVE anyway".
+- 199 tests passed. Server-built; laptop/LIVE proof still pending.
+
 ## 1.0.40
 - Hardware encoder (AMD Vega / AMF, Quick Sync, NVENC) honesty +
   performance: Settings no longer enumerates Media Foundation

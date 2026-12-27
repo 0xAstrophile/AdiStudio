@@ -15,6 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Poison-tolerant lock (1.0.41): stats/config/providers must keep
+/// working after any single thread panic, never cascade.
+pub(crate) fn poison_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone)]
 pub struct EngineConfig {
     pub profile: Profile,
@@ -199,8 +205,76 @@ impl Engine {
     }
 }
 
+/// Reconnect result tagged with the generation + target it was
+/// spawned for (1.0.41).
+type ReconnectRx =
+    std::sync::mpsc::Receiver<(u64, (String, String), Result<RtmpSink, String>)>;
+
+/// True only when a reconnect result still belongs to the
+/// current session: same generation AND same target AND the
+/// user still wants that target (1.0.41). Stop/Start/target
+/// changes bump the generation, so stale results drop here.
+pub fn reconnect_result_current(
+    current_gen: u64,
+    result_gen: u64,
+    current_target: &Option<(String, String)>,
+    result_target: &(String, String),
+) -> bool {
+    current_gen == result_gen
+        && current_target.as_ref() == Some(result_target)
+}
+
+/// What StartStream should do for one output (1.0.41), pure +
+/// tested: same target already live/reconnecting = no-op;
+/// different target = retire the old session safely first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartAction {
+    NoOp,
+    Connect,
+    ReplaceTarget,
+}
+pub fn start_stream_action(
+    live_or_reconnecting: bool,
+    current_target: &Option<(String, String)>,
+    wanted: &(String, String),
+) -> StartAction {
+    match current_target {
+        Some(t) if t == wanted && live_or_reconnecting => StartAction::NoOp,
+        Some(t) if t != wanted && live_or_reconnecting => {
+            StartAction::ReplaceTarget
+        }
+        _ => StartAction::Connect,
+    }
+}
+
+/// An output survives StopRecord while any stream session is
+/// live OR reconnecting (1.0.41): StopRecord must never kill a
+/// reconnecting stream by dropping its Output.
+pub fn output_keeps_streaming(
+    rtmp: bool,
+    youtube: bool,
+    stream_target: bool,
+    youtube_target: bool,
+) -> bool {
+    rtmp || youtube || stream_target || youtube_target
+}
+
+/// Program scene with empty-profile safety (1.0.41): a profile
+/// with zero scenes renders the empty fallback, never panics
+/// on `scenes[0]`.
+pub fn program_scene_or_empty<'a>(
+    scenes: &'a [Scene],
+    program_scene: usize,
+    empty: &'a Scene,
+) -> &'a Scene {
+    scenes
+        .get(program_scene)
+        .or_else(|| scenes.first())
+        .unwrap_or(empty)
+}
+
 fn log_event(stats: &SharedStats, msg: String) {
-    let mut st = stats.lock().unwrap();
+    let mut st = poison_lock(&stats);
     st.events.push(msg);
     if st.events.len() > 100 {
         st.events.remove(0);
@@ -245,10 +319,15 @@ struct Output {
     youtube_target: Option<(String, String)>,
     reconnect_at: Option<Instant>,
     reconnect_attempt: u32,
-    reconnect_rx: Option<std::sync::mpsc::Receiver<Result<RtmpSink, String>>>,
+    /// 1.0.41 generation guard: bumped on Stop / target change.
+    /// A reconnect result carrying an older generation (or a
+    /// different target) is dropped, never installed.
+    stream_gen: u64,
+    reconnect_rx: Option<ReconnectRx>,
     youtube_reconnect_at: Option<Instant>,
     youtube_reconnect_attempt: u32,
-    youtube_reconnect_rx: Option<std::sync::mpsc::Receiver<Result<RtmpSink, String>>>,
+    youtube_gen: u64,
+    youtube_reconnect_rx: Option<ReconnectRx>,
     force_keyframe: bool,
     /// 1.0.38 idle compose cache: (key, frame) reused while the
     /// capture frame + HUD are unchanged and Adi AI is not
@@ -353,9 +432,11 @@ impl Output {
             youtube_target: None,
             reconnect_at: None,
             reconnect_attempt: 0,
+            stream_gen: 0,
             reconnect_rx: None,
             youtube_reconnect_at: None,
             youtube_reconnect_attempt: 0,
+            youtube_gen: 0,
             youtube_reconnect_rx: None,
             force_keyframe: false,
             compose_cache: None,
@@ -500,7 +581,7 @@ fn ensure_output(
             true
         }
         Err(e) => {
-            stats.lock().unwrap().last_error = Some(e);
+            poison_lock(&stats).last_error = Some(e);
             false
         }
     }
@@ -588,7 +669,7 @@ fn run_engine(
                     return;
                 }
                 Ok(EngineCmd::StartRecord(path)) => {
-                    let profile = config.lock().unwrap().profile.clone();
+                    let profile = poison_lock(&config).profile.clone();
                     let primary_ok =
                         ensure_output(&mut outputs, &profile, profile.orientation, &stats);
                     if !primary_ok {
@@ -596,7 +677,7 @@ fn run_engine(
                         // Foundation encoder exists: ensure_output
                         // already set last_error. Do not claim to be
                         // recording when nothing is.
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.recording = false;
                         st.dual_recording = false;
                         st.warning = None;
@@ -640,7 +721,7 @@ fn run_engine(
                         profile.language_id,
                     );
                     {
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.recording = true;
                         st.warning = warning.clone();
                         st.record_secs = 0;
@@ -674,18 +755,28 @@ fn run_engine(
                     for out in outputs.iter_mut() {
                         finish_recording(out, &stats);
                     }
-                    outputs.retain(|o| o.rtmp.is_some());
-                    let mut st = stats.lock().unwrap();
+                    // 1.0.41: keep outputs whose stream is live
+                    // OR reconnecting (target kept); StopRecord
+                    // must not kill a reconnecting LIVE.
+                    outputs.retain(|o| {
+                        output_keeps_streaming(
+                            o.rtmp.is_some(),
+                            o.youtube.is_some(),
+                            o.stream_target.is_some(),
+                            o.youtube_target.is_some(),
+                        )
+                    });
+                    let mut st = poison_lock(&stats);
                     st.dual_recording = false;
                     st.warning = None;
                 }
                 Ok(EngineCmd::StartStream { url, key, youtube }) => {
                     {
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.stream_connecting = true;
                         st.stream_stage = "Menyiapkan encoder...".into();
                     }
-                    let profile = config.lock().unwrap().profile.clone();
+                    let profile = poison_lock(&config).profile.clone();
                     ensure_output(&mut outputs, &profile, profile.orientation, &stats);
                     if profile.dual_output {
                         ensure_output(
@@ -697,11 +788,8 @@ fn run_engine(
                     }
                     let mut any_streaming = false;
                     let mut dual_streaming = false;
+                    let mut started_new = false;
                     for out in outputs.iter_mut() {
-                        if out.rtmp.is_some() {
-                            any_streaming = true;
-                            continue;
-                        }
                         let is_primary = out.orientation == profile.orientation;
                         let (u, k) = if is_primary {
                             (url.clone(), key.clone())
@@ -709,10 +797,45 @@ fn run_engine(
                             // second orientation: full URL incl. key, or URL + same key
                             (profile.dual_rtmp_url.clone(), key.clone())
                         } else {
+                            if out.rtmp.is_some() || out.stream_target.is_some() {
+                                any_streaming = true;
+                            }
                             continue;
                         };
+                        // 1.0.41: Start during reconnect with the
+                        // same target is a no-op (no second
+                        // connect, attempt counter untouched); a
+                        // different target retires the old session
+                        // (generation bump drops its results).
+                        let live_or_reconnecting = out.rtmp.is_some()
+                            || out.reconnect_rx.is_some()
+                            || out.reconnect_at.is_some();
+                        match start_stream_action(
+                            live_or_reconnecting,
+                            &out.stream_target,
+                            &(u.clone(), k.clone()),
+                        ) {
+                            StartAction::NoOp => {
+                                any_streaming = true;
+                                if !is_primary {
+                                    dual_streaming = true;
+                                }
+                                continue;
+                            }
+                            StartAction::ReplaceTarget => {
+                                out.stream_gen += 1;
+                                out.rtmp = None;
+                                out.headers_sent = false;
+                                out.reconnect_rx = None;
+                                out.reconnect_at = None;
+                                out.reconnect_attempt = 0;
+                            }
+                            StartAction::Connect => {}
+                        }
+                        out.stream_gen += 1;
+                        started_new = true;
                         out.stream_target = Some((u.clone(), k.clone()));
-                        stats.lock().unwrap().stream_stage =
+                        poison_lock(&stats).stream_stage =
                             "Menghubungkan ke server LIVE...".into();
                         match rtmp::parse_url(&u, &k)
                             .and_then(|parsed| RtmpClient::connect(&parsed))
@@ -739,7 +862,7 @@ fn run_engine(
                                 out.reconnect_attempt = 1;
                                 out.reconnect_at =
                                     Some(Instant::now() + reconnect_backoff(0));
-                                let mut st = stats.lock().unwrap();
+                                let mut st = poison_lock(&stats);
                                 st.last_error = Some(e.clone());
                                 st.stream_reconnecting = true;
                                 st.stream_reconnect_attempt = 1;
@@ -758,9 +881,26 @@ fn run_engine(
                             .iter_mut()
                             .find(|o| o.orientation == profile.orientation)
                         {
-                            if out.youtube.is_none() {
-                                out.youtube_target =
-                                    Some((yt_url.clone(), yt_key.clone()));
+                            let yt_wanted = (yt_url.clone(), yt_key.clone());
+                            let yt_live = out.youtube.is_some()
+                                || out.youtube_reconnect_rx.is_some()
+                                || out.youtube_reconnect_at.is_some();
+                            match start_stream_action(
+                                yt_live,
+                                &out.youtube_target,
+                                &yt_wanted,
+                            ) {
+                                StartAction::NoOp => {}
+                                action => {
+                                    if action == StartAction::ReplaceTarget {
+                                        out.youtube = None;
+                                        out.youtube_headers_sent = false;
+                                        out.youtube_reconnect_rx = None;
+                                        out.youtube_reconnect_at = None;
+                                        out.youtube_reconnect_attempt = 0;
+                                    }
+                                    out.youtube_gen += 1;
+                                    out.youtube_target = Some(yt_wanted);
                                 match rtmp::parse_url(yt_url, yt_key)
                                     .and_then(|parsed| RtmpClient::connect(&parsed))
                                 {
@@ -774,35 +914,48 @@ fn run_engine(
                                         out.youtube_reconnect_at = Some(
                                             Instant::now() + reconnect_backoff(0),
                                         );
-                                        stats.lock().unwrap().last_error = Some(format!(
+                                        poison_lock(&stats).last_error = Some(format!(
                                             "YouTube stream failed, auto-reconnect: {e}"
                                         ));
                                     }
+                                }
                                 }
                             }
                         }
                     }
                     {
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.stream_connecting = false;
                         st.stream_stage = String::new();
                         st.streaming = any_streaming;
                         st.dual_streaming = dual_streaming;
-                        if any_streaming {
+                        if any_streaming && started_new {
+                            // Only a genuinely new session resets
+                            // the clock; Start-as-no-op during
+                            // reconnect keeps the running timer.
                             st.stream_secs = 0;
                             st.last_error = None;
+                        }
+                        if outputs.iter().any(|o| o.rtmp.is_some())
+                            && !outputs.iter().any(|o| {
+                                o.rtmp.is_none() && o.stream_target.is_some()
+                            })
+                        {
+                            st.stream_reconnecting = false;
+                            st.stream_reconnect_attempt = 0;
                         }
                     }
                     outputs.retain(|o| {
                         o.rtmp.is_some()
                             || o.youtube.is_some()
                             || o.stream_target.is_some()
+                            || o.youtube_target.is_some()
                             || o.record_path.is_some()
                             || o.muxer.is_some()
                     });
                 }
                 Ok(EngineCmd::SaveReplay { secs, path }) => {
-                    let profile = config.lock().unwrap().profile.clone();
+                    let profile = poison_lock(&config).profile.clone();
                     ensure_output(&mut outputs, &profile, profile.orientation, &stats);
                     match outputs
                         .iter_mut()
@@ -827,13 +980,13 @@ fn run_engine(
                                     ),
                                 ),
                                 Err(e) => {
-                                    stats.lock().unwrap().last_error =
+                                    poison_lock(&stats).last_error =
                                         Some(format!("Replay save failed: {e}"))
                                 }
                             }
                         }
                         None => {
-                            stats.lock().unwrap().last_error =
+                            poison_lock(&stats).last_error =
                                 Some("Replay buffer not running yet".into())
                         }
                     }
@@ -845,6 +998,12 @@ fn run_engine(
                         out.youtube_headers_sent = false;
                         out.headers_sent = false;
                         // Manual stop ends reconnect too, instantly.
+                        // Generation bump (1.0.41): any reconnect
+                        // result already in flight is now stale.
+                        out.stream_gen += 1;
+                        out.youtube_gen += 1;
+                        out.reconnect_attempt = 0;
+                        out.youtube_reconnect_attempt = 0;
                         out.stream_target = None;
                         out.youtube_target = None;
                         out.reconnect_at = None;
@@ -853,7 +1012,7 @@ fn run_engine(
                         out.youtube_reconnect_rx = None;
                     }
                     {
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.streaming = false;
                         st.dual_streaming = false;
                         st.stream_reconnecting = false;
@@ -874,7 +1033,7 @@ fn run_engine(
         }
 
         if outputs.is_empty() {
-            let profile = config.lock().unwrap().profile.clone();
+            let profile = poison_lock(&config).profile.clone();
             if profile.replay_secs > 0 && Instant::now() >= next_replay_retry {
                 if !ensure_output(&mut outputs, &profile, profile.orientation, &stats) {
                     next_replay_retry = Instant::now() + Duration::from_secs(5);
@@ -890,24 +1049,46 @@ fn run_engine(
         // collect results, resend headers + force a keyframe on
         // success. Timestamps keep running from the audio clock, so
         // the republish continues the same LIVE session/room.
+        // 1.0.41: results are generation+target tagged; a result
+        // from before Stop/Start/target-change is dropped.
         for out in outputs.iter_mut() {
             if out.rtmp.is_none() && out.reconnect_rx.is_none() {
                 if let (Some(target), Some(at)) = (&out.stream_target, out.reconnect_at) {
                     if Instant::now() >= at {
-                        out.reconnect_rx = Some(spawn_reconnect(target.clone()));
+                        out.reconnect_rx =
+                            Some(spawn_reconnect(target.clone(), out.stream_gen));
                         out.reconnect_at = None;
                     }
                 }
             }
             if let Some(rx) = &out.reconnect_rx {
                 match rx.try_recv() {
-                    Ok(Ok(sink)) => {
+                    Ok((gen, target, result))
+                        if !reconnect_result_current(
+                            out.stream_gen,
+                            gen,
+                            &out.stream_target,
+                            &target,
+                        ) =>
+                    {
+                        // Stale: Stop/Start/target changed while
+                        // connecting. Drop the sink (disconnects)
+                        // and leave scheduling to the new session.
+                        drop(result);
+                        out.reconnect_rx = None;
+                        log_event(
+                            &stats,
+                            "Stale stream reconnect result dropped (session changed)"
+                                .into(),
+                        );
+                    }
+                    Ok((_, _, Ok(sink))) => {
                         out.rtmp = Some(sink);
                         out.headers_sent = false;
                         out.force_keyframe = true;
                         out.reconnect_attempt = 0;
                         out.reconnect_rx = None;
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.streaming = true;
                         st.stream_reconnecting = false;
                         st.stream_reconnect_attempt = 0;
@@ -916,14 +1097,14 @@ fn run_engine(
                         drop(st);
                         log_event(&stats, "Stream reconnected automatically".into());
                     }
-                    Ok(Err(e)) => {
+                    Ok((_, _, Err(e))) => {
                         out.reconnect_rx = None;
                         out.reconnect_attempt += 1;
                         out.reconnect_at = Some(
                             Instant::now()
                                 + reconnect_backoff(out.reconnect_attempt - 1),
                         );
-                        let mut st = stats.lock().unwrap();
+                        let mut st = poison_lock(&stats);
                         st.streaming = true;
                         st.stream_reconnecting = true;
                         st.stream_reconnect_attempt = out.reconnect_attempt;
@@ -936,8 +1117,12 @@ fn run_engine(
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         out.reconnect_rx = None;
-                        out.reconnect_at =
-                            Some(Instant::now() + reconnect_backoff(out.reconnect_attempt));
+                        if out.stream_target.is_some() {
+                            out.reconnect_at = Some(
+                                Instant::now()
+                                    + reconnect_backoff(out.reconnect_attempt),
+                            );
+                        }
                     }
                 }
             }
@@ -947,21 +1132,37 @@ fn run_engine(
                 {
                     if Instant::now() >= at {
                         out.youtube_reconnect_rx =
-                            Some(spawn_reconnect(target.clone()));
+                            Some(spawn_reconnect(target.clone(), out.youtube_gen));
                         out.youtube_reconnect_at = None;
                     }
                 }
             }
             if let Some(rx) = &out.youtube_reconnect_rx {
                 match rx.try_recv() {
-                    Ok(Ok(sink)) => {
+                    Ok((gen, target, result))
+                        if !reconnect_result_current(
+                            out.youtube_gen,
+                            gen,
+                            &out.youtube_target,
+                            &target,
+                        ) =>
+                    {
+                        drop(result);
+                        out.youtube_reconnect_rx = None;
+                        log_event(
+                            &stats,
+                            "Stale YouTube reconnect result dropped (session changed)"
+                                .into(),
+                        );
+                    }
+                    Ok((_, _, Ok(sink))) => {
                         out.youtube = Some(sink);
                         out.youtube_headers_sent = false;
                         out.youtube_reconnect_attempt = 0;
                         out.youtube_reconnect_rx = None;
                         log_event(&stats, "YouTube reconnected automatically".into());
                     }
-                    Ok(Err(_)) => {
+                    Ok((_, _, Err(_))) => {
                         out.youtube_reconnect_rx = None;
                         out.youtube_reconnect_attempt += 1;
                         out.youtube_reconnect_at = Some(
@@ -972,16 +1173,18 @@ fn run_engine(
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         out.youtube_reconnect_rx = None;
-                        out.youtube_reconnect_at = Some(
-                            Instant::now()
-                                + reconnect_backoff(out.youtube_reconnect_attempt),
-                        );
+                        if out.youtube_target.is_some() {
+                            out.youtube_reconnect_at = Some(
+                                Instant::now()
+                                    + reconnect_backoff(out.youtube_reconnect_attempt),
+                            );
+                        }
                     }
                 }
             }
         }
 
-        let cfg = config.lock().unwrap().clone();
+        let cfg = poison_lock(&config).clone();
         let profile = &cfg.profile;
         let output_cfg = (
             profile.orientation,
@@ -1028,19 +1231,26 @@ fn run_engine(
         }
 
         let capture_frames: HashMap<u64, Arc<Frame>> = {
-            let map = providers.lock().unwrap();
+            let map = poison_lock(&providers);
             let mut frames = HashMap::new();
             for (id, state) in map.iter() {
-                if let Some(f) = &state.lock().unwrap().frame {
+                if let Some(f) = &poison_lock(&state).frame {
                     frames.insert(*id, f.clone());
                 }
             }
             frames
         };
-        let scene = profile
-            .scenes
-            .get(cfg.program_scene)
-            .unwrap_or(&profile.scenes[0]);
+        // 1.0.41: empty-scene profile renders an empty scene
+        // instead of panicking the engine thread on scenes[0].
+        let empty_scene = Scene {
+            name: String::new(),
+            sources: Vec::new(),
+        };
+        let scene = program_scene_or_empty(
+            &profile.scenes,
+            cfg.program_scene,
+            &empty_scene,
+        );
 
         // audio drained once, encoded into every output
         let primary_started = outputs[0].started;
@@ -1200,7 +1410,7 @@ fn run_engine(
                                     "Hardware encoder failed mid-output ({e}) and Encoder is set to Hardware, so output was stopped. Choose Auto in Settings > Output for automatic software fallback."
                                 )
                             };
-                            stats.lock().unwrap().last_error = Some(msg.clone());
+                            poison_lock(&stats).last_error = Some(msg.clone());
                             log_event(&stats, msg);
                             Ok(Vec::new())
                         } else {
@@ -1210,7 +1420,7 @@ fn run_engine(
                             out.encoder_fallback_reason = Some(format!(
                                 "hardware encoder failed mid-output: {e}"
                             ));
-                            stats.lock().unwrap().last_error = Some(format!(
+                            poison_lock(&stats).last_error = Some(format!(
                                 "Hardware encoder failed ({e}); using software"
                             ));
                             out.encoders.encode_video(frame_ref.unwrap(), pts_ms, true)
@@ -1246,7 +1456,7 @@ fn run_engine(
                                         // StartRecord already logged
                                         // this; only (re)assert the UI
                                         // warning here, no duplicate event.
-                                        stats.lock().unwrap().warning = Some(warning);
+                                        poison_lock(&stats).warning = Some(warning);
                                     }
                                 }
                                 match TrackMuxer::new(
@@ -1264,10 +1474,10 @@ fn run_engine(
                                 ) {
                                     Ok(m) => out.muxer = Some(m),
                                     Err(e) => {
-                                        stats.lock().unwrap().last_error =
+                                        poison_lock(&stats).last_error =
                                             Some(format!("Could not create recording: {e}"));
                                         out.record_path = None;
-                                        stats.lock().unwrap().recording = false;
+                                        poison_lock(&stats).recording = false;
                                     }
                                 }
                             }
@@ -1290,7 +1500,7 @@ fn run_engine(
                                 pts_ms: enc.pts_ms,
                                 keyframe: enc.keyframe,
                             }) {
-                                stats.lock().unwrap().last_error =
+                                poison_lock(&stats).last_error =
                                     Some(format!("Recording write failed: {e}"));
                             }
                         }
@@ -1339,12 +1549,12 @@ fn run_engine(
                                 pts_ms: enc.pts_ms,
                             });
                         }
-                        stats.lock().unwrap().encoded_frames += 1;
+                        poison_lock(&stats).encoded_frames += 1;
                     }
                 }
                 Err(e) => {
-                    stats.lock().unwrap().last_error = Some(format!("Video encoder error: {e}"));
-                    stats.lock().unwrap().dropped_frames += 1;
+                    poison_lock(&stats).last_error = Some(format!("Video encoder error: {e}"));
+                    poison_lock(&stats).dropped_frames += 1;
                 }
             }
             match out.encoders.encode_audio(&pcm) {
@@ -1381,7 +1591,7 @@ fn run_engine(
                     }
                 }
                 Err(e) => {
-                    stats.lock().unwrap().last_error = Some(format!("Audio encoder error: {e}"));
+                    poison_lock(&stats).last_error = Some(format!("Audio encoder error: {e}"));
                 }
             }
             // Only encode the extra tracks when the muxer can really
@@ -1428,10 +1638,18 @@ fn run_engine(
                 out.youtube = None;
                 out.youtube_headers_sent = false;
                 out.headers_sent = false;
+                out.stream_gen += 1;
+                out.youtube_gen += 1;
+                out.stream_target = None;
+                out.youtube_target = None;
+                out.reconnect_rx = None;
+                out.youtube_reconnect_rx = None;
+                out.reconnect_at = None;
+                out.youtube_reconnect_at = None;
             }
             outputs.retain(|o| !o.dead);
             next_replay_retry = Instant::now() + Duration::from_secs(5);
-            let mut st = stats.lock().unwrap();
+            let mut st = poison_lock(&stats);
             if !outputs.iter().any(|o| o.rtmp.is_some()) {
                 st.streaming = false;
                 st.dual_streaming = false;
@@ -1457,7 +1675,7 @@ fn run_engine(
             }
         }
         {
-            let mut st = stats.lock().unwrap();
+            let mut st = poison_lock(&stats);
             st.output_width = outputs[0].width;
             st.output_height = outputs[0].height;
             st.output_fps = outputs[0].fps;
@@ -1502,7 +1720,7 @@ fn run_engine(
         if elapsed < frame_dur {
             std::thread::sleep(frame_dur - elapsed);
         } else {
-            stats.lock().unwrap().dropped_frames +=
+            poison_lock(&stats).dropped_frames +=
                 (elapsed.as_micros() as u64 / frame_dur.as_micros() as u64).saturating_sub(1);
         }
         outputs.retain(|o| {
@@ -1511,6 +1729,7 @@ fn run_engine(
                 || o.rtmp.is_some()
                 || o.youtube.is_some()
                 || o.stream_target.is_some()
+                || o.youtube_target.is_some()
                 || profile.replay_secs > 0
         });
     }
@@ -1521,9 +1740,18 @@ fn finish_outputs(outputs: &mut Vec<Output>, stats: &SharedStats) {
     for out in outputs.iter_mut() {
         finish_recording(out, stats);
         out.rtmp = None;
+        out.youtube = None;
+        out.stream_gen += 1;
+        out.youtube_gen += 1;
+        out.stream_target = None;
+        out.youtube_target = None;
+        out.reconnect_rx = None;
+        out.youtube_reconnect_rx = None;
+        out.reconnect_at = None;
+        out.youtube_reconnect_at = None;
     }
     outputs.clear();
-    let mut st = stats.lock().unwrap();
+    let mut st = poison_lock(&stats);
     st.encoder_name.clear();
     st.encoder_fallback_reason = None;
     st.streaming = false;
@@ -1552,10 +1780,15 @@ fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
     // backoff. Only manual Stop ends the LIVE.
     out.rtmp = None;
     out.headers_sent = false;
+    if out.stream_target.is_none() {
+        // Already stopped/replaced: do not resurrect reconnect.
+        out.reconnect_at = None;
+        return;
+    }
     out.reconnect_attempt += 1;
     let wait = reconnect_backoff(out.reconnect_attempt - 1);
     out.reconnect_at = Some(Instant::now() + wait);
-    let mut st = stats.lock().unwrap();
+    let mut st = poison_lock(&stats);
     st.streaming = out.stream_target.is_some();
     st.stream_reconnecting = out.stream_target.is_some();
     st.stream_reconnect_attempt = out.reconnect_attempt;
@@ -1575,25 +1808,27 @@ fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
 fn youtube_failed(out: &mut Output, stats: &SharedStats, e: String) {
     out.youtube = None;
     out.youtube_headers_sent = false;
+    if out.youtube_target.is_none() {
+        out.youtube_reconnect_at = None;
+        return;
+    }
     out.youtube_reconnect_attempt += 1;
     out.youtube_reconnect_at =
         Some(Instant::now() + reconnect_backoff(out.youtube_reconnect_attempt - 1));
-    stats.lock().unwrap().last_error =
+    poison_lock(&stats).last_error =
         Some(format!("YouTube terputus, menyambung ulang otomatis: {e}"));
     log_event(stats, format!("YouTube disconnected, auto-reconnect: {e}"));
 }
 
 /// Spawn a reconnect attempt off the engine thread (connect can
 /// block up to ~5 s; audio/compose must never wait on it).
-fn spawn_reconnect(
-    target: (String, String),
-) -> std::sync::mpsc::Receiver<Result<RtmpSink, String>> {
+fn spawn_reconnect(target: (String, String), gen: u64) -> ReconnectRx {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let r = rtmp::parse_url(&target.0, &target.1)
             .and_then(|parsed| RtmpClient::connect(&parsed))
             .map(RtmpSink::spawn);
-        let _ = tx.send(r);
+        let _ = tx.send((gen, target, r));
     });
     rx
 }
@@ -1615,7 +1850,7 @@ fn finish_recording(out: &mut Output, stats: &SharedStats) {
                     );
                 }
                 Err(e) => {
-                    stats.lock().unwrap().last_error =
+                    poison_lock(&stats).last_error =
                         Some(format!("Could not finalize recording: {e}"));
                 }
             }
@@ -1623,7 +1858,7 @@ fn finish_recording(out: &mut Output, stats: &SharedStats) {
     } else {
         out.record_path = None;
     }
-    let mut st = stats.lock().unwrap();
+    let mut st = poison_lock(&stats);
     st.recording = false;
     st.record_secs = 0;
 }
@@ -1632,7 +1867,7 @@ fn finish_output(output: &mut Option<Output>, stats: &SharedStats) {
     if let Some(out) = output.as_mut() {
         finish_recording(out, stats);
         out.rtmp = None;
-        let mut st = stats.lock().unwrap();
+        let mut st = poison_lock(&stats);
         st.streaming = false;
     }
     *output = None;
@@ -1843,8 +2078,11 @@ mod reconnect_tests {
             }
         });
         let target = (format!("rtmp://127.0.0.1:{port}/live"), "testkey".to_string());
-        let rx = super::spawn_reconnect(target.clone());
-        let sink = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let rx = super::spawn_reconnect(target.clone(), 7);
+        let (gen, got_target, sink) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(gen, 7);
+        assert_eq!(got_target, target);
+        let sink = sink.unwrap();
         sink.send_avc_header(&[0x64, 0, 0x1f, 0xac, 1, 2, 3], &[0x68, 1, 2]).unwrap();
         // Wait for the drop to surface, then reconnect same target.
         let mut dropped = false;
@@ -1857,12 +2095,66 @@ mod reconnect_tests {
         }
         assert!(dropped, "server drop must surface as send error");
         drop(sink);
-        let rx = super::spawn_reconnect(target);
-        let sink2 = rx.recv_timeout(Duration::from_secs(10)).unwrap()
-            .expect("auto-reconnect must republish on same target");
+        let rx = super::spawn_reconnect(target, 7);
+        let (_, _, sink2) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let sink2 = sink2.expect("auto-reconnect must republish on same target");
         sink2.send_avc_header(&[0x64, 0, 0x1f, 0xac, 1, 2, 3], &[0x68, 1, 2]).unwrap();
         sink2.send_audio(&[1u8; 100], 5000).unwrap();
         drop(sink2);
         let _ = server.join();
+    }
+
+    #[test]
+    fn reconnect_generation_and_target_guard() {
+        use super::{reconnect_result_current, start_stream_action, StartAction};
+        let a = ("rtmp://a/live".to_string(), "k1".to_string());
+        let b = ("rtmp://b/live".to_string(), "k2".to_string());
+        // Same generation + same wanted target: install.
+        assert!(reconnect_result_current(3, 3, &Some(a.clone()), &a));
+        // Stop bumped the generation: stale result drops.
+        assert!(!reconnect_result_current(4, 3, &Some(a.clone()), &a));
+        // Target changed: old target's result drops.
+        assert!(!reconnect_result_current(3, 3, &Some(b.clone()), &a));
+        // Stopped (no target): nothing installs.
+        assert!(!reconnect_result_current(3, 3, &None, &a));
+        // Start during reconnect, same target: no-op.
+        assert_eq!(
+            start_stream_action(true, &Some(a.clone()), &a),
+            StartAction::NoOp
+        );
+        // Start with a different target while live/reconnecting:
+        // replace safely.
+        assert_eq!(
+            start_stream_action(true, &Some(a.clone()), &b),
+            StartAction::ReplaceTarget
+        );
+        // Not live: plain connect (incl. retry after failure).
+        assert_eq!(
+            start_stream_action(false, &Some(a.clone()), &a),
+            StartAction::Connect
+        );
+        assert_eq!(start_stream_action(false, &None, &a), StartAction::Connect);
+    }
+
+    #[test]
+    fn stop_record_keeps_reconnecting_output_and_empty_scenes_safe() {
+        use super::{output_keeps_streaming, program_scene_or_empty};
+        // Reconnecting (no sink yet, target kept): survives.
+        assert!(output_keeps_streaming(false, false, true, false));
+        assert!(output_keeps_streaming(false, false, false, true));
+        assert!(output_keeps_streaming(true, false, false, false));
+        assert!(!output_keeps_streaming(false, false, false, false));
+        // Empty profile scenes: fallback, never panic.
+        let empty = crate::model::Scene {
+            name: "empty".into(),
+            sources: Vec::new(),
+        };
+        assert_eq!(program_scene_or_empty(&[], 0, &empty).name, "empty");
+        assert_eq!(program_scene_or_empty(&[], 99, &empty).name, "empty");
+        let scenes = vec![crate::model::Scene {
+            name: "Main".into(),
+            sources: Vec::new(),
+        }];
+        assert_eq!(program_scene_or_empty(&scenes, 99, &empty).name, "Main");
     }
 }

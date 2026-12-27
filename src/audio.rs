@@ -360,6 +360,10 @@ pub fn drain_tracks(
         }
         out
     };
+    // 1.0.41: real mic frames available this drain, so the pro
+    // chain can skip RNNoise when there is no mic signal at all
+    // (muted / gain-zero / no mic device -- Adi AI + TTS case).
+    let mic_avail = (st.mic.ring.len() / 2).min(frames);
     let mut mic = take(&mut st.mic, mic_gain, mic_muted, true);
     let mut desktop = take(&mut st.desktop, desktop_gain, desktop_muted, true);
     let mut extras = vec![0f32; frames * 2];
@@ -383,8 +387,13 @@ pub fn drain_tracks(
         }
     }
     drop(st);
-    // pro-audio chain on mic + ducking on desktop (real mix path)
-    let mic_peak = pro.process_mic(&mut mic);
+    // pro-audio chain on mic + ducking on desktop (real mix path).
+    // Muted/gain-zero/no-real-mic-samples: skip denoise + chain
+    // (mic bus is exact zeros; TTS in `extras` is untouched).
+    let mic_peak = pro.process_mic(
+        &mut mic,
+        mic_muted || mic_gain == 0.0 || mic_avail == 0,
+    );
     pro.duck_desktop(&mut desktop, mic_peak);
     let mut mix = vec![0f32; frames * 2];
     for i in 0..frames * 2 {
@@ -879,6 +888,38 @@ mod tests {
             heard[1600]
         );
         assert!(heard[frames - 1] > 0.99);
+    }
+
+    #[test]
+    fn muted_or_absent_mic_skips_denoise_and_tts_unchanged() {
+        // 1.0.41: mic muted (loud samples queued) or absent
+        // (empty ring, unmuted) -> mic track exact zeros, and
+        // the TTS/extras bus + mix are bit-identical either way.
+        let tts: Vec<f32> = (0..1600)
+            .flat_map(|i| {
+                let v = (i as f32 / 1600.0) * 0.8 - 0.4;
+                [v, -v]
+            })
+            .collect();
+        let run = |with_mic: bool, mic_muted: bool| {
+            let state = new_shared();
+            if with_mic {
+                let mut st = state.lock().unwrap();
+                push_samples(&mut st.mic, &vec![0.9f32; 1600 * 2]);
+            }
+            push_tts_audio(&state, &tts);
+            let mut pro =
+                crate::extras::ProChain::new(crate::extras::ProAudio::default());
+            drain_tracks(&state, 1600, 1.0, mic_muted, 1.0, true, &mut pro)
+        };
+        let muted = run(true, true);
+        let absent = run(false, false);
+        for tracks in [&muted, &absent] {
+            assert!(tracks[1].iter().all(|v| *v == 0.0), "mic not zero");
+            assert_eq!(tracks[3], tts, "TTS/extras changed");
+            assert_eq!(tracks[0], tts, "mix != TTS alone");
+        }
+        assert_eq!(muted, absent);
     }
 
     #[test]

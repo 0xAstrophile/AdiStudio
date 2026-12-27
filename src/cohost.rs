@@ -9,6 +9,12 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Poison-tolerant lock (1.0.41): a panicked thread must not wedge
+/// HUD/Gemini state forever; recover the inner value instead.
+pub(crate) fn poison_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Persona {
     AdiAi,
@@ -1503,10 +1509,10 @@ pub fn karaoke_chunk(caption: &str, progress: f32) -> String {
 }
 static HUD: Mutex<Option<HudState>> = Mutex::new(None);
 pub fn set_hud(state: HudState) {
-    *HUD.lock().unwrap() = Some(state);
+    *poison_lock(&HUD) = Some(state);
 }
 pub fn hud() -> HudState {
-    HUD.lock().unwrap().clone().unwrap_or_default()
+    poison_lock(&HUD).clone().unwrap_or_default()
 }
 impl HudState {
     pub fn speaking(&self) -> bool {
@@ -1690,19 +1696,72 @@ pub const GEMINI_MODELS: [&str; 5] = [
     "gemini-flash-latest",
     "gemini-2.5-flash",
 ];
-static GEMINI_STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-static GEMINI_MODEL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static GEMINI_STATUS: Mutex<String> = Mutex::new(String::new());
+static GEMINI_MODEL: Mutex<String> = Mutex::new(String::new());
 /// Live Gemini attempt status for the panel ("mencoba ulang…"),
 /// so a slow connection never looks like silent death.
 pub fn gemini_status() -> String {
-    GEMINI_STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+    poison_lock(&GEMINI_STATUS).clone()
 }
+/// Model that PROVED it can answer (non-empty text received,
+/// 1.0.41). Empty until then — never claim the first list entry
+/// as "active" before any reply actually arrived.
 pub fn gemini_active_model() -> String {
-    let m = GEMINI_MODEL.lock().map(|s| s.clone()).unwrap_or_default();
-    if m.is_empty() { GEMINI_MODELS[0].to_string() } else { m }
+    poison_lock(&GEMINI_MODEL).clone()
 }
 fn set_gemini_status(s: String) {
-    if let Ok(mut g) = GEMINI_STATUS.lock() { *g = s; }
+    *poison_lock(&GEMINI_STATUS) = s;
+}
+fn claim_gemini_model(model: &str) {
+    *poison_lock(&GEMINI_MODEL) = model.to_string();
+}
+
+// ---- Gemini stability budget (1.0.41) ----
+// One utterance gets ONE total deadline. Before this, 5 models x
+// 3 retries x every saved key could stall speech for minutes.
+pub const GEMINI_DEADLINE: Duration = Duration::from_secs(12);
+pub const GEMINI_MAX_MODELS: usize = 2;
+pub const GEMINI_MAX_KEYS: usize = 2;
+/// Per-attempt socket budget cap, so a hanging attempt still
+/// leaves room for one fallback inside the total deadline.
+pub const GEMINI_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+/// Network failures open a short circuit breaker instead of
+/// rotating every key into the same dead network.
+pub const GEMINI_BREAKER_COOLDOWN: Duration = Duration::from_secs(15);
+static GEMINI_BREAKER_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn gemini_breaker_open() -> bool {
+    poison_lock(&GEMINI_BREAKER_UNTIL)
+        .map(|until| Instant::now() < until)
+        .unwrap_or(false)
+}
+fn gemini_breaker_trip() {
+    *poison_lock(&GEMINI_BREAKER_UNTIL) = Some(Instant::now() + GEMINI_BREAKER_COOLDOWN);
+}
+fn gemini_breaker_clear() {
+    *poison_lock(&GEMINI_BREAKER_UNTIL) = None;
+}
+
+// ---- Gemini generation guard (for main.rs wiring) ----
+// A reply that arrives after the utterance was superseded
+// (co-host stopped/disabled, newer event took over) is stale
+// and must be dropped, never spoken. main.rs: capture
+// `let gen = cohost::gemini_generation_next();` when spawning,
+// send `(gen, result)` back, and on receipt only deliver when
+// `cohost::gemini_generation_is_current(gen)`; call
+// `cohost::gemini_generation_invalidate()` on stop/disable.
+static GEMINI_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn gemini_generation_next() -> u64 {
+    GEMINI_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+pub fn gemini_generation_current() -> u64 {
+    GEMINI_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+pub fn gemini_generation_is_current(gen: u64) -> bool {
+    gen != 0 && gen == gemini_generation_current()
+}
+pub fn gemini_generation_invalidate() {
+    GEMINI_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Human stage for a network failure: DNS / connect timeout / TLS /
@@ -1748,23 +1807,77 @@ pub fn trim_reply(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn gemini_call_model(key: &str, model: &str, prompt: &str, max_tokens: u32) -> Result<String, String> {
+/// Failure classes that decide retry/rotation (1.0.41). Empty or
+/// safety-blocked answers are NOT retryable: another key/model
+/// would burn the deadline for the same refusal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GeminiFail {
+    /// DNS/connect/TLS/read failure: breaker, no key rotation.
+    Network,
+    /// Empty text, safety block, unparseable body: stop at once.
+    NonRetryable,
+    /// 400/401/403: this key is bad, next key may work.
+    BadKey,
+    /// 404: model retired, next model on the same key.
+    ModelGone,
+    /// 429: quota for this key+model, other combos may work.
+    Quota,
+    /// 5xx / high demand: next model; keys share the outage.
+    Server,
+    /// Anything else: stop.
+    Other,
+}
+pub fn gemini_fail_class(err: &str) -> GeminiFail {
+    let l = err.to_lowercase();
+    if l.contains("menjawab kosong")
+        || l.contains("safety")
+        || l.contains("diblokir")
+        || l.contains("blocked")
+        || l.contains("respons gemini tidak terbaca")
+    {
+        GeminiFail::NonRetryable
+    } else if err.starts_with("HTTP 400")
+        || err.starts_with("HTTP 401")
+        || err.starts_with("HTTP 403")
+    {
+        GeminiFail::BadKey
+    } else if err.starts_with("HTTP 404") {
+        GeminiFail::ModelGone
+    } else if err.starts_with("HTTP 429") {
+        GeminiFail::Quota
+    } else if err.starts_with("HTTP 5") || l.contains("high demand") {
+        GeminiFail::Server
+    } else if err.starts_with("HTTP ") {
+        GeminiFail::Other
+    } else {
+        GeminiFail::Network
+    }
+}
+
+fn gemini_call_model(
+    key: &str,
+    model: &str,
+    prompt: &str,
+    max_tokens: u32,
+    budget: Duration,
+) -> Result<String, String> {
     let body = serde_json::json!({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.7}
     })
     .to_string();
-    let resp = crate::platform::https_request_pooled(
+    let resp = crate::platform::https_request_pooled_timeout(
         "POST",
         "generativelanguage.googleapis.com",
         &format!("/v1beta/models/{model}:generateContent"),
         &[
             ("Content-Type".into(), "application/json".into()),
             ("Accept".into(), "application/json".into()),
-            ("User-Agent".into(), "AdiStudio/1.0.32 (+https://github.com/0xAstrophile/AdiStudio)".into()),
+            ("User-Agent".into(), "AdiStudio/1.0.41 (+https://github.com/0xAstrophile/AdiStudio)".into()),
             ("x-goog-api-key".into(), key.to_string()),
         ],
         Some(body.as_bytes()),
+        budget,
     )
     .map_err(|e| human_net_error(&e))?;
     if resp.status != 200 {
@@ -1782,76 +1895,173 @@ fn gemini_call_model(key: &str, model: &str, prompt: &str, max_tokens: u32) -> R
         };
         return Err(format!("HTTP {} {human} (model {model}): {}", resp.status, detail.chars().take(80).collect::<String>()));
     }
-    if let Ok(mut g) = GEMINI_MODEL.lock() { *g = model.to_string(); }
-    let v: serde_json::Value =
-        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
-    let text = v["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .unwrap_or("")
+    let v: serde_json::Value = serde_json::from_slice(&resp.body)
+        .map_err(|_| "Respons Gemini tidak terbaca".to_string())?;
+    // Safety blocks arrive as HTTP 200 with no candidate text;
+    // classify them non-retryable instead of rotating keys.
+    let block = v["promptFeedback"]["blockReason"].as_str().unwrap_or("");
+    let finish = v["candidates"][0]["finishReason"].as_str().unwrap_or("");
+    if !block.is_empty() || matches!(finish, "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT") {
+        return Err(format!(
+            "Gemini memblokir jawaban (safety: {})",
+            if block.is_empty() { finish } else { block }
+        ));
+    }
+    // Join every text part, not just the first.
+    let text: String = v["candidates"][0]["content"]["parts"]
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
         .trim()
         .to_string();
     if text.is_empty() {
         Err("Gemini menjawab kosong".into())
     } else {
+        // NOTE: active model is claimed by the caller only after
+        // this proven text survives trimming (1.0.41).
         Ok(text)
     }
 }
 
-/// One Gemini reply with model fallback + connection retry:
-/// 404 -> next model at once; network failure -> retry same model
-/// with backoff (0.8/2/4 s), status visible in the panel; key
-/// problems (400/401/403/429) return immediately for key rotation.
+/// Bounded Gemini attempt engine (1.0.41), pure over the call
+/// closure so limits are unit-tested without network:
+/// - total `deadline` for the whole utterance;
+/// - at most GEMINI_MAX_KEYS keys x GEMINI_MAX_MODELS models;
+/// - network error: one fast retry on the SAME key+model only
+///   when it failed quickly (stale pooled socket), otherwise
+///   stop — never rotate keys into a dead network;
+/// - empty/safety: stop immediately, non-retryable.
+/// Returns (reply, key index that answered, model that answered).
+pub fn gemini_attempts<F>(
+    keys: &[String],
+    start: usize,
+    deadline: Instant,
+    mut call: F,
+) -> Result<(String, usize, String), String>
+where
+    F: FnMut(&str, &str, Duration) -> Result<String, String>,
+{
+    if keys.is_empty() {
+        return Err("tidak ada API key".into());
+    }
+    let models = &GEMINI_MODELS[..GEMINI_MAX_MODELS.min(GEMINI_MODELS.len())];
+    let mut last_err = String::new();
+    let mut network_retried = false;
+    'keys: for key_step in 0..keys.len().min(GEMINI_MAX_KEYS) {
+        let key_idx = (start + key_step) % keys.len();
+        for model in models {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining < Duration::from_millis(400) {
+                    return Err(if last_err.is_empty() {
+                        "Gemini melewati batas waktu 12 detik".into()
+                    } else {
+                        last_err
+                    });
+                }
+                let budget = remaining.min(GEMINI_ATTEMPT_TIMEOUT);
+                let attempt_started = Instant::now();
+                match call(&keys[key_idx], model, budget) {
+                    Ok(reply) if !reply.trim().is_empty() => {
+                        return Ok((reply, key_idx, model.to_string()));
+                    }
+                    Ok(_) => return Err("Gemini menjawab kosong".into()),
+                    Err(e) => match gemini_fail_class(&e) {
+                        GeminiFail::NonRetryable | GeminiFail::Other => return Err(e),
+                        GeminiFail::Network => {
+                            // Fast failure = likely a stale pooled
+                            // connection: one fresh retry, same
+                            // key+model. Slow failure = real
+                            // network trouble: stop here (breaker
+                            // is tripped by the caller).
+                            if !network_retried
+                                && attempt_started.elapsed() < Duration::from_secs(2)
+                            {
+                                network_retried = true;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                        GeminiFail::BadKey => {
+                            last_err = e;
+                            continue 'keys;
+                        }
+                        GeminiFail::ModelGone | GeminiFail::Server => {
+                            last_err = e;
+                            break; // next model, same key
+                        }
+                        GeminiFail::Quota => {
+                            last_err = e;
+                            break; // next model, then next key
+                        }
+                    },
+                }
+            }
+        }
+        // Both models failed on this key. Only quota/bad-key
+        // failures can heal on another key; a retired model or a
+        // server outage is shared by every key.
+        match gemini_fail_class(&last_err) {
+            GeminiFail::Quota | GeminiFail::BadKey => continue,
+            _ => break,
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Gemini tidak menjawab".into()
+    } else {
+        last_err
+    })
+}
+
+/// One Gemini reply on ONE key, bounded by the same deadline /
+/// model limits (key-test path; bypasses the breaker because the
+/// user explicitly asked to probe this key).
 pub fn gemini_reply(key: &str, prompt: &str) -> Result<String, String> {
     gemini_reply_budget(key, prompt, 80, 220)
 }
 pub fn gemini_reply_budget(key: &str, prompt: &str, max_tokens: u32, max_chars: usize) -> Result<String, String> {
-    let mut last_err = String::new();
-    for (mi, model) in GEMINI_MODELS.iter().enumerate() {
-        if mi > 0 {
-            // 404/429/503/high-demand on one model: brief backoff,
-            // then the next (lighter) model on the SAME key before
-            // key rotation ever sees the failure.
-            set_gemini_status(format!("Gemini {model} dicoba (model sebelumnya penuh/gangguan)…"));
-            std::thread::sleep(std::time::Duration::from_millis(200 * mi as u64));
-        } else {
-            set_gemini_status(format!("Menghubungi Gemini ({model})…"));
-        }
-        for attempt in 0..3 {
-            if attempt > 0 {
-                set_gemini_status(format!(
-                    "Koneksi ke Google gagal, mencoba ulang ({}/{}) model {model}…",
-                    attempt + 1, 3
-                ));
-                std::thread::sleep(std::time::Duration::from_millis([300, 800, 2000][attempt - 1]));
-            }
-            match gemini_call_model(key, model, prompt, max_tokens) {
-                Ok(r) => { set_gemini_status(String::new()); return Ok(trim_reply(&r, max_chars)); }
-                Err(e) if model_fallback_worthy(&e) => { last_err = e; break; }
-                Err(e) if e.starts_with("HTTP ") => {
-                    set_gemini_status(String::new());
-                    return Err(e); // bad key etc: key rotation
-                }
-                Err(e) => last_err = e,
-            }
-        }
-    }
+    let keys = vec![key.to_string()];
+    set_gemini_status(format!("Menghubungi Gemini ({})…", GEMINI_MODELS[0]));
+    let result = gemini_attempts(&keys, 0, Instant::now() + GEMINI_DEADLINE, |k, model, budget| {
+        gemini_call_model(k, model, prompt, max_tokens, budget)
+    });
     set_gemini_status(String::new());
-    Err(concise_gemini_error(&last_err))
+    match result {
+        Ok((reply, _, model)) => {
+            let trimmed = trim_reply(&reply, max_chars);
+            if trimmed.is_empty() {
+                return Err("Gemini menjawab kosong".into());
+            }
+            claim_gemini_model(&model);
+            gemini_breaker_clear();
+            Ok(trimmed)
+        }
+        Err(e) => Err(concise_gemini_error(&e)),
+    }
 }
 
 /// 404 retired, 429 quota, 5xx/high-demand: another model may answer.
 pub fn model_fallback_worthy(err: &str) -> bool {
-    ["HTTP 404","HTTP 429","HTTP 500","HTTP 502","HTTP 503","HTTP 504"]
-        .iter().any(|p| err.starts_with(p))
-        || err.to_lowercase().contains("high demand")
+    matches!(
+        gemini_fail_class(err),
+        GeminiFail::ModelGone | GeminiFail::Quota | GeminiFail::Server
+    )
 }
 
 /// One short human line for the panel, never raw Google soup.
+/// Wording matches the bounded attempts (1.0.41): at most
+/// 2 models x 2 keys inside ~12 s, not "all keys".
 pub fn concise_gemini_error(err: &str) -> String {
     if err.starts_with("HTTP 503") || err.to_lowercase().contains("high demand") {
-        "Gemini lagi penuh (503), semua model+key sudah dicoba. Coba lagi sebentar lagi.".into()
+        "Gemini lagi penuh (503), model cadangan juga penuh. Coba lagi sebentar lagi.".into()
     } else if err.starts_with("HTTP 429") {
-        "Kuota Gemini habis di semua key/model. Tunggu reset atau tambah key.".into()
+        "Kuota Gemini habis di key/model yang dicoba. Tunggu reset atau tambah key.".into()
     } else if err.starts_with("HTTP 404") {
         "Model Gemini tidak tersedia, cadangan juga gagal.".into()
     } else if err.len() > 140 {
@@ -1859,23 +2069,21 @@ pub fn concise_gemini_error(err: &str) -> String {
     } else { err.to_string() }
 }
 
-/// True when a Gemini failure means "this key is done for now":
-/// quota/limit (429), bad/revoked key (400/401/403), or a server
-/// hiccup worth trying the next key for (5xx / network).
+/// True when a Gemini failure means "another KEY may answer":
+/// quota/limit (429) or bad/revoked key (400/401/403). Network
+/// and 5xx failures are shared by all keys (1.0.41) and must
+/// not rotate.
 pub fn key_exhausted(err: &str) -> bool {
-    err.starts_with("HTTP 429")
-        || err.starts_with("HTTP 400")
-        || err.starts_with("HTTP 401")
-        || err.starts_with("HTTP 403")
-        || err.starts_with("HTTP 5")
-        || !err.starts_with("HTTP ")
+    matches!(
+        gemini_fail_class(err),
+        GeminiFail::Quota | GeminiFail::BadKey
+    )
 }
 
-/// Round-robin over the key list starting at `start`: each key is
-/// tried at most once; a limited/exhausted key hands over to the
-/// next one so the reply still happens. Returns (reply, key index
-/// that answered). Pure over the call closure so it is unit-tested
-/// without network.
+/// Round-robin over the key list starting at `start`, bounded to
+/// GEMINI_MAX_KEYS keys; a limited/bad key hands over to the next
+/// one. Returns (reply, key index that answered). Pure over the
+/// call closure so it is unit-tested without network.
 pub fn try_keys_rotating<F>(keys: &[String], start: usize, mut call: F) -> Result<(String, usize), String>
 where
     F: FnMut(&str) -> Result<String, String>,
@@ -1884,7 +2092,7 @@ where
         return Err("tidak ada API key".into());
     }
     let mut last_err = String::new();
-    for step in 0..keys.len() {
+    for step in 0..keys.len().min(GEMINI_MAX_KEYS) {
         let idx = (start + step) % keys.len();
         match call(&keys[idx]) {
             Ok(reply) => return Ok((reply, idx)),
@@ -1905,6 +2113,8 @@ static KEY_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// Reply via the stored key list with round-robin rotation: the
 /// cursor advances past whichever key answered, and a key that hits
 /// its limit is skipped automatically for the next key in line.
+/// Bounded (1.0.41): ~12 s total, max 2 keys x 2 models, network
+/// failure trips a short circuit breaker instead of rotating.
 /// (reply, masked key that answered, key number, total keys) so the
 /// panel can prove which key is actually in use, never the full key.
 pub fn gemini_reply_rotating(prompt: &str) -> Result<(String, String, usize, usize), String> {
@@ -1915,16 +2125,52 @@ pub fn gemini_reply_rotating_budget(prompt: &str, max_tokens: u32, max_chars: us
     if keys.is_empty() {
         return Err("tidak ada API key".into());
     }
+    if gemini_breaker_open() {
+        return Err(
+            "Koneksi ke Google lagi gangguan (circuit breaker), coba lagi sebentar.".into(),
+        );
+    }
     let start = KEY_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % keys.len();
-    let (reply, used) = try_keys_rotating(&keys, start, |key| gemini_reply_budget(key, prompt, max_tokens, max_chars))
-        .map_err(|e| concise_gemini_error(&e))?;
-    KEY_CURSOR.store(used + 1, std::sync::atomic::Ordering::Relaxed);
-    Ok((reply, masked_key(&keys[used]), used + 1, keys.len()))
+    set_gemini_status(format!("Menghubungi Gemini ({})…", GEMINI_MODELS[0]));
+    let result = gemini_attempts(
+        &keys,
+        start,
+        Instant::now() + GEMINI_DEADLINE,
+        |key, model, budget| gemini_call_model(key, model, prompt, max_tokens, budget),
+    );
+    set_gemini_status(String::new());
+    match result {
+        Ok((reply, used, model)) => {
+            let trimmed = trim_reply(&reply, max_chars);
+            if trimmed.is_empty() {
+                return Err("Gemini menjawab kosong".into());
+            }
+            // Only now, with proven text, claim model + key.
+            claim_gemini_model(&model);
+            gemini_breaker_clear();
+            KEY_CURSOR.store(used + 1, std::sync::atomic::Ordering::Relaxed);
+            Ok((trimmed, masked_key(&keys[used]), used + 1, keys.len()))
+        }
+        Err(e) => {
+            if gemini_fail_class(&e) == GeminiFail::Network {
+                gemini_breaker_trip();
+            }
+            Err(concise_gemini_error(&e))
+        }
+    }
 }
 
 /// Prove one key is alive with a tiny real generateContent call.
 pub fn test_gemini_key(key: &str) -> Result<String, String> {
     gemini_reply(key, "Balas satu kata saja: siap")
+}
+
+/// Gift-goal coins for one gift event (1.0.41): unknown diamond
+/// value (0) contributes ZERO coins — never invent 1 coin per
+/// gift. main.rs must use this instead of its `else gift_count`
+/// fallback when tallying `cohost_gift_coins`.
+pub fn gift_goal_coins(diamond_count: u64, gift_count: u64) -> u64 {
+    diamond_count.saturating_mul(gift_count.max(1))
 }
 
 #[cfg(test)]
@@ -2164,16 +2410,142 @@ mod tests {
             if k == "k3" { Err("HTTP 403 Gemini menolak".into()) } else { Ok("ok".into()) }
         }).unwrap();
         assert_eq!(used, 0);
-        // All limited: error surfaces, every key tried once.
+        // All limited: error surfaces, but at most GEMINI_MAX_KEYS
+        // keys per utterance (1.0.41), never the whole list.
         let mut tried = 0;
         let err = try_keys_rotating(&keys, 0, |_| { tried += 1; Err("HTTP 429 x".into()) }).unwrap_err();
-        assert_eq!(tried, 3);
+        assert_eq!(tried, GEMINI_MAX_KEYS);
         assert!(err.starts_with("HTTP 429"));
         // Empty list is a clean error, not a panic.
         assert!(try_keys_rotating(&[], 0, |_| Ok("x".into())).is_err());
         // Key list cleaning: trim, drop empties and duplicates.
         assert_eq!(clean_keys(vec![" a ".into(), "".into(), "a".into(), "b".into()]),
                    vec!["a".to_string(), "b".to_string()]);
+    }
+    #[test]
+    fn gemini_attempts_bounded_models_keys_and_classes() {
+        let keys: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+        let far = || Instant::now() + GEMINI_DEADLINE;
+        // Quota everywhere: exactly 2 keys x 2 models, then stop.
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let err = gemini_attempts(&keys, 0, far(), |k, m, budget| {
+            assert!(budget <= GEMINI_ATTEMPT_TIMEOUT && budget > Duration::ZERO);
+            calls.push((k.to_string(), m.to_string()));
+            Err("HTTP 429 kuota".into())
+        })
+        .unwrap_err();
+        assert!(err.starts_with("HTTP 429"));
+        assert_eq!(calls.len(), GEMINI_MAX_KEYS * GEMINI_MAX_MODELS);
+        assert_eq!(
+            calls.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["k0", "k0", "k1", "k1"]
+        );
+        // Server outage: models only, keys are NOT rotated.
+        let mut n = 0;
+        let _ = gemini_attempts(&keys, 0, far(), |_, _, _| {
+            n += 1;
+            Err("HTTP 503 server Gemini gangguan".into())
+        })
+        .unwrap_err();
+        assert_eq!(n, GEMINI_MAX_MODELS);
+        // Bad key: straight to next key, same first model.
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let (reply, used, model) = gemini_attempts(&keys, 0, far(), |k, m, _| {
+            seen.push((k.to_string(), m.to_string()));
+            if k == "k0" {
+                Err("HTTP 403 key salah".into())
+            } else {
+                Ok("siap".into())
+            }
+        })
+        .unwrap();
+        assert_eq!((reply.as_str(), used), ("siap", 1));
+        assert_eq!(model, GEMINI_MODELS[0]);
+        assert_eq!(seen.len(), 2);
+        // Empty + safety: non-retryable, exactly one attempt.
+        for e in ["Gemini menjawab kosong", "Gemini memblokir jawaban (safety: SAFETY)"] {
+            let mut n = 0;
+            let _ = gemini_attempts(&keys, 0, far(), |_, _, _| {
+                n += 1;
+                Err(e.into())
+            })
+            .unwrap_err();
+            assert_eq!(n, 1, "{e}");
+        }
+        // Empty Ok text is also non-retryable.
+        let mut n = 0;
+        let _ = gemini_attempts(&keys, 0, far(), |_, _, _| {
+            n += 1;
+            Ok("   ".into())
+        })
+        .unwrap_err();
+        assert_eq!(n, 1);
+    }
+    #[test]
+    fn gemini_network_fast_retry_once_then_breaker_class() {
+        let keys: Vec<String> = (0..4).map(|i| format!("k{i}")).collect();
+        // Fast network failure (stale pooled socket): one retry on
+        // the SAME key+model, then stop. No key rotation.
+        let mut calls: Vec<String> = Vec::new();
+        let err = gemini_attempts(&keys, 0, Instant::now() + GEMINI_DEADLINE, |k, _, _| {
+            calls.push(k.to_string());
+            Err("Koneksi ke Google gagal, cek internet/firewall (x)".into())
+        })
+        .unwrap_err();
+        assert_eq!(calls, vec!["k0".to_string(), "k0".to_string()]);
+        assert_eq!(gemini_fail_class(&err), GeminiFail::Network);
+        assert!(!key_exhausted(&err), "network must not rotate keys");
+        // Slow network failure: no retry at all.
+        let mut n = 0;
+        let _ = gemini_attempts(&keys, 0, Instant::now() + GEMINI_DEADLINE, |_, _, _| {
+            n += 1;
+            std::thread::sleep(Duration::from_millis(2_100));
+            Err("Koneksi ke Google timeout (x)".into())
+        })
+        .unwrap_err();
+        assert_eq!(n, 1);
+    }
+    #[test]
+    fn gemini_deadline_stops_attempts() {
+        let keys: Vec<String> = (0..4).map(|i| format!("k{i}")).collect();
+        // Each attempt burns 80 ms of a 150 ms deadline: the
+        // engine must stop instead of starting attempt after
+        // attempt (quota errors would otherwise allow 4).
+        let started = Instant::now();
+        let mut n = 0;
+        let _ = gemini_attempts(&keys, 0, started + Duration::from_millis(150), |_, _, budget| {
+            n += 1;
+            assert!(budget <= Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(80));
+            Err("HTTP 429 kuota".into())
+        })
+        .unwrap_err();
+        assert!(n <= 2, "attempts past deadline: {n}");
+        assert!(started.elapsed() < Duration::from_millis(400));
+        // Already-expired deadline: zero attempts.
+        let mut n = 0;
+        let _ = gemini_attempts(&keys, 0, Instant::now() - Duration::from_secs(1), |_, _, _| {
+            n += 1;
+            Ok("x".into())
+        })
+        .unwrap_err();
+        assert_eq!(n, 0);
+        assert_eq!(GEMINI_DEADLINE, Duration::from_secs(12));
+    }
+    #[test]
+    fn gemini_generation_and_gift_goal_helpers() {
+        let g1 = gemini_generation_next();
+        assert!(gemini_generation_is_current(g1));
+        let g2 = gemini_generation_next();
+        assert!(!gemini_generation_is_current(g1), "stale reply must drop");
+        assert!(gemini_generation_is_current(g2));
+        gemini_generation_invalidate();
+        assert!(!gemini_generation_is_current(g2));
+        assert!(!gemini_generation_is_current(0));
+        // Unknown gift value never invents coins.
+        assert_eq!(gift_goal_coins(0, 5), 0);
+        assert_eq!(gift_goal_coins(1, 5), 5);
+        assert_eq!(gift_goal_coins(100, 3), 300);
     }
     fn ev(user: &str, text: &str, p: Priority) -> Event {
         Event::new(user, text, p)
