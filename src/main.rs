@@ -935,6 +935,16 @@ impl AdiStudio {
                 _ => String::new(),
             },
             speak_seq: prev.speak_seq + 1,
+            // Chalkboard only for material questions (1.0.43).
+            board_text: if self.profile.cohost_persona == "guru"
+                && ev.priority == cohost::Priority::Comment
+                && cohost::classify_comment(&ev.text)
+                    == cohost::CommentKind::MaterialQuestion
+            {
+                reply.clone()
+            } else {
+                String::new()
+            },
             head_status: prev.head_status.clone(),
         });
         if !self.profile.cohost_muted {
@@ -1252,6 +1262,11 @@ impl AdiStudio {
         let Some(ev) = self.cohost_queue.pop() else {
             return;
         };
+        if ev.priority == cohost::Priority::Comment
+            && cohost::classify_comment(&ev.text) == cohost::CommentKind::Spam
+        {
+            return; // spam ignored: no preread, no Gemini, no reply
+        }
         if ev.priority == cohost::Priority::Idle && ev.text != "__opening__" {
             return; // never monologue into an empty room
         }
@@ -1263,7 +1278,11 @@ impl AdiStudio {
             // (TTS synth+playback) while Gemini thinks, so the
             // reply follows with no dead air.
             let mut ev = ev;
+            let guru_chatter = self.profile.cohost_persona == "guru"
+                && ev.priority == cohost::Priority::Comment
+                && !cohost::classify_comment(&ev.text).is_question();
             if !self.profile.cohost_muted
+                && !guru_chatter
                 && matches!(ev.priority, cohost::Priority::Comment | cohost::Priority::Gift)
             {
                 let phrase = self.cohost_brain().preread_phrase(&ev);

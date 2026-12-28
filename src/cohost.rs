@@ -90,7 +90,7 @@ impl Persona {
 /// Default Adi AI persona: a fun Indonesian LIVE host, not a formal
 /// assistant. Editable in Persona & settings, stored in the profile.
 /// Teacher preset persona text (editable like every preset).
-pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran: matematika, IPA, IPS, bahasa Indonesia, bahasa Inggris, dan lainnya. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang. Pertanyaan materi sekolah maupun sains iseng sama-sama dijawab ringkas dan mudah dipahami siswa. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
+pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran: matematika, IPA, IPS, bahasa Indonesia, bahasa Inggris, dan lainnya. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang, tidak terlalu serius, boleh bercanda sedikit, tapi jawaban dan fakta tetap benar apa adanya, tidak dilebih-lebihkan demi lucu. Pertanyaan materi sekolah maupun sains iseng sama-sama dijawab ringkas dan mudah dipahami siswa. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
 pub const DEFAULT_PERSONA_TEXT: &str = "Host LIVE Indonesia yang asik dan ramah: ngobrol santai sama viewer kayak teman nongkrong, lucu secukupnya, hangat, pede, cepat nangkap candaan. Sapa viewer pakai namanya, bikin mereka betah dan mau komentar lagi. Bukan asisten formal, bukan guru, tidak ceramah, tidak kaku.";
 /// Bounded Gemini context: only the last few turns travel with each
 /// request (quota + speed + no rambling from a huge history).
@@ -311,6 +311,205 @@ pub fn teacher_science(lower: &str) -> Option<&'static str> {
     }
 }
 
+
+/// What a viewer comment actually is (1.0.43, Pak Guru AI):
+/// not every comment is a question, so the reply shape, the
+/// Gemini budget, queue priority and the chalkboard all follow
+/// the kind instead of treating chatter like school material.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommentKind {
+    /// School/science question: teach it, chalkboard may show it.
+    MaterialQuestion,
+    /// Any other real question: answer directly, no chalkboard.
+    Question,
+    Greeting,
+    Joke,
+    Statement,
+    /// Promo/link/repeat flood: never spoken, never sent to Gemini.
+    Spam,
+}
+impl CommentKind {
+    pub fn is_question(self) -> bool {
+        matches!(self, CommentKind::MaterialQuestion | CommentKind::Question)
+    }
+    pub fn label_id(self) -> &'static str {
+        match self {
+            CommentKind::MaterialQuestion => "pertanyaan materi",
+            CommentKind::Question => "pertanyaan umum",
+            CommentKind::Greeting => "sapaan",
+            CommentKind::Joke => "candaan",
+            CommentKind::Statement => "pernyataan",
+            CommentKind::Spam => "spam",
+        }
+    }
+}
+
+const MATERIAL_WORDS: &[&str] = &[
+    "matematika", "mtk", "ipa", "ips", "biologi", "fisika", "kimia",
+    "sejarah", "geografi", "ekonomi", "inggris", "grammar", "puisi",
+    "pecahan", "perkalian", "pembagian", "penjumlahan", "pengurangan",
+    "rumus", "soal", "materi", "pelajaran", "ujian", "ulangan", "pr",
+    "fotosintesis", "gravitasi", "pelangi", "petir", "guntur", "hujan",
+    "kentut", "langit", "bulan", "bumi", "matahari", "planet", "atom",
+    "sel", "tumbuhan", "hewan", "ekosistem", "listrik", "magnet",
+    "energi", "gaya", "kecepatan", "volume", "luas", "keliling",
+    "segitiga", "lingkaran", "persegi", "sudut", "bilangan", "angka",
+    "huruf", "kalimat", "paragraf", "cerita", "pancasila", "proklamasi",
+    "peta", "benua", "samudra", "gunung", "sungai", "iklim", "cuaca",
+    "mendidih", "menguap", "membeku", "mencair", "ngantuk", "menguap",
+    "tata", "surya", "oksigen", "karbon", "bakteri", "virus",
+];
+const QUESTION_WORDS: &[&str] = &[
+    "apa", "apakah", "kenapa", "mengapa", "gimana", "bagaimana",
+    "kapan", "siapa", "dimana", "berapa", "bisakah", "bolehkah",
+    "jelaskan", "terangkan", "hitung", "sebutkan", "contohnya",
+];
+
+pub fn classify_comment(text: &str) -> CommentKind {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return CommentKind::Spam;
+    }
+    let ws = words(&lower);
+    // Spam first: links, promo bait, contact bait, repeat floods.
+    let promo = ["http", "www.", "wa.me", "t.me/", ".com", ".net",
+                 "follow back", "follback", "cek profil", "cek bio",
+                 "link di bio", "klik link", "join grup", "promo",
+                 "jual followers", "giveaway palsu", "transfer dulu"]
+        .iter().any(|x| lower.contains(x));
+    let repeated_word = {
+        let mut counts: std::collections::HashMap<&str, usize> = Default::default();
+        for w in &ws { *counts.entry(w.as_str()).or_default() += 1; }
+        counts.values().copied().max().unwrap_or(0) >= 4
+    };
+    let repeated_char = {
+        let mut run = 1usize; let mut best = 1usize; let mut prev = '\0';
+        for c in lower.chars() {
+            if c == prev && c.is_alphanumeric() { run += 1; best = best.max(run); }
+            else { run = 1; }
+            prev = c;
+        }
+        best >= 8
+    };
+    let alpha = lower.chars().filter(|c| c.is_alphabetic()).count();
+    let digits = lower.chars().filter(|c| c.is_ascii_digit()).count();
+    if promo || repeated_word || repeated_char
+        || (digits >= 10 && digits > alpha)
+        || (alpha < 2 && lower.chars().count() > 3)
+    {
+        return CommentKind::Spam;
+    }
+    let question = lower.contains('?')
+        || has_any_word(&lower, QUESTION_WORDS)
+        || has_phrase(&lower, "di mana")
+        || has_phrase(&lower, "apa itu")
+        || has_phrase(&lower, "tolong jelaskan")
+        || has_phrase(&lower, "minta contoh")
+        || ws.iter().any(|w| w.chars().any(|c| c.is_ascii_digit())
+            && lower.chars().any(|c| "+-*/x=".contains(c)));
+    let material = has_any_word(&lower, MATERIAL_WORDS)
+        || teacher_science(&lower).is_some()
+        || has_phrase(&lower, "bahasa indonesia")
+        || has_phrase(&lower, "bahasa inggris")
+        || has_phrase(&lower, "tata surya");
+    // Pure greeting (a greeting wrapped around a real question
+    // still counts as the question).
+    let greeting = has_any_word(&lower, &[
+        "halo", "hallo", "hai", "hello", "hi", "hey", "pagi", "siang",
+        "sore", "malam", "hadir", "absen", "assalamualaikum",
+    ]) || has_phrase(&lower, "selamat pagi")
+        || has_phrase(&lower, "selamat siang")
+        || has_phrase(&lower, "selamat sore")
+        || has_phrase(&lower, "selamat malam");
+    if greeting && !question && ws.len() <= 7 {
+        return CommentKind::Greeting;
+    }
+    // Jokes/laughter: connect with the joke, never lecture it.
+    // Playful science ("kenapa kentut bau") stays material.
+    let joke = has_any_word(&lower, &[
+        "wkwk", "wkwkwk", "haha", "hahaha", "hehe", "ngakak", "lucu",
+        "bercanda", "candaan", "joke", "tebak", "tebakan",
+    ]) || lower.contains("😂") || lower.contains("🤣");
+    if joke && !(question && material && teacher_science(&lower).is_some()) {
+        return CommentKind::Joke;
+    }
+    if question && material {
+        return CommentKind::MaterialQuestion;
+    }
+    if question {
+        return CommentKind::Question;
+    }
+    if greeting {
+        return CommentKind::Greeting;
+    }
+    CommentKind::Statement
+}
+
+
+/// Asia/Jakarta daypart (WIB = UTC+7, no DST): greetings must
+/// match the real clock — never "selamat pagi" at night.
+pub fn jakarta_daypart_for_hour(hour: u32) -> &'static str {
+    match hour % 24 {
+        4..=10 => "pagi",
+        11..=14 => "siang",
+        15..=17 => "sore",
+        _ => "malam",
+    }
+}
+pub fn jakarta_daypart() -> &'static str {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    jakarta_daypart_for_hour(((secs / 3600 + 7) % 24) as u32)
+}
+pub fn jakarta_greeting() -> String {
+    format!("Selamat {}", jakarta_daypart())
+}
+/// A learned greeting carrying the wrong daypart ("selamat pagi"
+/// served at night) must never be spoken.
+fn greeting_time_ok(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["pagi", "siang", "sore", "malam"].iter().all(|d| {
+        !lower.contains(&format!("selamat {d}")) || *d == jakarta_daypart()
+    })
+}
+
+
+/// Accurate Asia/Jakarta date/time label from a Unix timestamp
+/// (WIB = UTC+7, no DST), e.g. "Senin, 28 Desember 2026 pukul
+/// 20.56 WIB". The model must never guess the day/date itself
+/// (no "malming" on a Monday).
+pub fn jakarta_datetime_label_at(unix_secs: u64) -> String {
+    let local = unix_secs + 7 * 3600;
+    let days = (local / 86400) as i64;
+    let secs = local % 86400;
+    let (hour, minute) = (secs / 3600, (secs % 3600) / 60);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    // 1970-01-01 was a Thursday.
+    let weekday = ["Kamis", "Jumat", "Sabtu", "Minggu", "Senin",
+                   "Selasa", "Rabu"][(days.rem_euclid(7)) as usize];
+    let month_name = ["Januari", "Februari", "Maret", "April", "Mei",
+                      "Juni", "Juli", "Agustus", "September", "Oktober",
+                      "November", "Desember"][(month - 1) as usize];
+    format!("{weekday}, {day} {month_name} {year} pukul {hour:02}.{minute:02} WIB")
+}
+pub fn jakarta_datetime_label() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    jakarta_datetime_label_at(secs)
+}
+
 pub struct Brain {
     pub persona: Persona,
     pub persona_text: String,
@@ -525,6 +724,7 @@ impl Brain {
         let options: Vec<String> = self.learned.iter()
             .filter(|(k, _)| k == kind)
             .map(|(_, v)| v.replace("{who}", &who).replace("{gift}", &gift))
+            .filter(|v| greeting_time_ok(v))
             .collect();
         if options.is_empty() { return None; }
         self.counter += 1;
@@ -697,6 +897,27 @@ impl Brain {
             let core = self.choose_varied(options, &who, "", seed);
             return Some(self.style_wrap(core, seed));
         }
+        if ev.priority == Priority::NewViewer && self.persona == Persona::Guru {
+            // Joining is just joining: greet by username with the
+            // correct Jakarta time, never treat it as a homework
+            // (PR) assignment to hand in.
+            let greet = jakarta_greeting();
+            let core = if returning {
+                self.choose_varied(vec![
+                    format!("{greet} {who}, selamat datang lagi di kelas LIVE kita."),
+                    format!("{greet} {who}! Senang kamu balik, duduk yang nyaman ya."),
+                    format!("Eh {who} balik lagi, {greet}! Santai saja di sini."),
+                ], &who, "", seed)
+            } else {
+                self.choose_varied(vec![
+                    format!("{greet} {who}, selamat bergabung di kelas LIVE kita."),
+                    format!("{greet} {who}! Senang kamu mampir, santai saja ya."),
+                    format!("Halo {who}, {greet}! Selamat datang, betah-betah di sini."),
+                    format!("{greet} {who}, baru gabung ya. Duduk yang nyaman, ikut ngobrol santai."),
+                ], &who, "", seed)
+            };
+            return Some(core);
+        }
         if ev.priority == Priority::NewViewer {
             let options = if returning {
                 vec![
@@ -754,9 +975,9 @@ impl Brain {
             };
             if self.persona == Persona::Guru {
                 return Some(self.choose_varied(vec![
-                    format!("Halo anak-anak, selamat datang! Aku {name}, guru kalian di LIVE ini. Tulis pertanyaan materi sekolah atau sains apa saja, nanti kita bahas bareng pelan-pelan.", name = self.name),
-                    format!("Selamat datang semuanya! Aku {name}. Yang mau tanya pelajaran SD, SMP, SMA, atau pertanyaan sains iseng, tulis di komentar ya, kita jawab satu-satu.", name = self.name),
-                    format!("Halo semuanya, selamat datang di kelas LIVE kita! Aku {name}, siap nemenin belajar sambil santai. Jangan malu bertanya, tidak ada pertanyaan yang bodoh.", name = self.name),
+                    format!("{} semuanya, selamat datang! Aku {name}, guru kalian di LIVE ini. Tulis pertanyaan materi sekolah atau sains apa saja, nanti kita bahas bareng pelan-pelan.", jakarta_greeting(), name = self.name),
+                    format!("{} semuanya! Aku {name}. Yang mau tanya pelajaran SD, SMP, SMA, atau pertanyaan sains iseng, tulis di komentar ya, kita jawab satu-satu.", jakarta_greeting(), name = self.name),
+                    format!("{} semuanya, selamat datang di kelas LIVE kita! Aku {name}, siap nemenin belajar sambil santai. Jangan malu bertanya, tidak ada pertanyaan yang bodoh.", jakarta_greeting(), name = self.name),
                 ], "", "", seed));
             }
             return Some(self.choose_varied(vec![
@@ -775,6 +996,61 @@ impl Brain {
         // Comment
         if text.is_empty() || contains_bad(text, &self.banned) {
             return None;
+        }
+        if self.persona == Persona::Guru {
+            // 1.0.43: not every comment is a question. Reply in
+            // the shape of what it actually is; spam is ignored.
+            match classify_comment(text) {
+                CommentKind::Spam => return None,
+                CommentKind::Greeting => {
+                    let core = if lower.contains("assalamualaikum") {
+                        self.choose_varied(vec![
+                            format!("Waalaikumsalam {who}, selamat datang di kelas LIVE kita."),
+                            format!("Waalaikumsalam {who}! Senang kamu hadir, santai saja ya."),
+                            format!("Waalaikumsalam warahmatullah {who}, selamat bergabung."),
+                        ], &who, "", seed)
+                    } else {
+                        self.choose_varied(vec![
+                            format!("{} {who}, selamat datang! Duduk yang nyaman ya.", jakarta_greeting()),
+                            format!("Hai {who}, {}! Senang kamu mampir di kelas LIVE ini.", jakarta_greeting().to_ascii_lowercase()),
+                            format!("{} {who}, hadirnya tercatat. Santai saja di sini.", jakarta_greeting()),
+                            format!("Eh {who} datang, {}! Semoga betah belajar bareng kami.", jakarta_greeting().to_ascii_lowercase()),
+                        ], &who, "", seed)
+                    };
+                    return Some(core);
+                }
+                CommentKind::Joke => {
+                    return Some(self.choose_varied(vec![
+                        format!("Haha, {who} bisa saja. Candaanmu nyambung, kelas jadi tidak tegang."),
+                        format!("Wkwk {who}, itu lucu. Aku ketawa juga nih, lanjut santainya."),
+                        format!("Nah {who} mulai bercanda, seru. Belajar sambil ketawa itu sehat."),
+                        format!("Haha iya juga ya {who}. Kamu memang bisa mencairkan suasana."),
+                    ], &who, "", seed));
+                }
+                CommentKind::Statement
+                    if !has_any_word(&lower, &["makasih", "thanks", "follow", "lag", "ngelag", "suara"]) =>
+                {
+                    return Some(self.choose_varied(vec![
+                        format!("Oh begitu ya {who}, aku dengar kok. Makasih sudah cerita di sini."),
+                        format!("Siap {who}, komentarmu kubaca. Santai saja, ikut nimbrung terus ya."),
+                        format!("Iya {who}, paham. Senang kamu ikut ngobrol di kelas LIVE ini."),
+                        format!("Oke {who}, dicatat ya. Kalau nanti ada materi yang bikin penasaran, tanya saja."),
+                    ], &who, "", seed));
+                }
+                CommentKind::MaterialQuestion => {
+                    if let Some(ans) = teacher_science(&lower) {
+                        return Some(format!("{who}, {ans}"));
+                    }
+                    // No Gemini answer available: never fake a
+                    // material answer from the template.
+                    return Some(self.choose_varied(vec![
+                        format!("Pertanyaan materi yang bagus {who}. Aku tidak mau asal jawab, sebut kelas dan babnya ya biar kita bahas tepat."),
+                        format!("Nah ini materi beneran, {who}. Tulis kelas sama babnya, nanti kita urai pelan-pelan."),
+                        format!("{who}, pertanyaanmu masuk daftar bahasan. Tambahkan contoh soalnya ya, biar jawabannya tidak ngarang."),
+                    ], &who, "", seed));
+                }
+                _ => {}
+            }
         }
         if SENSITIVE.iter().any(|w| has_phrase(&lower, w)) {
             return Some(self.choose_varied(vec![
@@ -933,9 +1209,14 @@ impl Brain {
     /// short enough to be spoken by TTS without lecturing.
     pub fn budget_for(&self, ev: &Event) -> (usize, usize, u32) {
         if self.persona == Persona::Guru && ev.priority == Priority::Comment {
-            // Explaining school material needs one extra short
-            // sentence, still spoken-LIVE length.
-            return (3, 320, 130);
+            // Budget follows the comment kind: material gets room
+            // to teach, a greeting/joke/statement stays one short
+            // line and never turns into a lecture.
+            return match classify_comment(&ev.text) {
+                CommentKind::MaterialQuestion => (3, 320, 130),
+                CommentKind::Question => (2, 220, 90),
+                _ => (1, 140, 60),
+            };
         }
         Self::reply_budget(ev)
     }
@@ -983,6 +1264,28 @@ impl Brain {
                     "dia baru pertama masuk, bikin dia betah dan mau komentar"
                 }
             ),
+            Priority::Comment if self.persona == Persona::Guru => {
+                let kind = classify_comment(&ev.text);
+                let shape = match kind {
+                    CommentKind::MaterialQuestion =>
+                        "Ini pertanyaan materi: jawab langsung ke inti, langkah pendek, satu contoh sehari-hari, sesuai jenjang penanya.",
+                    CommentKind::Question =>
+                        "Ini pertanyaan umum, bukan materi pelajaran: jawab langsung dan singkat, jangan ceramah materi.",
+                    CommentKind::Greeting =>
+                        "Ini cuma sapaan: balas sapa singkat pakai username-nya, jangan mengajar, jangan bertanya balik panjang.",
+                    CommentKind::Joke =>
+                        "Ini candaan: tanggapi nyambung dengan humor ringan pakai username-nya, jangan dijawab seperti soal pelajaran.",
+                    CommentKind::Statement =>
+                        "Ini pernyataan, bukan pertanyaan: tanggapi isinya secara nyambung pakai username-nya, jangan berpura-pura menjawab pertanyaan.",
+                    CommentKind::Spam =>
+                        "Ini spam: jangan dibalas.",
+                };
+                format!(
+                    "Komentar penonton bernama {} tergolong {}: \"{}\". {} Sebut username-nya saja, tanpa panggilan sayang-sayangan.",
+                    safe_name(&ev.user), kind.label_id(),
+                    ev.text.chars().take(200).collect::<String>(), shape
+                )
+            }
             Priority::Comment => format!(
                 "Balas komentar penonton bernama {} : \"{}\", sebut namanya.",
                 safe_name(&ev.user),
@@ -1020,24 +1323,23 @@ impl Brain {
             }
             _ => String::new(),
         };
-        let wib_hour = ((std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs()).unwrap_or(0) / 3600 + 7) % 24) as u32;
-        let daypart = match wib_hour {
-            4..=10 => "pagi", 11..=14 => "siang", 15..=17 => "sore",
-            18..=21 => "malam", _ => "tengah malam",
-        };
-        let teaching = if self.persona == Persona::Guru {
-            "\nCara mengajar wajib: langsung ke inti di kalimat pertama, jangan muter-muter, jangan bertele-tele. Tebak jenjang penanya (SD/SMP/SMA), pakai bahasa sederhana sesuai jenjang itu, langkah pendek-pendek, tepat satu contoh sehari-hari. Pertanyaan sains iseng jawab humor ringan tapi tetap benar. Jangan mengarang fakta atau angka: kalau tidak yakin, akui terus terang. Akhiri kadang dengan pertanyaan penuntun biar siswa ikut berpikir. Tetap pendek untuk LIVE, bukan ceramah."
+        let daypart = jakarta_daypart();
+        let teaching = if self.persona == Persona::Guru
+            && ev.priority == Priority::Comment
+            && classify_comment(&ev.text) == CommentKind::MaterialQuestion
+        {
+            "\nCara mengajar wajib: langsung ke inti di kalimat pertama, jangan muter-muter, jangan bertele-tele. Tebak jenjang penanya (SD/SMP/SMA), pakai bahasa sederhana sesuai jenjang itu, langkah pendek-pendek, tepat satu contoh sehari-hari. Selipkan bercanda ringan secukupnya biar tidak terlalu serius, tapi fakta, angka, dan inti jawaban tetap benar apa adanya, jangan diubah atau dilebihkan demi lucu. Jangan mengarang fakta atau angka: kalau tidak yakin, akui terus terang. Akhiri kadang dengan pertanyaan penuntun biar siswa ikut berpikir. Tetap pendek untuk LIVE, bukan ceramah."
         } else {
             ""
         };
         format!(
-            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} hari waktu Indonesia.{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
+            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} waktu Asia/Jakarta ({} hari); sapaan waktu wajib \"selamat {}\" sesuai jam itu, jangan ucapkan selamat pagi/siang/sore/malam yang tidak sesuai jam. Hari, tanggal, dan jam itu akurat dari sistem: pakai apa adanya kalau menyebut waktu, jangan menebak hari sendiri, jangan bilang malming atau akhir pekan kalau harinya bukan itu. Penonton yang baru bergabung cukup disapa singkat pakai username-nya, itu bukan tugas atau PR, jangan suruh mengerjakan atau mengumpulkan PR.{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
             self.name,
             self.persona_text,
             self.persona.tone(),
             if self.topic.is_empty() { "umum" } else { &self.topic },
+            jakarta_datetime_label(),
+            daypart,
             daypart,
             context,
             anti_repeat,
@@ -1076,11 +1378,18 @@ pub struct Queue {
     next_seq: u64,
     pub dropped: u64,
     pub merged: u64,
+    /// Join arrival times for burst detection (1.0.43): normal
+    /// joins are greeted one by one by username; only a real
+    /// burst (>=3 joins in 5 s) merges into one batch greeting.
+    join_arrivals: VecDeque<Instant>,
+    join_batch_until: Option<Instant>,
 }
 struct Queued {
     at: Instant,
     seq: u64,
     manual: bool,
+    /// Burst batch greeting (several joiners named together).
+    batch: bool,
     ev: Event,
 }
 /// Spoken-freshness budget per kind, from queueing to `pop`.
@@ -1093,7 +1402,7 @@ fn ttl(ev: &Event, manual: bool) -> Option<Duration> {
         Priority::Gift => Duration::from_secs(240),
         // A real question (Pak Guru included) is worth answering
         // late; chatter ("halo bang") is not.
-        Priority::Comment if is_question(&ev.text) => Duration::from_secs(90),
+        Priority::Comment if classify_comment(&ev.text).is_question() => Duration::from_secs(90),
         Priority::Comment => Duration::from_secs(35),
         Priority::Social | Priority::NewViewer => Duration::from_secs(45),
         Priority::Idle => Duration::ZERO,
@@ -1103,13 +1412,7 @@ fn ttl(ev: &Event, manual: bool) -> Option<Duration> {
 /// old queue jumped "?" comments ahead but treated question-word
 /// comments as chatter once queued).
 fn is_question(text: &str) -> bool {
-    text.contains('?')
-        || has_any_word(
-            &text.to_ascii_lowercase(),
-            &["apa", "apakah", "kenapa", "mengapa", "gimana", "bagaimana",
-              "kapan", "siapa", "dimana", "berapa", "bisakah", "bolehkah"],
-        )
-        || has_phrase(&text.to_ascii_lowercase(), "di mana")
+    classify_comment(text).is_question()
 }
 /// Pop order class; FIFO inside a class. Big gifts (>= 100 coins,
 /// the same threshold the Gemini prompt calls "nilainya besar")
@@ -1119,15 +1422,16 @@ fn rank(ev: &Event) -> u8 {
     match ev.priority {
         Priority::Gift if ev.gift_coins >= 100 => 0,
         Priority::Gift => 1,
-        Priority::Comment if is_question(&ev.text) => 2,
-        Priority::Comment => 3,
+        Priority::Comment if classify_comment(&ev.text) == CommentKind::MaterialQuestion => 2,
+        Priority::Comment if is_question(&ev.text) => 3,
+        Priority::Comment => 4,
         Priority::Social => match ev.gift_name.as_str() {
-            "follow" => 4,
-            "share" => 5,
-            _ => 6,
+            "follow" => 5,
+            "share" => 6,
+            _ => 7,
         },
-        Priority::NewViewer => 7,
-        Priority::Idle => 8,
+        Priority::NewViewer => 8,
+        Priority::Idle => 9,
     }
 }
 fn user_key(user: &str) -> String {
@@ -1147,6 +1451,8 @@ impl Queue {
             next_seq: 0,
             dropped: 0,
             merged: 0,
+            join_arrivals: VecDeque::new(),
+            join_batch_until: None,
         }
     }
     fn stale(q: &Queued, now: Instant) -> bool {
@@ -1186,7 +1492,7 @@ impl Queue {
             (Priority::Comment, 3usize),
             (Priority::Gift, 5),
             (Priority::Social, 2),
-            (Priority::NewViewer, 1),
+            (Priority::NewViewer, 4),
             (Priority::Idle, 1),
         ] {
             loop {
@@ -1243,6 +1549,7 @@ impl Queue {
             if t.is_empty()
                 || t.chars().count() > 180
                 || contains_bad(t, banned)
+                || classify_comment(t) == CommentKind::Spam
                 || t.chars().filter(|c| c.is_alphabetic()).count() < 2
             {
                 self.dropped += 1;
@@ -1288,12 +1595,12 @@ impl Queue {
                 self.seen.retain(|_, at| now.duration_since(*at) < Duration::from_secs(20));
             }
         }
-        // Burst aggregation: join/like/share/follow floods merge
-        // into ONE queued greeting naming the LATEST few people
-        // (the old list kept the first four names and greeted
-        // them however late), refreshed so it stays fresh for the
-        // people actually named.
-        if matches!(ev.priority, Priority::Social | Priority::NewViewer) {
+        // Social thanks aggregate (like/share/follow floods are
+        // one thanks naming the latest few). Joins do NOT: normal
+        // joiners are greeted one by one by username, and only a
+        // real burst (>=3 joins within 5 s) merges into one batch
+        // greeting so a flood cannot monopolise the speech queue.
+        if ev.priority == Priority::Social {
             ev.user = safe_name(&ev.user);
             if let Some(existing) = self.items.iter_mut().find(|q| {
                 !q.manual && q.ev.priority == ev.priority && q.ev.gift_name == ev.gift_name
@@ -1314,6 +1621,56 @@ impl Queue {
                 self.merged += 1;
                 return true;
             }
+        }
+        if ev.priority == Priority::NewViewer {
+            ev.user = safe_name(&ev.user);
+            while self.join_arrivals.front()
+                .map(|t| now.duration_since(*t) > Duration::from_secs(5))
+                .unwrap_or(false)
+            {
+                self.join_arrivals.pop_front();
+            }
+            self.join_arrivals.push_back(now);
+            let burst = self.join_arrivals.len() >= 3
+                || self.join_batch_until.map(|t| now < t).unwrap_or(false);
+            if burst {
+                self.join_batch_until = Some(now + Duration::from_secs(5));
+                // Fold every queued single join + this one into a
+                // single batch greeting naming the latest four.
+                let mut names: Vec<String> = Vec::new();
+                let mut avatar = ev.avatar_url.clone();
+                self.items.retain(|q| {
+                    if !q.manual && q.ev.priority == Priority::NewViewer {
+                        for n in q.ev.user.split(", ") {
+                            if !names.iter().any(|x| x == n) {
+                                names.push(n.to_string());
+                            }
+                        }
+                        if avatar.is_empty() {
+                            avatar = q.ev.avatar_url.clone();
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !names.iter().any(|n| n == &ev.user) {
+                    names.push(ev.user.clone());
+                }
+                while names.len() > 4 {
+                    names.remove(0);
+                }
+                ev.user = names.join(", ");
+                ev.avatar_url = avatar;
+                self.next_seq += 1;
+                let seq = self.next_seq;
+                self.insert_sorted(Queued {
+                    at: now, seq, manual: false, batch: true, ev,
+                });
+                self.merged += 1;
+                return self.enforce_caps(seq);
+            }
+            // Normal join: falls through as its own greeting.
         }
         // Repeat gift from the same viewer while the first is
         // still queued: one thanks for the total, re-ranked if
@@ -1357,7 +1714,7 @@ impl Queue {
         }
         self.next_seq += 1;
         let seq = self.next_seq;
-        self.insert_sorted(Queued { at: now, seq, manual: false, ev });
+        self.insert_sorted(Queued { at: now, seq, manual: false, batch: false, ev });
         self.enforce_caps(seq)
     }
     /// Manual test comments always get through (repeat clicks too);
@@ -1374,7 +1731,7 @@ impl Queue {
         }
         self.next_seq += 1;
         let seq = self.next_seq;
-        self.insert_sorted(Queued { at: Instant::now(), seq, manual: true, ev });
+        self.insert_sorted(Queued { at: Instant::now(), seq, manual: true, batch: false, ev });
         Ok(())
     }
     pub fn pop(&mut self) -> Option<Event> {
@@ -1407,6 +1764,8 @@ impl Queue {
         // off/on inside 20 s would swallow the opening greeting
         // and fresh comments identical to the last session's.
         self.items.clear();
+        self.join_arrivals.clear();
+        self.join_batch_until = None;
         self.seen.clear();
         self.seen_pruned = None;
         self.dropped = 0;
@@ -1459,6 +1818,10 @@ pub struct HudState {
     /// triggers it exactly once. Empty = no reaction.
     pub reaction: String,
     pub speak_seq: u64,
+    /// Chalkboard writing for the Guru scene (1.0.43): only a
+    /// material question puts its short answer here; every other
+    /// comment kind leaves the board on her default writing.
+    pub board_text: String,
     /// Head-browser status for stage + panel: empty once her head
     /// frame is arriving; otherwise why it is still waiting
     /// (starting / browser error). Never a substitute head.
@@ -2313,12 +2676,134 @@ mod tests {
         assert!(opening.contains("Pak Guru AI") && opening.contains("selamat datang"), "{opening}");
     }
 
+
+    #[test]
+    fn guru_comment_kinds_get_matching_replies() {
+        use CommentKind::*;
+        assert_eq!(classify_comment("kenapa langit biru?"), MaterialQuestion);
+        assert_eq!(classify_comment("tolong jelaskan fotosintesis"), MaterialQuestion);
+        assert_eq!(classify_comment("pak guru lagi apa?"), Question);
+        assert_eq!(classify_comment("halo pak guru"), Greeting);
+        assert_eq!(classify_comment("selamat malam pak"), Greeting);
+        assert_eq!(classify_comment("wkwk pak guru lucu banget"), Joke);
+        assert_eq!(classify_comment("aku kelas 4 dari Cirebon"), Statement);
+        assert_eq!(classify_comment("cek profilku follow back ya"), Spam);
+        assert_eq!(classify_comment("halo halo halo halo halo"), Spam);
+        assert_eq!(classify_comment("halo pak, kenapa kentut bau?"), MaterialQuestion);
+
+        let mut b = Brain::new(Persona::Guru, "Adi AI", "", "");
+        b.set_persona_text(TEACHER_PERSONA_TEXT);
+        // Greeting: short, username, correct Jakarta time, no PR.
+        let r = b.reply(&ev("Rina", "halo pak guru", Priority::Comment)).unwrap();
+        assert!(r.contains("Rina") && r.chars().count() <= 140, "{r}");
+        assert!(!r.to_ascii_lowercase().contains("pr"), "{r}");
+        for d in ["pagi", "siang", "sore", "malam"] {
+            if r.to_ascii_lowercase().contains(&format!("selamat {d}")) {
+                assert_eq!(d, jakarta_daypart(), "{r}");
+            }
+        }
+        // Joke connects, statement acknowledged, spam ignored.
+        let r = b.reply(&ev("Budi", "wkwk lucu banget pak", Priority::Comment)).unwrap();
+        assert!(r.contains("Budi"), "{r}");
+        let r = b.reply(&ev("Sari", "aku kelas 4 dari Cirebon", Priority::Comment)).unwrap();
+        assert!(r.contains("Sari"), "{r}");
+        assert!(b.reply(&ev("Spam", "cek profilku follow back", Priority::Comment)).is_none());
+        // Budgets + prompt shape follow the kind.
+        assert_eq!(b.budget_for(&ev("Rina", "halo pak", Priority::Comment)).0, 1);
+        assert_eq!(b.budget_for(&ev("Rina", "kenapa langit biru?", Priority::Comment)).0, 3);
+        let p = b.gemini_prompt(&ev("Rina", "halo pak guru", Priority::Comment));
+        assert!(p.contains("tergolong sapaan") && p.contains("jangan mengajar"), "{p}");
+        assert!(p.contains("bukan tugas atau PR"), "{p}");
+        assert!(p.contains(&format!("selamat {}", jakarta_daypart())), "{p}");
+        let p = b.gemini_prompt(&ev("Rina", "wkwk lucu pak", Priority::Comment));
+        assert!(p.contains("tergolong candaan"), "{p}");
+        // Queue drops spam, material question jumps chatter.
+        let mut q = Queue::new();
+        assert!(!q.push(ev("Spam", "klik link di bio", Priority::Comment), ""));
+        assert!(q.push(ev("Budi", "halo pak", Priority::Comment), ""));
+        assert!(q.push(ev("Rina", "kenapa langit biru?", Priority::Comment), ""));
+        assert_eq!(q.pop().unwrap().user, "Rina");
+    }
+
+    #[test]
+    fn jakarta_daypart_boundaries() {
+        assert_eq!(jakarta_daypart_for_hour(4), "pagi");
+        assert_eq!(jakarta_daypart_for_hour(10), "pagi");
+        assert_eq!(jakarta_daypart_for_hour(11), "siang");
+        assert_eq!(jakarta_daypart_for_hour(14), "siang");
+        assert_eq!(jakarta_daypart_for_hour(15), "sore");
+        assert_eq!(jakarta_daypart_for_hour(17), "sore");
+        assert_eq!(jakarta_daypart_for_hour(18), "malam");
+        assert_eq!(jakarta_daypart_for_hour(23), "malam");
+        assert_eq!(jakarta_daypart_for_hour(0), "malam");
+        assert_eq!(jakarta_daypart_for_hour(3), "malam");
+        // Join greeting: time-correct, username, never a PR task.
+        let mut b = Brain::new(Persona::Guru, "Adi AI", "", "");
+        let r = b.reply(&ev("Rina", "", Priority::NewViewer)).unwrap();
+        assert!(r.contains("Rina"), "{r}");
+        assert!(r.contains(&jakarta_greeting()) || r.contains(jakarta_daypart()), "{r}");
+        let low = r.to_ascii_lowercase();
+        assert!(!low.contains("pr") && !low.contains("tugas"), "{r}");
+        for d in ["pagi", "siang", "sore", "malam"] {
+            if low.contains(&format!("selamat {d}")) {
+                assert_eq!(d, jakarta_daypart(), "{r}");
+            }
+        }
+    }
+
+
+    #[test]
+    fn normal_joins_greeted_one_by_one_burst_batches() {
+        let t0 = Instant::now();
+        // Normal pace: separate greetings, username each.
+        let mut q = Queue::new();
+        assert!(q.push_at(ev("Rina", "", Priority::NewViewer), "", t0));
+        assert!(q.push_at(ev("Budi", "", Priority::NewViewer), "",
+            t0 + Duration::from_secs(6)));
+        assert_eq!(q.pop_at(t0 + Duration::from_secs(7)).unwrap().user, "Rina");
+        assert_eq!(q.pop_at(t0 + Duration::from_secs(7)).unwrap().user, "Budi");
+        // Burst: 4 joins inside a second = one batch greeting.
+        let mut q = Queue::new();
+        for (i, n) in ["Rina", "Budi", "Sari", "Dewi"].iter().enumerate() {
+            assert!(q.push_at(ev(n, "", Priority::NewViewer), "",
+                t0 + Duration::from_millis(200 * i as u64)));
+        }
+        assert_eq!(q.len_at(t0 + Duration::from_secs(1)), 1);
+        let batch = q.pop_at(t0 + Duration::from_secs(1)).unwrap();
+        assert!(batch.user.contains("Rina") && batch.user.contains("Dewi"),
+            "{}", batch.user);
+        // Questions jump queued join greetings.
+        let mut q = Queue::new();
+        assert!(q.push_at(ev("Rina", "", Priority::NewViewer), "", t0));
+        assert!(q.push_at(ev("Budi", "kenapa langit biru?", Priority::Comment), "", t0));
+        assert_eq!(q.pop_at(t0).unwrap().user, "Budi");
+        assert_eq!(q.pop_at(t0).unwrap().user, "Rina");
+    }
+
+
+    #[test]
+    fn jakarta_datetime_label_is_accurate() {
+        // Monday 28 Dec 2026 20:56 WIB: never "malming".
+        assert_eq!(jakarta_datetime_label_at(1798466174),
+            "Senin, 28 Desember 2026 pukul 20.56 WIB");
+        assert_eq!(jakarta_datetime_label_at(1767200400),
+            "Kamis, 1 Januari 2026 pukul 00.00 WIB");
+        let mut b = Brain::new(Persona::Guru, "Adi AI", "", "");
+        b.set_persona_text(TEACHER_PERSONA_TEXT);
+        let p = b.gemini_prompt(&ev("Rina", "kenapa langit biru?", Priority::Comment));
+        assert!(p.contains("waktu Asia/Jakarta"), "{p}");
+        assert!(p.contains("jangan bilang malming"), "{p}");
+        assert!(p.contains("bercanda ringan"), "{p}");
+        assert!(p.contains("fakta, angka, dan inti jawaban tetap benar"), "{p}");
+    }
+
     #[test]
     fn guru_scene_is_her_complete_page_not_a_head() {
         // Her pak-guru-ai.html is a whole classroom scene: board,
         // panel, reactions. Embedded verbatim + bridge only.
         assert!(GURU_HTML.contains("<title>Pak Guru AI</title>"));
-        assert!(GURU_HTML.contains("id=\"papan\"") && GURU_HTML.contains("id=\"nama\""));
+        assert!(GURU_HTML.contains("id=\"kartu\"") && GURU_HTML.contains("id=\"kq\"")
+            && GURU_HTML.contains("id=\"nama\"") && GURU_HTML.contains("TANYA PAK GURU"));
         assert!(GURU_HTML.contains("mulaiAksi") && GURU_HTML.contains("REAKSI"));
         // Offline: the only URL is three.js's XHTML namespace id.
         assert_eq!(GURU_HTML.matches("http").count(), GURU_HTML.matches("http://www.w3.org/1999/xhtml").count());
@@ -2329,6 +2814,10 @@ mod tests {
             "her scene embedded byte-identical before the bridge");
         assert!(page.contains("#panel{display:none!important}"),
             "control panel hidden from stream");
+        // Ryzen 3 performance bridge, visual unchanged.
+        assert!(page.contains("now-lastRender<40"), "render capped at capture fps");
+        assert!(page.contains("L.shadow.mapSize.set(1024,1024)"));
+        assert!(page.contains("matrixAutoUpdate=false"));
         // Other personas keep her Adi AI head page.
         assert!(stage_page_html("adi-ai").contains("ai-host") || stage_page_html("adi-ai").len() > 1_000_000);
         assert_ne!(stage_page_html("guru"), stage_page_html("adi-ai"));
@@ -2376,7 +2865,7 @@ mod tests {
         // Gemini prompt: anti-repeat now covers comments as well.
         let p = b.gemini_prompt(&ev("Rina", "halo", Priority::Comment));
         assert!(p.contains("JANGAN ulangi") && p.contains("fresh"), "{p}");
-        assert!(p.contains("waktu Indonesia"), "{p}");
+        assert!(p.contains("waktu Asia/Jakarta"), "{p}");
     }
     #[test]
     fn queue_dedupes_websocket_and_dom_copies() {
@@ -2649,7 +3138,7 @@ mod tests {
         }
         // 5 gifts + 3 questions + 1 like-thanks + 1 join greeting.
         assert_eq!(q.len(), 10);
-        assert_eq!(q.merged, 59 + 39, "joins/likes aggregate, not queue");
+        assert_eq!(q.merged, 58 + 39, "burst joins/likes aggregate, not queue");
         assert_eq!(q.dropped, 22 + 5, "stale comments + smallest gifts evicted");
         let order: Vec<String> = std::iter::from_fn(|| q.pop())
             .map(|e| format!("{}:{}", e.user, e.gift_coins))
@@ -3048,7 +3537,7 @@ pub const HEAD_BRIDGE_JS: &str = r#"
 
 /// Ximena's own Pak Guru AI page (`pak-guru-ai.html`, sent
 /// 2026-12-27): NOT just a head — a complete classroom scene
-/// (teacher at a desk, chalkboard, monitor, clock, plants) with
+/// (gaming chair, desk, laptop, plants, question card) with
 /// its own reaction poses. Embedded byte-identical and used as
 /// the WHOLE stage for the Guru persona, exactly as her file:
 /// no Micin accessories (gift menu/HUD rings/collar/title) are
@@ -3074,6 +3563,54 @@ pub const GURU_BRIDGE_JS: &str = r#"
   document.documentElement.appendChild(st);
   var p=document.getElementById('panel'); if(p)p.hidden=true;
   window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1;
+  // Ryzen 3 / Vega performance (1.0.43), visual unchanged: her
+  // page renders at display vsync (60) while AdiStudio captures
+  // the stage at 24 fps, so cap real WebGL renders to 24 fps;
+  // cap pixel ratio at 1 (stage is captured 540x960 anyway);
+  // shadow map 2048 -> 1024 refreshed at 10 fps (shadows stay,
+  // they just update slower than the teacher); static scenery
+  // stops recomputing matrices every frame. If measured fps
+  // still sags, pixel ratio steps down and back up by itself.
+  try{
+    r.setPixelRatio(Math.min(window.devicePixelRatio||1,1));
+    if(typeof ukuran==='function') ukuran();
+    if(typeof L!=='undefined'&&L.shadow){
+      L.shadow.mapSize.set(1024,1024);
+      if(L.shadow.map){L.shadow.map.dispose(); L.shadow.map=null;}
+    }
+    r.shadowMap.autoUpdate=false; r.shadowMap.needsUpdate=true;
+    setInterval(function(){r.shadowMap.needsUpdate=true;},100);
+    var animated=new Set();
+    [typeof guru!=='undefined'?guru:null,
+     typeof kepala!=='undefined'?kepala:null,
+     typeof mulut!=='undefined'?mulut:null,
+     typeof senyum!=='undefined'?senyum:null]
+      .forEach(function(o){if(o)o.traverse(function(c){animated.add(c);});});
+    if(typeof tangan!=='undefined')tangan.forEach(function(o){
+      o.traverse(function(c){animated.add(c);});});
+    if(typeof mata!=='undefined')mata.forEach(function(o){
+      o.traverse(function(c){animated.add(c);});});
+    if(typeof alis!=='undefined')alis.forEach(function(o){animated.add(o);});
+    scene.traverse(function(o){
+      if(!animated.has(o)&&o!==scene){o.updateMatrix(); o.matrixAutoUpdate=false;}
+    });
+    var origRender=r.render.bind(r), lastRender=0;
+    var frames=0, fpsAt=performance.now(), ratio=1;
+    r.render=function(a,b){
+      var now=performance.now();
+      if(now-lastRender<40) return; // 24 fps, capture rate
+      lastRender=now; frames++;
+      if(now-fpsAt>=2000){
+        var fps=frames*1000/(now-fpsAt); frames=0; fpsAt=now;
+        if(fps<20&&ratio>0.7){ratio=Math.max(0.7,ratio-0.15);}
+        else if(fps>23&&ratio<1){ratio=Math.min(1,ratio+0.15);}
+        else ratio=ratio;
+        r.setPixelRatio(ratio);
+        if(typeof ukuran==='function') ukuran();
+      }
+      origRender(a,b);
+    };
+  }catch(e){}
   try{
     tahan=false; ngomong=false; kalimat='';
     sampel=new Uint8Array(512);
@@ -3089,7 +3626,16 @@ pub const GURU_BRIDGE_JS: &str = r#"
   window.__adiSet=function(level,board,viewer,reaction,seq){
     window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     try{
-      // Board stays exactly as her file: never rewritten.
+      // Question card only for material questions: board carries
+      // the short material answer while it is spoken; every other
+      // comment kind leaves her default card untouched.
+      if(board!==undefined&&board!==window.__adiBoard){
+        window.__adiBoard=board;
+        var kn=document.getElementById('kn'), kq=document.getElementById('kq');
+        var material=board&&board.indexOf('Silakan Bertanya')!==0;
+        if(kn)kn.textContent=material&&viewer?viewer+' bertanya':'';
+        if(kq)kq.textContent=material?board.replace(/\n/g,' '):'Tulis pertanyaanmu di komentar 👇';
+      }
       if(viewer!==undefined){
         var n=document.getElementById('nama');
         if(n&&n.value!==viewer) n.value=viewer;
@@ -3176,9 +3722,13 @@ pub fn guru_board_text(text: &str) -> String {
 pub fn head_live_eval() -> String {
     let hud = hud();
     if hud.persona == "guru" {
-        // Board text NEVER changes (Ximena 09:15): it stays her
-        // file's own default writing, no question/answer on it.
-        let board = guru_board_text("");
+        // Board (1.0.43): her default writing, except while a
+        // material question's answer is being spoken.
+        let board = if hud.speaking() && !hud.board_text.trim().is_empty() {
+            guru_board_text(&hud.board_text)
+        } else {
+            guru_board_text("")
+        };
         return format!(
             "window.__adiSet&&window.__adiSet({:.3},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),

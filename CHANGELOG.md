@@ -3,6 +3,42 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.43
+- New Pak Guru AI visual (her pak-guru-ai__6.html, embedded
+  byte-identical, not redrawn) with Ryzen 3 performance tuning
+  that does not change the look: WebGL renders capped at the
+  24 fps stage capture rate instead of display vsync, pixel
+  ratio capped/adaptive, shadow map 1024 refreshed at 10 fps,
+  static scenery matrices frozen. The question card shows only
+  material questions; other comment kinds leave her default
+  card untouched.
+- Pak Guru AI reads the comment kind first (1.0.43): every
+  comment is classified as a material question, general
+  question, greeting, joke, statement, or spam, and the reply
+  shape follows the kind. Material questions are taught with
+  room to explain and are the only comments that write on the
+  chalkboard; greetings get a short username reply, jokes are
+  answered in kind, statements are acknowledged without
+  pretending they were questions, and spam (links, promo bait,
+  repeat floods) is ignored before preread/Gemini so it never
+  burns quota or a speech slot. Queue priority and Gemini
+  budget follow the kind too, and non-question chatter is no
+  longer read aloud before the reply.
+- Fast response without false batching: normal joiners are
+  greeted one by one by username; only a real burst (3+ joins
+  within 5 seconds) merges into one batch greeting, and
+  material/general questions jump queued join greetings.
+- Accurate Jakarta date/time in the prompt (weekday, date,
+  month, year, clock from the system, never guessed — no
+  "malming" on a Monday), and Pak Guru keeps light jokes
+  without bending facts, numbers, or the core answer.
+- Jakarta-time greetings: join/opening/greeting replies use
+  selamat pagi/siang/sore/malam from the real Asia/Jakarta
+  clock (never selamat pagi at night), learned greetings with
+  the wrong daypart are never served, and a viewer who just
+  joined is greeted by username only — joining is not a
+  homework (PR) assignment and is never treated as one.
+
 ## 1.0.42
 - Hardware encoder actually used, faster: Self-Test on the target
   laptop (Acer Aspire 3, Ryzen 3/Vega) proved AMDh264Encoder (AMF)
