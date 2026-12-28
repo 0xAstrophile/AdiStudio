@@ -1818,10 +1818,15 @@ pub struct HudState {
     /// triggers it exactly once. Empty = no reaction.
     pub reaction: String,
     pub speak_seq: u64,
-    /// Chalkboard writing for the Guru scene (1.0.43): only a
-    /// material question puts its short answer here; every other
-    /// comment kind leaves the board on her default writing.
+    /// Chalkboard writing for the Guru scene: a question first
+    /// shows the FULL question on the card while it is read and
+    /// thought about, then flips to the FULL answer (1.0.44, no
+    /// ellipsis truncation). Chatter leaves the default card.
     pub board_text: String,
+    pub board_question: String,
+    pub board_question_since: Option<Instant>,
+    pub board_answer_at: Option<Instant>,
+    pub board_until: Option<Instant>,
     /// Head-browser status for stage + panel: empty once her head
     /// frame is arriving; otherwise why it is still waiting
     /// (starting / browser error). Never a substitute head.
@@ -2821,12 +2826,14 @@ mod tests {
         // Other personas keep her Adi AI head page.
         assert!(stage_page_html("adi-ai").contains("ai-host") || stage_page_html("adi-ai").len() > 1_000_000);
         assert_ne!(stage_page_html("guru"), stage_page_html("adi-ai"));
-        // Board: idle default is her own text; answers wrap to <=3 lines.
-        assert_eq!(guru_board_text(""),
-            "Silakan Bertanya\nApa Saja!\nTulis di kolom komentar ya");
-        let b = guru_board_text("Kentut bau karena gas belerang dari bakteri usus");
-        assert!(b.lines().count() <= 3, "{b}");
-        assert!(b.contains("Kentut"), "{b}");
+        // Card: full question/answer, never ellipsis-truncated.
+        assert_eq!(guru_board_text(""), "");
+        let long = "Kenapa langit berwarna biru padahal cahaya matahari putih dan apa hubungannya dengan hamburan cahaya di atmosfer bumi kita";
+        assert_eq!(guru_board_text(long), long);
+        assert!(!guru_board_text(long).contains('…'));
+        // Bridge must not reset her camera (detak turun fix).
+        assert!(!page[cut..].contains("ukuran()"),
+            "bridge ukuran() resets camera");
     }
 
     #[test]
@@ -3572,8 +3579,14 @@ pub const GURU_BRIDGE_JS: &str = r#"
   // stops recomputing matrices every frame. If measured fps
   // still sags, pixel ratio steps down and back up by itself.
   try{
+    // 1.0.44: never call her ukuran function from the bridge. It
+    // resets cam.position/lookAt to the page-load framing, while
+    // her animation loop frames the shot differently every frame;
+    // a bridge ukuran call right before a render produced one
+    // shifted frame = the visible downward "detak" every ~2 s
+    // (measured in Adi's viewer video: jump every 2.04 s).
+    // setPixelRatio reapplies the renderer size by itself.
     r.setPixelRatio(Math.min(window.devicePixelRatio||1,1));
-    if(typeof ukuran==='function') ukuran();
     if(typeof L!=='undefined'&&L.shadow){
       L.shadow.mapSize.set(1024,1024);
       if(L.shadow.map){L.shadow.map.dispose(); L.shadow.map=null;}
@@ -3602,11 +3615,10 @@ pub const GURU_BRIDGE_JS: &str = r#"
       lastRender=now; frames++;
       if(now-fpsAt>=2000){
         var fps=frames*1000/(now-fpsAt); frames=0; fpsAt=now;
-        if(fps<20&&ratio>0.7){ratio=Math.max(0.7,ratio-0.15);}
-        else if(fps>23&&ratio<1){ratio=Math.min(1,ratio+0.15);}
-        else ratio=ratio;
-        r.setPixelRatio(ratio);
-        if(typeof ukuran==='function') ukuran();
+        var next=ratio;
+        if(fps<20&&ratio>0.7){next=Math.max(0.7,ratio-0.15);}
+        else if(fps>23&&ratio<1){next=Math.min(1,ratio+0.15);}
+        if(next!==ratio){ratio=next; r.setPixelRatio(ratio);}
       }
       origRender(a,b);
     };
@@ -3634,7 +3646,15 @@ pub const GURU_BRIDGE_JS: &str = r#"
         var kn=document.getElementById('kn'), kq=document.getElementById('kq');
         var material=board&&board.indexOf('Silakan Bertanya')!==0;
         if(kn)kn.textContent=material&&viewer?viewer+' bertanya':'';
-        if(kq)kq.textContent=material?board.replace(/\n/g,' '):'Tulis pertanyaanmu di komentar 👇';
+        if(kq){
+          var txt=material?board.replace(/\n/g,' '):'Tulis pertanyaanmu di komentar 👇';
+          kq.textContent=txt;
+          // Full text, never ellipsis: shrink the card font as
+          // the question/answer grows so all of it fits.
+          var n=txt.length;
+          kq.style.fontSize=n<=42?'':(n<=80?'4.4cqw':(n<=140?'3.8cqw':(n<=220?'3.3cqw':'2.9cqw')));
+          kq.style.lineHeight='1.28';
+        }
       }
       if(viewer!==undefined){
         var n=document.getElementById('nama');
@@ -3677,41 +3697,13 @@ pub fn stage_page_html(persona: &str) -> String {
     }
 }
 
-/// Chalkboard lines for the Guru scene: her board renders at most
-/// 3 lines (two big, one small). Wrap the short answer/question
-/// into <=3 lines; idle restores her own default board text.
+/// Card text for the Guru scene: full question, then full
+/// answer; idle restores her own default card text.
 pub fn guru_board_text(text: &str) -> String {
-    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() {
-        return "Silakan Bertanya\nApa Saja!\nTulis di kolom komentar ya".into();
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for word in clean.split(' ') {
-        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > 17 {
-            lines.push(std::mem::take(&mut cur));
-            if lines.len() == 3 {
-                break;
-            }
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(word);
-    }
-    if lines.len() < 3 && !cur.is_empty() {
-        lines.push(cur);
-    }
-    // Anything that did not fit gets an ellipsis on the last line.
-    let shown: usize = lines.iter().map(|l| l.chars().count()).sum::<usize>()
-        + lines.len().saturating_sub(1);
-    if shown < clean.chars().count() {
-        if let Some(last) = lines.last_mut() {
-            let trimmed: String = last.chars().take(16).collect();
-            *last = format!("{trimmed}\u{2026}");
-        }
-    }
-    lines.join("\n")
+    // 1.0.44: the card shows the question/answer in full; the
+    // bridge auto-fits the font instead of truncating with an
+    // ellipsis that cut answers mid-sentence.
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// JS expression the browser thread evaluates ~10x/s to drive her
@@ -3722,9 +3714,16 @@ pub fn guru_board_text(text: &str) -> String {
 pub fn head_live_eval() -> String {
     let hud = hud();
     if hud.persona == "guru" {
-        // Board (1.0.43): her default writing, except while a
-        // material question's answer is being spoken.
-        let board = if hud.speaking() && !hud.board_text.trim().is_empty() {
+        // Card (1.0.44): full question first (while read/thought),
+        // then the full answer; default card otherwise.
+        let now = Instant::now();
+        let board_live = hud.board_until.map(|t| t > now).unwrap_or(false);
+        let board = if board_live
+            && !hud.board_question.trim().is_empty()
+            && hud.board_answer_at.map(|t| t > now).unwrap_or(true)
+        {
+            guru_board_text(&hud.board_question)
+        } else if board_live && !hud.board_text.trim().is_empty() {
             guru_board_text(&hud.board_text)
         } else {
             guru_board_text("")

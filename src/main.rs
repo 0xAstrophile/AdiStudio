@@ -235,6 +235,12 @@ struct AdiStudio {
     /// "Room siap" status in Manage + dock until LIVE starts.
     /// Session-only, like the stream key it belongs to.
     room_ready: bool,
+    /// 1.0.44: when the current room/key was created and whether
+    /// the key came from Create Room (vs typed manually). A room
+    /// key dies on Stop (room finished) and on its expire time;
+    /// reusing it made LIVE never appear while bitrate flowed.
+    room_created_at: Option<Instant>,
+    key_from_room: bool,
     show_boost: bool,
     show_account: bool,
     chat_input: String,
@@ -456,6 +462,8 @@ impl AdiStudio {
             snap_guides: (None, None),
             show_manage_broadcast: false,
             room_ready: false,
+            room_created_at: None,
+            key_from_room: false,
             show_boost: false,
             show_account: false,
             chat_input: String::new(),
@@ -935,16 +943,38 @@ impl AdiStudio {
                 _ => String::new(),
             },
             speak_seq: prev.speak_seq + 1,
-            // Chalkboard only for material questions (1.0.43).
+            // Card (1.0.44): every Pak Guru question shows the
+            // full question first, then flips to the full answer
+            // when the answer starts being spoken. Preread already
+            // showed the question while Gemini thought; keep it up
+            // at least 2.5 s total so it can actually be read.
             board_text: if self.profile.cohost_persona == "guru"
                 && ev.priority == cohost::Priority::Comment
-                && cohost::classify_comment(&ev.text)
-                    == cohost::CommentKind::MaterialQuestion
+                && cohost::classify_comment(&ev.text).is_question()
             {
                 reply.clone()
             } else {
                 String::new()
             },
+            board_question: if self.profile.cohost_persona == "guru"
+                && ev.priority == cohost::Priority::Comment
+                && cohost::classify_comment(&ev.text).is_question()
+            {
+                ev.text.trim().to_string()
+            } else {
+                String::new()
+            },
+            board_question_since: prev.board_question_since,
+            board_answer_at: {
+                let start = Instant::now();
+                let flip = start + dur.mul_f32(read_frac.clamp(0.0, 1.0));
+                let min_show = prev
+                    .board_question_since
+                    .map(|t| t + Duration::from_millis(2500))
+                    .unwrap_or(flip);
+                Some(flip.max(min_show))
+            },
+            board_until: Some(Instant::now() + dur + Duration::from_secs(2)),
             head_status: prev.head_status.clone(),
         });
         if !self.profile.cohost_muted {
@@ -1208,8 +1238,20 @@ impl AdiStudio {
                             self.deliver_cohost_reply(ev, reply);
                         }
                         Ok(_) => {
-                            self.cohost_brain_detail =
-                                "Jawaban Gemini kena kata terlarang, Adi AI diam (template mati).".into();
+                            // A question that was read aloud must
+                            // still be answered (1.0.44).
+                            if ev.priority == cohost::Priority::Comment
+                                && cohost::classify_comment(&ev.text).is_question()
+                            {
+                                self.cohost_brain_detail =
+                                    "Jawaban Gemini kena kata terlarang; pertanyaan tetap dijawab cadangan lokal.".into();
+                                if let Some(reply) = self.cohost_brain().reply(&ev) {
+                                    self.deliver_cohost_reply(ev, reply);
+                                }
+                            } else {
+                                self.cohost_brain_detail =
+                                    "Jawaban Gemini kena kata terlarang, Adi AI diam (template mati).".into();
+                            }
                         }
                         Err(e) => {
                             // Local/template brain is OFF by default
@@ -1221,6 +1263,20 @@ impl AdiStudio {
                                 self.cohost_brain_label = "Template".into();
                                 self.cohost_brain_detail = format!(
                                     "Semua key Gemini gagal ({e}); template cadangan yang kamu nyalakan menjawab."
+                                );
+                                if let Some(reply) = self.cohost_brain().reply(&ev) {
+                                    self.deliver_cohost_reply(ev, reply);
+                                }
+                            } else if ev.priority == cohost::Priority::Comment
+                                && cohost::classify_comment(&ev.text).is_question()
+                            {
+                                // Read aloud = must be answered.
+                                // Gemini down never leaves a Pak
+                                // Guru question hanging (1.0.44);
+                                // panel labels the fallback honestly.
+                                self.cohost_brain_label = "Cadangan lokal".into();
+                                self.cohost_brain_detail = format!(
+                                    "Semua key Gemini gagal ({e}); pertanyaan tetap dijawab cadangan lokal, bukan dibiarkan menggantung."
                                 );
                                 if let Some(reply) = self.cohost_brain().reply(&ev) {
                                     self.deliver_cohost_reply(ev, reply);
@@ -1296,6 +1352,27 @@ impl AdiStudio {
                 }
                 ev.preread = true;
                 self.cohost_last_speak = Instant::now();
+                // Card shows the full question from the moment it
+                // is read aloud, through Gemini thinking, until
+                // the answer flips it (1.0.44).
+                if self.profile.cohost_persona == "guru"
+                    && ev.priority == cohost::Priority::Comment
+                    && cohost::classify_comment(&ev.text).is_question()
+                {
+                    let mut hud = cohost::hud();
+                    hud.enabled = true;
+                    hud.persona = self.profile.cohost_persona.clone();
+                    hud.question_user = cohost::safe_name(&ev.user);
+                    hud.question_text = ev.text.clone();
+                    hud.board_question = ev.text.trim().to_string();
+                    hud.board_question_since = Some(Instant::now());
+                    hud.board_text = String::new();
+                    hud.board_answer_at = None;
+                    hud.board_until = Some(Instant::now() + Duration::from_secs(45));
+                    hud.speaking_until =
+                        Some(Instant::now() + cohost::speak_duration(&phrase));
+                    cohost::set_hud(hud);
+                }
             }
             let prompt = self.cohost_brain().gemini_prompt(&ev);
             let (_, max_chars, max_tokens) = self.cohost_brain().budget_for(&ev);
@@ -1862,6 +1939,16 @@ impl AdiStudio {
                     }
                 }
             }
+            if self.key_from_room {
+                // The room is finished on the platform, so its
+                // key is dead. Clear it; the next Start creates a
+                // fresh room automatically instead of publishing
+                // into a dead room that never shows on TikTok.
+                self.stream_key.clear();
+                self.room_ready = false;
+                self.room_created_at = None;
+                self.key_from_room = false;
+            }
             self.notice = Some(self.tr2("LIVE stopped.", "LIVE dihentikan.").into());
         } else {
             // 1.0.41: pressing Go LIVE closes Manage Broadcast and
@@ -1870,6 +1957,50 @@ impl AdiStudio {
             // below reopens Manage/Sign In only as guidance.
             self.show_manage_broadcast = false;
             self.show_settings = false;
+            // 1.0.44 one-click fresh room: signed in + title set +
+            // (no key, or a room key that is stale/expired) creates
+            // a fresh LIVE room right here, so Start always
+            // publishes to a live room with a valid key.
+            let key_stale = self.key_from_room
+                && (self
+                    .room_created_at
+                    .map(|t| t.elapsed() > Duration::from_secs(600))
+                    .unwrap_or(true)
+                    || stream_key_expired(&self.stream_key));
+            if self.session.as_ref().map(|s| s.is_logged_in()).unwrap_or(false)
+                && !self.profile.broadcast_title.trim().is_empty()
+                && (self.stream_key.trim().is_empty() || key_stale)
+            {
+                let sess = self.session.clone().unwrap();
+                match platform::create_broadcast(
+                    &sess,
+                    &self.profile.broadcast_title,
+                    &self.profile.broadcast_category,
+                    &self.profile.broadcast_topic,
+                ) {
+                    Ok(info) => {
+                        self.profile.rtmp_url = info.rtmp_url;
+                        self.stream_key = info.stream_key;
+                        self.live.state.lock().unwrap().room_id = info.room_id;
+                        self.room_ready = true;
+                        self.room_created_at = Some(Instant::now());
+                        self.key_from_room = true;
+                        self.notice = Some(format!(
+                            "{} @{}",
+                            self.tr2(
+                                "Fresh LIVE room created for",
+                                "Room LIVE baru dibuat untuk",
+                            ),
+                            sess.username
+                        ));
+                    }
+                    Err(e) => {
+                        self.show_manage_broadcast = true;
+                        self.notice = Some(e);
+                        return;
+                    }
+                }
+            }
             if self.profile.rtmp_url.trim().is_empty() || self.stream_key.trim().is_empty() {
                 // Account path first: a logged-in user never needs
                 // to type a stream key. Manage Broadcast creates
@@ -7675,6 +7806,8 @@ impl AdiStudio {
                                         // Persistent status (below + dock),
                                         // unlike the expiring notice.
                                         self.room_ready = true;
+                                        self.room_created_at = Some(Instant::now());
+                                        self.key_from_room = true;
                                         self.notice = Some(format!(
                                             "{} - {}",
                                             info.message,
@@ -10610,6 +10743,19 @@ fn cli_modes(args: &[String]) -> Option<i32> {
     engine.shutdown();
     audio_capture.stop();
     Some(if stats.encoded_frames > 0 { 0 } else { 1 })
+}
+
+/// TikTok push keys carry expire=<unix>; a key past (or within a
+/// minute of) expiry publishes nowhere.
+fn stream_key_expired(key: &str) -> bool {
+    let Some(pos) = key.find("expire=") else { return false };
+    let digits: String = key[pos + 7..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(expire) = digits.parse::<u64>() else { return false };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    expire <= now + 60
 }
 
 fn main() -> eframe::Result {

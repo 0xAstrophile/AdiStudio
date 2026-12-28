@@ -340,6 +340,13 @@ struct Output {
     audio_pts_samples: u64,
     audio_fed_samples: u64,
     last_pts_ms: u64,
+    /// 1.0.44: RTMP timestamps rebase to ~0 at each publish.
+    /// The output clock starts when the output is created
+    /// (record/replay/preview can predate Start by minutes);
+    /// ingest that receives a first timestamp of e.g. 600000 ms
+    /// buffers instead of showing the LIVE promptly.
+    stream_pts_base: Option<u64>,
+    youtube_pts_base: Option<u64>,
 }
 
 impl Output {
@@ -447,6 +454,8 @@ impl Output {
             audio_pts_samples: 0,
             audio_fed_samples: 0,
             last_pts_ms: 0,
+            stream_pts_base: None,
+            youtube_pts_base: None,
         })
     }
 }
@@ -844,18 +853,48 @@ fn run_engine(
                             .and_then(|parsed| RtmpClient::connect(&parsed))
                         {
                             Ok(client) => {
+                                let verified = client.publish_verified();
                                 out.rtmp = Some(RtmpSink::spawn(client));
                                 out.headers_sent = false;
+                                out.stream_pts_base = None;
+                                // First frame after publish is an
+                                // IDR + headers, not up to 2 s later
+                                // at the next GOP boundary.
+                                out.force_keyframe = true;
                                 any_streaming = true;
                                 if !is_primary {
                                     dual_streaming = true;
                                 }
                                 log_event(
                                     &stats,
-                                    format!(
-                                        "Stream connected ({} RTMP publish started)",
-                                        out.orientation.label()
-                                    ),
+                                    if verified {
+                                        format!(
+                                            "Stream connected ({} RTMP publish accepted by server)",
+                                            out.orientation.label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Stream connected ({} RTMP sent; server gave no publish verdict yet)",
+                                            out.orientation.label()
+                                        )
+                                    },
+                                );
+                            }
+                            Err(e) if rtmp::is_publish_rejected(&e) => {
+                                // Dead room/key: reconnecting the
+                                // same key can never succeed and
+                                // only fakes a running LIVE.
+                                out.stream_target = None;
+                                out.reconnect_at = None;
+                                out.reconnect_rx = None;
+                                let mut st = poison_lock(&stats);
+                                st.last_error = Some(e.clone());
+                                st.stream_reconnecting = false;
+                                st.stream_stage = String::new();
+                                drop(st);
+                                log_event(
+                                    &stats,
+                                    format!("Stream rejected ({}): {e}", out.orientation.label()),
                                 );
                             }
                             Err(e) => {
@@ -1000,6 +1039,8 @@ fn run_engine(
                         out.youtube = None;
                         out.youtube_headers_sent = false;
                         out.headers_sent = false;
+                        out.stream_pts_base = None;
+                        out.youtube_pts_base = None;
                         // Manual stop ends reconnect too, instantly.
                         // Generation bump (1.0.41): any reconnect
                         // result already in flight is now stale.
@@ -1088,6 +1129,7 @@ fn run_engine(
                     Ok((_, _, Ok(sink))) => {
                         out.rtmp = Some(sink);
                         out.headers_sent = false;
+                        out.stream_pts_base = None;
                         out.force_keyframe = true;
                         out.reconnect_attempt = 0;
                         out.reconnect_rx = None;
@@ -1099,6 +1141,18 @@ fn run_engine(
                         st.last_error = None;
                         drop(st);
                         log_event(&stats, "Stream reconnected automatically".into());
+                    }
+                    Ok((_, _, Err(e))) if rtmp::is_publish_rejected(&e) => {
+                        out.reconnect_rx = None;
+                        out.reconnect_at = None;
+                        out.stream_target = None;
+                        let mut st = poison_lock(&stats);
+                        st.streaming = false;
+                        st.stream_reconnecting = false;
+                        st.stream_stage = String::new();
+                        st.last_error = Some(e.clone());
+                        drop(st);
+                        log_event(&stats, format!("Stream rejected on reconnect: {e}"));
                     }
                     Ok((_, _, Err(e))) => {
                         out.reconnect_rx = None;
@@ -1496,13 +1550,24 @@ fn run_engine(
                         }
                         if let Some(client) = out.rtmp.as_ref() {
                             if !out.headers_sent {
+                                let vkbps = out
+                                    .preset
+                                    .safe_video_bitrate_kbps(profile.video_bitrate_kbps);
                                 if let Err(e) = client
-                                    .send_avc_header(&enc.sps, &enc.pps)
+                                    .send_metadata(
+                                        out.width,
+                                        out.height,
+                                        out.fps,
+                                        vkbps,
+                                        profile.audio_bitrate_kbps,
+                                    )
+                                    .and_then(|_| client.send_avc_header(&enc.sps, &enc.pps))
                                     .and_then(|_| client.send_aac_header(out.encoders.asc()))
                                 {
                                     stream_failed(out, &stats, e);
                                 } else {
                                     out.headers_sent = true;
+                                    out.stream_pts_base = Some(enc.pts_ms);
                                 }
                             }
                         }
@@ -1516,34 +1581,41 @@ fn run_engine(
                                     Some(format!("Recording write failed: {e}"));
                             }
                         }
-                        if let Some(client) = out.rtmp.as_ref() {
-                            if out.headers_sent {
-                                if let Err(e) =
-                                    client.send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
-                                {
-                                    stream_failed(out, &stats, e);
-                                }
+                        if out.rtmp.is_some() && out.headers_sent {
+                            let pts = rebase_pts(&mut out.stream_pts_base, enc.pts_ms);
+                            let client = out.rtmp.as_ref().unwrap();
+                            if let Err(e) = client.send_video(&enc.avcc, pts, enc.keyframe) {
+                                stream_failed(out, &stats, e);
                             }
                         }
                         if out.youtube.is_some() && !out.youtube_headers_sent {
                             let asc = out.encoders.asc().to_vec();
+                            let vkbps = out
+                                .preset
+                                .safe_video_bitrate_kbps(profile.video_bitrate_kbps);
                             if let Some(client) = out.youtube.as_ref() {
                                 if client
-                                    .send_avc_header(&enc.sps, &enc.pps)
+                                    .send_metadata(
+                                        out.width,
+                                        out.height,
+                                        out.fps,
+                                        vkbps,
+                                        profile.audio_bitrate_kbps,
+                                    )
+                                    .and_then(|_| client.send_avc_header(&enc.sps, &enc.pps))
                                     .and_then(|_| client.send_aac_header(&asc))
                                     .is_ok()
                                 {
                                     out.youtube_headers_sent = true;
+                                    out.youtube_pts_base = Some(enc.pts_ms);
                                 }
                             }
                         }
-                        if let Some(client) = out.youtube.as_ref() {
-                            if out.youtube_headers_sent {
-                                if let Err(e) =
-                                    client.send_video(&enc.avcc, enc.pts_ms as u32, enc.keyframe)
-                                {
-                                    youtube_failed(out, &stats, e);
-                                }
+                        if out.youtube.is_some() && out.youtube_headers_sent {
+                            let pts = rebase_pts(&mut out.youtube_pts_base, enc.pts_ms);
+                            let client = out.youtube.as_ref().unwrap();
+                            if let Err(e) = client.send_video(&enc.avcc, pts, enc.keyframe) {
+                                youtube_failed(out, &stats, e);
                             }
                         }
                         // 1.0.39: replay buffer only when enabled.
@@ -1587,18 +1659,18 @@ fn run_engine(
                         if profile.replay_secs > 0 {
                             out.replay.push_audio(au.clone(), pts_ms);
                         }
-                        if let Some(client) = out.rtmp.as_ref() {
-                            if out.headers_sent {
-                                if let Err(e) = client.send_audio(&au, pts_ms as u32) {
-                                    stream_failed(out, &stats, e);
-                                    break;
-                                }
+                        if out.rtmp.is_some() && out.headers_sent {
+                            let pts = rebase_pts(&mut out.stream_pts_base, pts_ms);
+                            let client = out.rtmp.as_ref().unwrap();
+                            if let Err(e) = client.send_audio(&au, pts) {
+                                stream_failed(out, &stats, e);
+                                break;
                             }
                         }
-                        if let Some(client) = out.youtube.as_ref() {
-                            if out.youtube_headers_sent {
-                                let _ = client.send_audio(&au, pts_ms as u32);
-                            }
+                        if out.youtube.is_some() && out.youtube_headers_sent {
+                            let pts = rebase_pts(&mut out.youtube_pts_base, pts_ms);
+                            let client = out.youtube.as_ref().unwrap();
+                            let _ = client.send_audio(&au, pts);
                         }
                     }
                 }
@@ -1784,6 +1856,12 @@ pub fn reconnect_backoff(attempt: u32) -> Duration {
     }
 }
 
+/// Rebase an output-clock timestamp to the publish clock.
+pub fn rebase_pts(base: &mut Option<u64>, pts_ms: u64) -> u32 {
+    let b = *base.get_or_insert(pts_ms);
+    pts_ms.saturating_sub(b).min(u32::MAX as u64) as u32
+}
+
 fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
     // 1.0.37 (Ximena: LIVE gampang terputus, harus klik Start lagi):
     // a dropped RTMP connection no longer ends the session. The
@@ -1792,6 +1870,7 @@ fn stream_failed(out: &mut Output, stats: &SharedStats, e: String) {
     // backoff. Only manual Stop ends the LIVE.
     out.rtmp = None;
     out.headers_sent = false;
+    out.stream_pts_base = None;
     if out.stream_target.is_none() {
         // Already stopped/replaced: do not resurrect reconnect.
         out.reconnect_at = None;
@@ -1888,6 +1967,15 @@ fn finish_output(output: &mut Option<Output>, stats: &SharedStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtmp_pts_rebase_starts_near_zero() {
+        let mut base = None;
+        assert_eq!(rebase_pts(&mut base, 600_000), 0);
+        assert_eq!(rebase_pts(&mut base, 600_033), 33);
+        // audio slightly behind the video base clamps to 0
+        assert_eq!(rebase_pts(&mut base, 599_990), 0);
+    }
 
     #[test]
     fn dual_outputs_follow_selected_preset_class() {
@@ -2118,7 +2206,7 @@ mod reconnect_tests {
 
     #[test]
     fn reconnect_generation_and_target_guard() {
-        use super::{reconnect_result_current, start_stream_action, StartAction};
+        use super::{rebase_pts, reconnect_result_current, start_stream_action, StartAction};
         let a = ("rtmp://a/live".to_string(), "k1".to_string());
         let b = ("rtmp://b/live".to_string(), "k2".to_string());
         // Same generation + same wanted target: install.

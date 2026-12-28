@@ -3,6 +3,30 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.44
+- LIVE actually appears, fast: a rejected RTMP publish (dead or
+  expired room/stream key) is no longer swallowed — the server
+  verdict is read, rejection fails with a clear reason, and the
+  engine never auto-reconnects a dead key while faking a running
+  LIVE. Stop clears the finished room's key, and Start with a
+  signed-in account and a title creates a fresh LIVE room
+  automatically when the key is missing, stale, or past its
+  expire time, so one click publishes to a live room. First
+  frame after publish is an IDR with metadata + AVC/AAC headers,
+  and RTMP timestamps rebase to zero at publish instead of
+  starting at the output clock's age.
+- Pak Guru downward pulse ("detak turun") fixed: the performance
+  bridge called her ukuran() every 2 s, which resets the camera
+  to page-load framing for one rendered frame (measured in the
+  viewer video as a jump every 2.04 s). The bridge no longer
+  touches her camera; her visual is unchanged.
+- Pak Guru card: a question shows the full question first while
+  it is read and thought about, then flips to the full answer —
+  no ellipsis truncation; the card font auto-fits long text.
+  A question that was read aloud is always answered: if every
+  Gemini key fails (or the answer hits a banned word), a labelled
+  local fallback answers instead of leaving it hanging.
+
 ## 1.0.43
 - New Pak Guru AI visual (her pak-guru-ai__6.html, embedded
   byte-identical, not redrawn) with Ryzen 3 performance tuning

@@ -69,6 +69,43 @@ pub fn parse_url(url: &str, key_override: &str) -> Result<RtmpUrl, String> {
     })
 }
 
+/// Error prefix for an explicit server publish rejection.
+/// The engine must not auto-reconnect a dead room/key forever.
+pub const PUBLISH_REJECTED_PREFIX: &str = "PUBLISH_REJECTED:";
+
+pub fn is_publish_rejected(e: &str) -> bool {
+    e.starts_with(PUBLISH_REJECTED_PREFIX)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PublishVerdict {
+    Started,
+    Rejected(String),
+}
+
+/// Classify an AMF command payload from the publish phase.
+pub fn publish_verdict(payload: &[u8]) -> Option<PublishVerdict> {
+    let has = |needle: &[u8]| payload.windows(needle.len()).any(|w| w == needle);
+    if has(b"NetStream.Publish.Start") {
+        return Some(PublishVerdict::Started);
+    }
+    for code in [
+        &b"NetStream.Publish.BadName"[..],
+        b"NetStream.Publish.Failed",
+        b"NetStream.Publish.Rejected",
+        b"NetConnection.Connect.Rejected",
+        b"NetConnection.Connect.Failed",
+        b"_error",
+    ] {
+        if has(code) {
+            return Some(PublishVerdict::Rejected(
+                String::from_utf8_lossy(code).into_owned(),
+            ));
+        }
+    }
+    None
+}
+
 // ---------- AMF0 ----------
 pub(crate) fn amf_string(out: &mut Vec<u8>, s: &str) {
     out.push(0x02);
@@ -145,6 +182,11 @@ pub struct RtmpClient {
     started: Instant,
     stream_id: u32,
     server_chunk_size: usize,
+    /// 1.0.44: true only when the server answered
+    /// NetStream.Publish.Start. A rejected publish (dead/expired
+    /// room key) used to be swallowed, so the UI showed LIVE and
+    /// sent bitrate into the void while TikTok showed nothing.
+    publish_verified: bool,
     /// rolling bitrate window
     window: Vec<(Instant, u64)>,
 }
@@ -234,6 +276,7 @@ impl RtmpClient {
             started: Instant::now(),
             stream_id: 1,
             server_chunk_size: 128,
+            publish_verified: false,
             window: Vec::new(),
         };
         // set chunk size
@@ -276,13 +319,12 @@ impl RtmpClient {
         amf_string(&mut payload, &url.stream_key);
         amf_string(&mut payload, "live");
         client.send_message(8, 0, stream_id, 20, &payload)?;
-        client
-            .wait_for("NetStream.Publish.Start", Duration::from_secs(10))
-            .or_else(|_| {
-                // some servers only send onStatus after first data; treat
-                // absence as ok only if connection still alive
-                Ok::<(), String>(())
-            })?;
+        // 1.0.44: an explicit publish rejection is a hard failure
+        // with a clear reason (dead room/key), never swallowed.
+        // Silence within the window stays tolerated for servers
+        // that only answer after first data, but is reported as
+        // unverified instead of claimed as started.
+        client.publish_verified = client.wait_publish(Duration::from_secs(6))?;
         client.started = Instant::now();
         Ok(client)
     }
@@ -442,6 +484,65 @@ impl RtmpClient {
         }
     }
 
+    /// Wait for the publish verdict. Ok(true) = Publish.Start,
+    /// Ok(false) = server silent in window (unverified),
+    /// Err(PUBLISH_REJECTED..) = explicit rejection.
+    fn wait_publish(&mut self, timeout: Duration) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.read_message(deadline)? {
+                Some((20, payload)) | Some((17, payload)) => {
+                    if let Some(code) = publish_verdict(&payload) {
+                        return match code {
+                            PublishVerdict::Started => Ok(true),
+                            PublishVerdict::Rejected(why) => Err(format!(
+                                "{PUBLISH_REJECTED_PREFIX} server menolak publish ({why}). Room/stream key kemungkinan sudah mati atau kedaluwarsa — buat Room LIVE baru lalu Start lagi."
+                            )),
+                        };
+                    }
+                }
+                Some(_) => {}
+                None => return Ok(false),
+            }
+        }
+    }
+
+    pub fn publish_verified(&self) -> bool {
+        self.publish_verified
+    }
+
+    /// @setDataFrame/onMetaData like OBS sends before the AVC/AAC
+    /// headers, so ingest learns codec/size/fps up front instead
+    /// of probing the first GOP (faster LIVE appearance).
+    pub fn send_metadata(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        video_kbps: u32,
+        audio_kbps: u32,
+    ) -> Result<(), String> {
+        let mut payload = Vec::new();
+        amf_string(&mut payload, "@setDataFrame");
+        amf_string(&mut payload, "onMetaData");
+        amf_object(
+            &mut payload,
+            &[
+                ("width", Amf::N(width as f64)),
+                ("height", Amf::N(height as f64)),
+                ("framerate", Amf::N(fps as f64)),
+                ("videocodecid", Amf::S("avc1")),
+                ("videodatarate", Amf::N(video_kbps as f64)),
+                ("audiocodecid", Amf::S("mp4a")),
+                ("audiodatarate", Amf::N(audio_kbps as f64)),
+                ("audiosamplerate", Amf::N(48_000.0)),
+                ("audiochannels", Amf::N(2.0)),
+                ("encoder", Amf::S("AdiStudio")),
+            ],
+        );
+        self.send_message(5, 0, self.stream_id, 18, &payload)
+    }
+
     fn wait_create_stream(&mut self, timeout: Duration) -> Result<u32, String> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -550,6 +651,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publish_verdict_classifies_start_and_rejection() {
+        assert_eq!(
+            publish_verdict(b"xxNetStream.Publish.Startyy"),
+            Some(PublishVerdict::Started)
+        );
+        assert!(matches!(
+            publish_verdict(b"onStatus NetStream.Publish.BadName"),
+            Some(PublishVerdict::Rejected(_))
+        ));
+        assert!(matches!(
+            publish_verdict(b"_error something"),
+            Some(PublishVerdict::Rejected(_))
+        ));
+        assert_eq!(publish_verdict(b"NetStream.Play.Reset"), None);
+        assert!(is_publish_rejected("PUBLISH_REJECTED: x"));
+        assert!(!is_publish_rejected("Timed out"));
+    }
+
+    #[test]
     fn parse_urls() {
         let u = parse_url("rtmp://a.rtmp.youtube.com/live2", "key123").unwrap();
         assert_eq!(u.host, "a.rtmp.youtube.com");
@@ -577,6 +697,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub enum RtmpMsg {
+    Metadata { width: u32, height: u32, fps: u32, video_kbps: u32, audio_kbps: u32 },
     AvcHeader { sps: Vec<u8>, pps: Vec<u8> },
     AacHeader { asc: Vec<u8> },
     Video { avcc: Vec<u8>, pts_ms: u32, keyframe: bool },
@@ -620,6 +741,9 @@ impl RtmpSink {
             std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
                     let (len, result) = match &msg {
+                        RtmpMsg::Metadata { width, height, fps, video_kbps, audio_kbps } => {
+                            (128, client.send_metadata(*width, *height, *fps, *video_kbps, *audio_kbps))
+                        }
                         RtmpMsg::AvcHeader { sps, pps } => {
                             (sps.len() + pps.len(), client.send_avc_header(sps, pps))
                         }
@@ -664,6 +788,12 @@ impl RtmpSink {
         }
     }
 
+    pub fn send_metadata(&self, width: u32, height: u32, fps: u32, video_kbps: u32, audio_kbps: u32) -> Result<(), String> {
+        self.enqueue(
+            RtmpMsg::Metadata { width, height, fps, video_kbps, audio_kbps },
+            128,
+        )
+    }
     pub fn send_avc_header(&self, sps: &[u8], pps: &[u8]) -> Result<(), String> {
         self.enqueue(
             RtmpMsg::AvcHeader { sps: sps.to_vec(), pps: pps.to_vec() },
