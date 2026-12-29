@@ -3,6 +3,24 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.48
+- Pak Guru stage auto-recovery: the stage browser (Edge) could
+  exit with code 0 during startup -- handing the launch to an
+  already-running Edge or relaunching itself -- so no DevTools
+  port ever appeared and the stage stayed on "Menunggu Pak Guru
+  AI... / Browser Source disconnected" forever, retrying the
+  identical launch. Recovery now changes strategy instead of
+  repeating itself: anti-handoff launch flags from the first try
+  (skip compat-layer relaunch, no background mode/startup boost),
+  a truly unique throwaway profile per attempt (a leftover
+  browser holding the old profile caused the same exit-0
+  handoff), rotation to the next installed browser (Edge ->
+  Chrome) after a startup death, software-GL then no-sandbox
+  flag escalation, fast first retries (300 ms, capped 4 s instead
+  of 10 s), escalation reset after a session that produced
+  frames, and the browser's own stderr tail included in the
+  stage error so a startup death is diagnosable on screen.
+
 ## 1.0.47
 - Pak Guru visual option: Adi's newer Pak Guru scene
   (pak-guru-ai__8.html, teacher with a student beside him who

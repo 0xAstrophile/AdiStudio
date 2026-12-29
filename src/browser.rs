@@ -85,12 +85,25 @@ pub fn browser_engine_available() -> bool {
 }
 
 fn browser_path() -> Option<String> {
+    browser_candidates().into_iter().next()
+}
+
+/// Every usable Chromium-family browser, best first. 1.0.48: the
+/// stage browser sometimes exits with code 0 during startup on
+/// Windows (Edge handing the launch to an already-running Edge /
+/// relaunching itself for the compat layer) and retrying the exact
+/// same binary the exact same way never recovers -- Adi's Pak Guru
+/// stage stayed on "Menunggu Pak Guru AI..." forever. Recovery now
+/// rotates to the next installed browser (Edge -> Chrome) and
+/// escalates launch flags instead of repeating the failed launch.
+fn browser_candidates() -> Vec<String> {
     // Explicit override (also used by tests / portable installs).
     if let Ok(p) = std::env::var("ADISTUDIO_BROWSER") {
         if !p.trim().is_empty() {
-            return Some(p);
+            return vec![p];
         }
     }
+    let mut out: Vec<String> = Vec::new();
     #[cfg(windows)]
     {
         let candidates = [
@@ -100,11 +113,10 @@ fn browser_path() -> Option<String> {
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
         ];
         for c in candidates {
-            if std::path::Path::new(c).exists() {
-                return Some(c.to_owned());
+            if std::path::Path::new(c).exists() && !out.iter().any(|x| x == c) {
+                out.push(c.to_owned());
             }
         }
-        None
     }
     #[cfg(not(windows))]
     {
@@ -121,12 +133,69 @@ fn browser_path() -> Option<String> {
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
+                && !out.iter().any(|x| x == c)
             {
-                return Some(c.to_owned());
+                out.push(c.to_owned());
             }
         }
-        None
     }
+    out
+}
+
+/// Pure rotation helper (tested): next candidate index, wrapping.
+fn next_candidate(idx: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { (idx + 1) % len }
+}
+
+/// Pure recovery backoff (tested): fast first retries so a stage
+/// that died at startup reappears in well under a second when the
+/// next strategy works, capped at 4 s -- never the old 10 s crawl
+/// that made "reconnecting" look permanent.
+fn recovery_backoff(failures: u32) -> Duration {
+    let ms = 300u64.saturating_mul(1u64 << failures.min(4));
+    Duration::from_millis(ms.min(4_000))
+}
+
+/// Extra launch flags per recovery attempt (tested). Attempt 0 is
+/// the normal launch plus anti-handoff flags; later attempts move
+/// rendering to software GL, then drop the sandbox as a last resort
+/// for the isolated throwaway profile (local stage page only).
+fn recovery_flags(attempt: u32) -> Vec<&'static str> {
+    let mut flags = vec![
+        // Edge relaunching itself (compat layer / startup boost /
+        // background mode) is the exit-code-0-at-startup signature:
+        // the spawned process exits cleanly and no DevTools port
+        // ever appears. These keep the spawned process the browser.
+        "--edge-skip-compat-layer-relaunch",
+        "--disable-background-mode",
+        "--no-service-autorun",
+        "--disable-sync",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--metrics-recording-only",
+        "--password-store=basic",
+    ];
+    if attempt >= 1 {
+        // GPU process trouble can also kill startup; software GL
+        // still paints the WebGL stage (slower, but it appears).
+        flags.push("--use-angle=swiftshader");
+        flags.push("--enable-unsafe-swiftshader");
+    }
+    if attempt >= 2 {
+        flags.push("--disable-gpu-sandbox");
+        flags.push("--no-sandbox");
+    }
+    flags
+}
+
+/// True when the failure happened before any frame could exist, so
+/// rotating browser/flags is worthwhile (vs a mid-session crash,
+/// where the same browser usually restarts fine).
+fn is_startup_failure(err: &str) -> bool {
+    err.contains("exited during startup")
+        || err.contains("did not open its DevTools port")
+        || err.contains("could not start browser")
+        || err.contains("no page target")
 }
 
 fn url_ok(url: &str) -> bool {
@@ -313,7 +382,8 @@ pub fn run_browser_cfg(
         st.running = false;
         return;
     }
-    let Some(browser) = browser_path() else {
+    let candidates = browser_candidates();
+    if candidates.is_empty() {
         let mut st = state.lock().unwrap();
         st.error = Some(
             "Browser Source needs Microsoft Edge or Chrome (Edge is preinstalled on Windows 11); not found."
@@ -330,14 +400,18 @@ pub fn run_browser_cfg(
         st.width = cfg.width;
         st.height = cfg.height;
     }
-    let mut backoff = Duration::from_secs(1);
+    let mut failures: u32 = 0;
+    let mut candidate_idx: usize = 0;
     let mut current_url = url;
     let mut size = (cfg.width.max(16), cfg.height.max(16));
     while !stop.load(Ordering::SeqCst) {
+        let frames_before = state.lock().unwrap().frames_received;
+        let browser = candidates[candidate_idx % candidates.len()].clone();
         match run_session(
             &state,
             &stop,
             &browser,
+            failures,
             cfg,
             &mut current_url,
             &mut size,
@@ -348,17 +422,34 @@ pub fn run_browser_cfg(
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                // A session that actually produced frames was
+                // healthy: reset escalation so a later crash starts
+                // from the normal launch again.
+                if state.lock().unwrap().frames_received > frames_before {
+                    failures = 0;
+                    candidate_idx = 0;
+                }
+                let startup = is_startup_failure(&e);
                 {
                     let mut st = state.lock().unwrap();
-                    st.error = Some(format!("Browser Source disconnected ({e}); reconnecting…"));
+                    st.error = Some(format!(
+                        "Browser Source disconnected ({e}); reconnecting automatically…"
+                    ));
                     st.fps = 0.0;
                 }
+                // Startup death (exit 0, no DevTools port): do not
+                // repeat the identical launch -- rotate to the next
+                // installed browser and escalate flags next try.
+                if startup {
+                    candidate_idx = next_candidate(candidate_idx, candidates.len());
+                }
+                let wait = recovery_backoff(failures);
+                failures = failures.saturating_add(1);
                 // interruptible backoff
-                let until = Instant::now() + backoff;
+                let until = Instant::now() + wait;
                 while Instant::now() < until && !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(10));
             }
         }
     }
@@ -374,15 +465,28 @@ fn run_session(
     state: &SharedProvider,
     stop: &Arc<AtomicBool>,
     browser: &str,
+    attempt: u32,
     cfg: &BrowserConfig,
     current_url: &mut String,
     size: &mut (u32, u32),
     control: Option<&SharedBrowserControl>,
 ) -> Result<(), String> {
     let seq = SESSION_SEQ.fetch_add(1, Ordering::SeqCst);
-    let profile =
-        std::env::temp_dir().join(format!("adistudio-browser-{}-{}", std::process::id(), seq));
-    let _ = std::fs::remove_dir_all(&profile);
+    // Truly unique profile per attempt: a leftover browser process
+    // still holding the previous profile makes the next launch hand
+    // off to it and exit 0 without a DevTools port (the 1.0.47
+    // "Menunggu Pak Guru AI..." forever failure). Pid+seq alone
+    // repeats across app restarts, so add a nanosecond stamp.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let profile = std::env::temp_dir().join(format!(
+        "adistudio-browser-{}-{}-{}",
+        std::process::id(),
+        seq,
+        stamp
+    ));
     std::fs::create_dir_all(&profile)
         .map_err(|e| format!("could not create browser profile dir: {e}"))?;
 
@@ -417,10 +521,21 @@ fn run_session(
             cmd.arg("--no-sandbox");
         }
     }
+    for flag in recovery_flags(attempt) {
+        cmd.arg(flag);
+    }
+    // Capture stderr instead of discarding it: when the browser
+    // dies at startup its own last words are the diagnosis, and
+    // they now ride along in the error shown on the stage.
+    let stderr_log = profile.join("stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_log).ok();
     cmd.arg("about:blank")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(match stderr_file {
+            Some(f) => std::process::Stdio::from(f),
+            None => std::process::Stdio::null(),
+        });
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start browser ({browser}): {e}"))?;
@@ -440,6 +555,27 @@ fn run_session(
     // force-kill whatever remains and reap it.
     let _ = child.kill();
     let _ = child.wait();
+    let result = match result {
+        Err(e) if is_startup_failure(&e) => {
+            let tail = std::fs::read_to_string(&stderr_log)
+                .ok()
+                .map(|t| {
+                    let lines: Vec<&str> = t.lines().filter(|l| !l.trim().is_empty()).collect();
+                    lines[lines.len().saturating_sub(2)..].join(" | ")
+                })
+                .filter(|t| !t.is_empty())
+                .map(|t| {
+                    let mut t = t;
+                    if t.len() > 280 {
+                        t.truncate(280);
+                    }
+                    format!(" [{t}]")
+                })
+                .unwrap_or_default();
+            Err(format!("{e}{tail}"))
+        }
+        other => other,
+    };
     for _ in 0..10 {
         if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
             break;
@@ -1638,5 +1774,35 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap();
         assert!(distinct >= 3, "head not animating: {distinct}/3s");
+    }
+
+    #[test]
+    fn startup_exit_zero_recovers_by_rotation_and_escalation() {
+        // The 1.0.47 failure Adi filmed: Edge exits code 0 during
+        // startup, no frame ever, retrying identically forever.
+        assert!(is_startup_failure(
+            "browser exited during startup (exit code: 0)"
+        ));
+        assert!(is_startup_failure(
+            "browser did not open its DevTools port in 20s"
+        ));
+        assert!(!is_startup_failure("page renderer crashed"));
+        // Edge -> Chrome -> Edge rotation, single browser stays put.
+        assert_eq!(next_candidate(0, 2), 1);
+        assert_eq!(next_candidate(1, 2), 0);
+        assert_eq!(next_candidate(0, 1), 0);
+        assert_eq!(next_candidate(0, 0), 0);
+        // First retry is fast, backoff caps at 4 s (was 10 s).
+        assert_eq!(recovery_backoff(0), Duration::from_millis(300));
+        assert_eq!(recovery_backoff(1), Duration::from_millis(600));
+        assert_eq!(recovery_backoff(99), Duration::from_millis(4_000));
+        // Anti-handoff flags from the first launch; software GL and
+        // no-sandbox only escalate after real failures.
+        let f0 = recovery_flags(0);
+        assert!(f0.contains(&"--edge-skip-compat-layer-relaunch"));
+        assert!(f0.contains(&"--disable-background-mode"));
+        assert!(!f0.contains(&"--no-sandbox"));
+        assert!(recovery_flags(1).contains(&"--use-angle=swiftshader"));
+        assert!(recovery_flags(2).contains(&"--no-sandbox"));
     }
 }
