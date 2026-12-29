@@ -1810,6 +1810,12 @@ pub const BOARD_MIN_QUESTION: Duration = Duration::from_millis(2500);
 /// If answer synthesis fails for good, the answer card stays
 /// readable this long instead of vanishing mid-read.
 pub const BOARD_FAILED_HOLD: Duration = Duration::from_millis(4000);
+/// A question whose audio finished but whose answer never
+/// arrived (brain failure / lost event) must not hold the
+/// student framing forever (1.0.50, Adi: kamera stuck siswa).
+pub const BOARD_QUESTION_STALE: Duration = Duration::from_secs(45);
+/// Absolute cap for one card, whatever event was lost.
+pub const BOARD_STALE_CAP: Duration = Duration::from_secs(240);
 
 #[derive(Clone, Default)]
 pub struct HudState {
@@ -2012,7 +2018,7 @@ impl HudState {
     /// Question audio really finished: flip to the answer (after
     /// the minimum readable hold), never before.
     pub fn board_question_finished(&mut self, generation: u64, now: Instant) -> bool {
-        if generation != self.board_generation {
+        if generation != self.board_generation || self.board_phase == BoardPhase::Idle {
             return false;
         }
         self.board_question_done = true;
@@ -2032,7 +2038,7 @@ impl HudState {
     /// spoken, so flip now even if the minimum question hold
     /// would run a little longer (speech wins over the timer).
     pub fn board_answer_started(&mut self, generation: u64) -> bool {
-        if generation != self.board_generation {
+        if generation != self.board_generation || self.board_phase == BoardPhase::Idle {
             return false;
         }
         self.board_phase = BoardPhase::Answer;
@@ -2043,7 +2049,7 @@ impl HudState {
     /// Answer audio really finished: hold the full answer a
     /// brief moment, then the card may leave.
     pub fn board_answer_finished(&mut self, generation: u64, now: Instant) -> bool {
-        if generation != self.board_generation {
+        if generation != self.board_generation || self.board_phase == BoardPhase::Idle {
             return false;
         }
         self.board_phase = BoardPhase::Answer;
@@ -2055,7 +2061,7 @@ impl HudState {
     /// Answer audio failed for good: the answer card stays
     /// readable instead of disappearing mid-read.
     pub fn board_answer_failed(&mut self, generation: u64, now: Instant) -> bool {
-        if generation != self.board_generation {
+        if generation != self.board_generation || self.board_phase == BoardPhase::Idle {
             return false;
         }
         self.board_phase = BoardPhase::Answer;
@@ -2067,7 +2073,7 @@ impl HudState {
     /// Muted path (no audio exists to bind to): flip/hold use
     /// the estimate, still generation-owned by this card.
     pub fn board_muted_answer(&mut self, generation: u64, answer: &str, now: Instant) -> bool {
-        if generation != self.board_generation {
+        if generation != self.board_generation || self.board_phase == BoardPhase::Idle {
             return false;
         }
         self.board_text = answer.trim().to_string();
@@ -2089,6 +2095,54 @@ impl HudState {
         self.board_question_done = false;
         self.board_flip_at = None;
         self.board_hold_until = None;
+    }
+
+    /// Failsafe (1.0.50): a card whose next event was lost can
+    /// never pin the camera. Question audio done but no answer
+    /// text for BOARD_QUESTION_STALE, or any card older than
+    /// BOARD_STALE_CAP, clears to idle (opening framing). A
+    /// question still being read / thought about within the
+    /// bound and an answer still inside its hold are untouched.
+    pub fn board_expire_stale(&mut self, now: Instant) -> bool {
+        let Some(since) = self.board_question_since else {
+            return false;
+        };
+        let age = now.duration_since(since);
+        let stale = match self.board_phase {
+            BoardPhase::Idle => false,
+            BoardPhase::Question => {
+                age > BOARD_STALE_CAP
+                    || (self.board_question_done
+                        && self.board_text.trim().is_empty()
+                        && age > BOARD_QUESTION_STALE)
+            }
+            BoardPhase::Answer => {
+                age > BOARD_STALE_CAP
+                    && self
+                        .board_hold_until
+                        .map(|t| now >= t)
+                        .unwrap_or(true)
+            }
+        };
+        if stale {
+            let generation = self.board_generation;
+            self.board_clear(generation);
+        }
+        stale
+    }
+
+    /// Camera/mouth phase at `now` (1.0.50): question card up
+    /// -> student, answer card up -> teacher, no card -> idle
+    /// (opening framing). Derived from the card state machine
+    /// itself, so the camera can never disagree with the card.
+    pub fn board_stage_phase_at(&self, now: Instant) -> &'static str {
+        if self.board_display_at(now).is_empty() {
+            "idle"
+        } else if self.board_is_answer_at(now) {
+            "answer"
+        } else {
+            "question"
+        }
     }
 
     /// Card text to show at `now`: full question while it is
@@ -3241,6 +3295,59 @@ mod tests {
         assert!(!bridge.contains("board.length*55"),
             "camera must not use a guessed question duration");
         assert!(!bridge.contains("ukuran()"));
+        // 1.0.50: phase enforced per rendered frame + stale-eval
+        // failsafe to idle, so the camera cannot stick on the
+        // student after the card leaves.
+        assert!(bridge.contains("__adiLastSet"));
+        assert!(bridge.contains(">1500"));
+        assert!(bridge.contains("window.__adiPhase='idle'"));
+        assert!(bridge.contains("target=phase==='question'?-1:(phase==='answer'?1:0)"));
+        assert!(bridge.contains("fokus+=(target-fokus)"));
+        assert!(bridge.contains("cam.position.set(x,3.2,15)"));
+    }
+
+    #[test]
+    fn guru_camera_phase_question_student_answer_teacher_idle_opening() {
+        // 1.0.50 sequence Adi asked to prove before release:
+        // pertanyaan -> siswa, jawaban -> guru, selesai -> awal.
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        assert_eq!(hud.board_stage_phase_at(t0), "idle");
+        hud.board_begin_question(7, "Kenapa langit biru?", t0);
+        assert_eq!(hud.board_stage_phase_at(t0), "question");
+        assert!(hud.board_set_answer(7, "Karena hamburan cahaya.", t0));
+        // Answer known but question still being read: student.
+        assert_eq!(hud.board_stage_phase_at(t0), "question");
+        assert!(hud.board_question_finished(7, t0 + Duration::from_secs(3)));
+        // Flip after the readable hold: teacher.
+        assert_eq!(
+            hud.board_stage_phase_at(t0 + Duration::from_secs(3) + BOARD_MIN_QUESTION),
+            "answer"
+        );
+        assert!(hud.board_answer_started(7));
+        assert_eq!(hud.board_stage_phase_at(t0 + Duration::from_secs(4)), "answer");
+        assert!(hud.board_answer_finished(7, t0 + Duration::from_secs(9)));
+        // Hold: still teacher; after hold: opening framing.
+        assert_eq!(hud.board_stage_phase_at(t0 + Duration::from_secs(9)), "answer");
+        assert_eq!(
+            hud.board_stage_phase_at(t0 + Duration::from_secs(9) + BOARD_HOLD),
+            "idle"
+        );
+        // Lost answer: question done, no answer text -> stale
+        // clear to idle, and late events cannot resurrect it.
+        let mut hud = HudState::default();
+        hud.board_begin_question(8, "Soal tanpa jawaban?", t0);
+        assert!(hud.board_question_finished(8, t0 + Duration::from_secs(2)));
+        assert!(!hud.board_expire_stale(t0 + Duration::from_secs(10)));
+        assert_eq!(hud.board_stage_phase_at(t0 + Duration::from_secs(10)), "question");
+        assert!(hud.board_expire_stale(t0 + BOARD_QUESTION_STALE + Duration::from_secs(1)));
+        assert_eq!(
+            hud.board_stage_phase_at(t0 + BOARD_QUESTION_STALE + Duration::from_secs(1)),
+            "idle"
+        );
+        assert!(!hud.board_answer_started(8));
+        assert!(!hud.board_set_answer(8, "Telat.", t0 + Duration::from_secs(60)));
+        assert_eq!(hud.board_stage_phase_at(t0 + Duration::from_secs(60)), "idle");
     }
 
     #[test]
@@ -4157,7 +4264,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
   // 1.0.46: no bottom subtitle strip -- redundant with the
   // top question/answer card, which is the only text shown.
   var p=document.getElementById('panel'); if(p)p.hidden=true;
-  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1; window.__adiPhase='idle'; window.__adiSpeaking=false;
+  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1; window.__adiPhase='idle'; window.__adiSpeaking=false; window.__adiLastSet=performance.now(); window.__adiFokusAt=0;
   // Ryzen 3 / Vega performance (1.0.43), visual unchanged: her
   // page renders at display vsync (60) while AdiStudio captures
   // the stage at 24 fps, so cap real WebGL renders to 24 fps;
@@ -4235,6 +4342,40 @@ pub const GURU_BRIDGE_JS: &str = r#"
           if(!reaction)pose(mulut,senyum,open);
         }
       }catch(e){}
+      // 1.0.50 camera phase is ENFORCED on every rendered
+      // frame, not left to the page's own timers: Adi's stage
+      // stayed stuck on the student after the card had left.
+      // Question -> student, answer -> teacher, idle -> the
+      // opening framing, always. If AdiStudio evals stop
+      // arriving for 1.5 s the stage fails safe to idle
+      // instead of freezing on whoever was framed last.
+      try{
+        var nowMs=performance.now();
+        if(nowMs-(window.__adiLastSet||0)>1500){
+          window.__adiPhase='idle'; window.__adiSpeaking=false;
+          window.__adiLevel=0;
+        }
+        var phase=window.__adiPhase||'idle';
+        if(typeof siswaBicara!=='undefined')
+          siswaBicara=phase==='question'?nowMs+2500:0;
+        if(typeof guruSampai!=='undefined')
+          guruSampai=phase==='answer'?nowMs+2500:0;
+        if(typeof tampil!=='undefined')tampil=phase!=='idle';
+        if(typeof kalimat!=='undefined'&&phase!=='answer')
+          kalimat='';
+        if(typeof fokus!=='undefined'&&typeof cam!=='undefined'){
+          var target=phase==='question'?-1:(phase==='answer'?1:0);
+          var dt=Math.min(100,Math.max(1,nowMs-(window.__adiFokusAt||nowMs)));
+          window.__adiFokusAt=nowMs;
+          fokus+=(target-fokus)*(1-Math.pow(0.94,dt/16.7));
+          if(Math.abs(target-fokus)<0.01)fokus=target;
+          var f=Math.abs(fokus), x=fokus*1.03;
+          cam.zoom=1.2+f*0.45;
+          cam.position.set(x,3.2,15);
+          cam.lookAt(x,2.75+f*0.15,0);
+          cam.updateProjectionMatrix();
+        }
+      }catch(e){}
       origRender(a,b);
     };
   }catch(e){}
@@ -4253,6 +4394,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
   window.__adiSet=function(level,board,viewer,reaction,seq,isAnswer,avatar,phase,speaking){
     window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     window.__adiPhase=phase||'idle'; window.__adiSpeaking=!!speaking;
+    window.__adiLastSet=performance.now();
     try{
       // 1.0.49 camera follows the card phase for as long as it
       // lasts (refreshed on every eval, never a guessed duration):
@@ -4390,7 +4532,7 @@ pub fn head_live_eval() -> String {
         let is_answer = hud.board_is_answer_at(now);
         // 1.0.49: camera/mouth phase follows the card for its
         // whole life, not a guessed timer.
-        let phase = guru_stage_phase(&board, is_answer);
+        let phase = hud.board_stage_phase_at(now);
         return format!(
             "window.__adiSet&&window.__adiSet({:.3},{},{},{},{},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),

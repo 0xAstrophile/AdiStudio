@@ -3,6 +3,22 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.50
+- Pak Guru camera can no longer stick on the student. The
+  camera phase is now enforced on every rendered frame from
+  the card state machine itself -- question card up frames
+  the student, answer card up frames the teacher until the
+  answer finishes, no card returns to the opening framing --
+  instead of trusting the page's own focus timers, which
+  could hang after the card left. If AdiStudio stage updates
+  stop arriving for 1.5 s the stage fails safe to idle
+  (opening framing, mouths closed) instead of freezing on
+  whoever was framed last. A question whose answer never
+  arrives clears after 45 s, any card clears after 240 s,
+  late speech events cannot resurrect a cleared card, and
+  clean stop now clears the card phase properly. Both
+  supplied Pak Guru pages stay byte-identical.
+
 ## 1.0.49
 - Another way to go LIVE when the platform grants no stream
   key, with the current automatic method kept as Method 1:

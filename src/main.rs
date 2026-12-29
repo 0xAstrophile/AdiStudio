@@ -1308,8 +1308,7 @@ impl AdiStudio {
         hud.caption.clear();
         hud.viewer.clear();
         hud.read_text.clear();
-        hud.board_text.clear();
-        hud.board_question.clear();
+        hud.board_clear(self.cohost_board_gen);
         hud.subtitle_source.clear();
         hud.subtitle_tts = 0;
         hud.subtitle_started = None;
@@ -1354,6 +1353,15 @@ impl AdiStudio {
         // Real speech events first: they flip/hold the Pak Guru
         // card and free the queue exactly when audio ends.
         self.cohost_poll_tts();
+        // 1.0.50: a card whose next event was lost clears to
+        // idle so the Pak Guru camera returns to the opening
+        // framing instead of sticking on the student.
+        {
+            let mut hud = cohost::hud();
+            if hud.board_expire_stale(Instant::now()) {
+                cohost::set_hud(hud);
+            }
+        }
         if !self.profile.cohost_enabled {
             return;
         }
