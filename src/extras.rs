@@ -1676,7 +1676,11 @@ pub enum TtsEvent {
 }
 
 pub struct TtsQueue {
-    tx: std::sync::mpsc::Sender<(u64, String, String)>,
+    tx: std::sync::mpsc::Sender<(u64, String, String, u64)>,
+    /// 1.0.46 clean stop: bumped by cancel(); utterances queued
+    /// under an older generation are dropped, never spoken.
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    audio: crate::audio::SharedAudio,
     events: std::sync::mpsc::Receiver<TtsEvent>,
     next_id: std::sync::atomic::AtomicU64,
     pub spoken: Arc<Mutex<u64>>,
@@ -1825,9 +1829,10 @@ impl TtsQueue {
     /// current one, so replies do not gap. Voice is locked per
     /// utterance at enqueue time; no local fallback voice exists.
     pub fn start(audio: crate::audio::SharedAudio) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, String, String)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, String, String, u64)>();
         let (play_tx, play_rx) =
-            std::sync::mpsc::channel::<(u64, Vec<u8>, &'static str)>();
+            std::sync::mpsc::channel::<(u64, Vec<u8>, &'static str, u64)>();
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (event_tx, events) = std::sync::mpsc::channel::<TtsEvent>();
         let spoken = Arc::new(Mutex::new(0u64));
         let status = Arc::new(Mutex::new("Suara Adi AI siap (Ardi, terkunci).".to_string()));
@@ -1835,6 +1840,7 @@ impl TtsQueue {
         let volume = Arc::new(Mutex::new(1.0f32));
         let voice = Arc::new(Mutex::new("ardi".to_string()));
         let cache: VoiceCache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let audio_keep = audio.clone();
         // Playback thread (mix + speaker monitor, synchronous).
         {
             let spoken = spoken.clone();
@@ -1842,8 +1848,13 @@ impl TtsQueue {
             let monitor = monitor.clone();
             let volume = volume.clone();
             let event_tx = event_tx.clone();
+            let generation = generation.clone();
             std::thread::spawn(move || {
-                while let Ok((id, wav, label)) = play_rx.recv() {
+                while let Ok((id, wav, label, gen)) = play_rx.recv() {
+                    if gen != generation.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = event_tx.send(TtsEvent::Finished { id });
+                        continue;
+                    }
                     match crate::audio::parse_wav(&wav) {
                         Ok(mut samples) => {
                             let vol = volume.lock().unwrap().clamp(0.0, 1.5);
@@ -1891,6 +1902,10 @@ impl TtsQueue {
                             let started = std::time::Instant::now();
                             let mut fed = 0usize;
                             for part in samples.chunks(chunk.max(2)) {
+                                if gen != generation.load(std::sync::atomic::Ordering::SeqCst) {
+                                    crate::audio::clear_tts_audio(&audio);
+                                    break;
+                                }
                                 crate::audio::push_tts_audio(&audio, part);
                                 fed += part.len() / 2;
                                 let due = std::time::Duration::from_secs_f64(
@@ -1920,11 +1935,16 @@ impl TtsQueue {
             let status = status.clone();
             let cache = cache.clone();
             let event_tx = event_tx.clone();
+            let generation = generation.clone();
             std::thread::spawn(move || {
                 let mut conn: Option<EdgeVoiceConn> = None;
                 let mut breaker = VoiceBreaker::default();
                 let mut prewarmed_for: Option<String> = None;
-                while let Ok((id, text, voice_choice)) = rx.recv() {
+                while let Ok((id, text, voice_choice, gen)) = rx.recv() {
+                    if gen != generation.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = event_tx.send(TtsEvent::Finished { id });
+                        continue;
+                    }
                     // Prewarm common phrases once per locked voice, in
                     // the background, sharing the cache.
                     if prewarmed_for.as_deref() != Some(voice_choice.as_str()) {
@@ -1950,7 +1970,7 @@ impl TtsQueue {
                         &text, &voice_choice, &mut conn, &mut breaker, &cache, &status,
                     ) {
                         Ok(wav) => {
-                            let _ = play_tx.send((id, wav, voice_label(&voice_choice)));
+                            let _ = play_tx.send((id, wav, voice_label(&voice_choice), gen));
                         }
                         Err(e) => {
                             // No robot fallback: stay silent briefly,
@@ -1972,6 +1992,8 @@ impl TtsQueue {
         }
         Self {
             tx,
+            generation,
+            audio: audio_keep,
             events,
             next_id: std::sync::atomic::AtomicU64::new(1),
             spoken,
@@ -1998,10 +2020,20 @@ impl TtsQueue {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self.tx.send((id, clean, voice)).is_err() {
+        let gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        if self.tx.send((id, clean, voice, gen)).is_err() {
             return 0;
         }
         id
+    }
+    /// 1.0.46 clean stop: drop every queued utterance, stop the
+    /// feeder mid-sentence, clear buffered mix audio, and purge
+    /// the speaker monitor. New speak() calls work immediately.
+    pub fn cancel(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::audio::clear_tts_audio(&self.audio);
+        stop_wav_local();
     }
     /// Drain pending playback lifecycle events (non-blocking).
     pub fn poll_events(&self) -> Vec<TtsEvent> {
@@ -2013,6 +2045,20 @@ impl TtsQueue {
     }
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
+    }
+}
+
+/// Stop speaker-monitor playback immediately (Windows PlaySound
+/// purge). No-op elsewhere; the digital mix is cleared separately.
+pub fn stop_wav_local() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn PlaySoundW(psz_sound: *const u16, hmod: *mut std::ffi::c_void, fdw_sound: u32) -> i32;
+        }
+        // SND_PURGE
+        let _ = PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0x0040);
     }
 }
 

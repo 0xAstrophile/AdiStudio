@@ -90,7 +90,7 @@ impl Persona {
 /// Default Adi AI persona: a fun Indonesian LIVE host, not a formal
 /// assistant. Editable in Persona & settings, stored in the profile.
 /// Teacher preset persona text (editable like every preset).
-pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran: matematika, IPA, IPS, bahasa Indonesia, bahasa Inggris, dan lainnya. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang, tidak terlalu serius, boleh bercanda sedikit, tapi jawaban dan fakta tetap benar apa adanya, tidak dilebih-lebihkan demi lucu. Pertanyaan materi sekolah maupun sains iseng sama-sama dijawab ringkas dan mudah dipahami siswa. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
+pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran dan pengetahuan umum apa saja: matematika, IPA, IPS, bahasa, sejarah, geografi, teknologi, hewan, luar angkasa, kehidupan sehari-hari, dan topik bebas lainnya. Penonton boleh bertanya apa pun, tidak harus materi sekolah. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang, tidak terlalu serius, boleh bercanda sedikit, tapi jawaban dan fakta tetap benar apa adanya, tidak dilebih-lebihkan demi lucu. Pertanyaan materi sekolah, sains iseng, maupun pengetahuan umum topik apa saja sama-sama dijawab ringkas dan mudah dipahami. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
 pub const DEFAULT_PERSONA_TEXT: &str = "Host LIVE Indonesia yang asik dan ramah: ngobrol santai sama viewer kayak teman nongkrong, lucu secukupnya, hangat, pede, cepat nangkap candaan. Sapa viewer pakai namanya, bikin mereka betah dan mau komentar lagi. Bukan asisten formal, bukan guru, tidak ceramah, tidak kaku.";
 /// Bounded Gemini context: only the last few turns travel with each
 /// request (quota + speed + no rambling from a huge history).
@@ -979,8 +979,8 @@ impl Brain {
             };
             if self.persona == Persona::Guru {
                 return Some(self.choose_varied(vec![
-                    format!("{} semuanya, selamat datang! Aku {name}, guru kalian di LIVE ini. Tulis pertanyaan materi sekolah atau sains apa saja, nanti kita bahas bareng pelan-pelan.", jakarta_greeting(), name = self.name),
-                    format!("{} semuanya! Aku {name}. Yang mau tanya pelajaran SD, SMP, SMA, atau pertanyaan sains iseng, tulis di komentar ya, kita jawab satu-satu.", jakarta_greeting(), name = self.name),
+                    format!("{} semuanya, selamat datang! Aku {name}, guru kalian di LIVE ini. Tanya apa saja boleh, materi sekolah, pengetahuan umum, atau yang bikin penasaran, nanti kita bahas bareng.", jakarta_greeting(), name = self.name),
+                    format!("{} semuanya! Aku {name}. Mau tanya pelajaran, pengetahuan umum, atau topik bebas apa pun, tulis di komentar ya, kita jawab satu-satu.", jakarta_greeting(), name = self.name),
                     format!("{} semuanya, selamat datang di kelas LIVE kita! Aku {name}, siap nemenin belajar sambil santai. Jangan malu bertanya, tidak ada pertanyaan yang bodoh.", jakarta_greeting(), name = self.name),
                 ], "", "", seed));
             }
@@ -1038,7 +1038,7 @@ impl Brain {
                         format!("Oh begitu ya {who}, aku dengar kok. Makasih sudah cerita di sini."),
                         format!("Siap {who}, komentarmu kubaca. Santai saja, ikut nimbrung terus ya."),
                         format!("Iya {who}, paham. Senang kamu ikut ngobrol di kelas LIVE ini."),
-                        format!("Oke {who}, dicatat ya. Kalau nanti ada materi yang bikin penasaran, tanya saja."),
+                        format!("Oke {who}, dicatat ya. Kalau nanti ada yang bikin penasaran, tanya apa saja boleh."),
                     ], &who, "", seed));
                 }
                 CommentKind::MaterialQuestion => {
@@ -1048,9 +1048,9 @@ impl Brain {
                     // No Gemini answer available: never fake a
                     // material answer from the template.
                     return Some(self.choose_varied(vec![
-                        format!("Pertanyaan materi yang bagus {who}. Aku tidak mau asal jawab, sebut kelas dan babnya ya biar kita bahas tepat."),
-                        format!("Nah ini materi beneran, {who}. Tulis kelas sama babnya, nanti kita urai pelan-pelan."),
-                        format!("{who}, pertanyaanmu masuk daftar bahasan. Tambahkan contoh soalnya ya, biar jawabannya tidak ngarang."),
+                        format!("Pertanyaan yang bagus {who}. Aku tidak mau asal jawab, tambahkan detailnya sedikit lagi ya biar kita bahas tepat."),
+                        format!("Nah ini pertanyaan beneran, {who}. Tulis detailnya sedikit lagi, nanti kita urai pelan-pelan."),
+                        format!("{who}, pertanyaanmu masuk daftar bahasan. Tambahkan detailnya ya, biar jawabannya tidak ngarang."),
                     ], &who, "", seed));
                 }
                 _ => {}
@@ -1257,7 +1257,7 @@ impl Brain {
                 "Tidak ada interaksi. Jangan bicara apa-apa.".into()
             }
             Priority::NewViewer => format!(
-                "Penonton {} {} bergabung. Sapa dia pakai namanya dengan sapaan segar khas host LIVE, sesuaikan: {}.",
+                "Penonton {} {} bergabung. Sapa dia pakai namanya dengan sapaan segar khas host LIVE, sesuaikan: {}. Yang baru bergabung jangan ditanya PR, soal, atau tugas; cukup disapa dan boleh diajak bertanya apa saja.",
                 safe_name(&ev.user),
                 if self.is_returning(&ev.user) { "balik lagi" } else { "baru" },
                 if self.is_returning(&ev.user) {
@@ -1272,9 +1272,9 @@ impl Brain {
                 let kind = classify_comment(&ev.text);
                 let shape = match kind {
                     CommentKind::MaterialQuestion =>
-                        "Ini pertanyaan materi: jawab langsung ke inti, langkah pendek, satu contoh sehari-hari, sesuai jenjang penanya.",
+                        "Ini pertanyaan materi/pengetahuan: jawab langsung ke inti, langkah pendek, satu contoh sehari-hari, sesuai jenjang penanya.",
                     CommentKind::Question =>
-                        "Ini pertanyaan umum, bukan materi pelajaran: jawab langsung dan singkat, jangan ceramah materi.",
+                        "Ini pertanyaan pengetahuan umum/topik bebas: jawab langsung ke inti dengan fakta yang benar, langkah pendek bila perlu, satu contoh bila membantu. Topik apa saja boleh, tidak harus materi sekolah.",
                     CommentKind::Greeting =>
                         "Ini cuma sapaan: balas sapa singkat pakai username-nya, jangan mengajar, jangan bertanya balik panjang.",
                     CommentKind::Joke =>
@@ -1337,7 +1337,7 @@ impl Brain {
             ""
         };
         format!(
-            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} waktu Asia/Jakarta ({} hari); sapaan waktu wajib \"selamat {}\" sesuai jam itu, jangan ucapkan selamat pagi/siang/sore/malam yang tidak sesuai jam. Hari, tanggal, dan jam itu akurat dari sistem: pakai apa adanya kalau menyebut waktu, jangan menebak hari sendiri, jangan bilang malming atau akhir pekan kalau harinya bukan itu. Penonton yang baru bergabung cukup disapa singkat pakai username-nya, itu bukan tugas atau PR, jangan suruh mengerjakan atau mengumpulkan PR.{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
+            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} waktu Asia/Jakarta ({} hari); sapaan waktu wajib \"selamat {}\" sesuai jam itu, jangan ucapkan selamat pagi/siang/sore/malam yang tidak sesuai jam. Hari, tanggal, dan jam itu akurat dari sistem: pakai apa adanya kalau menyebut waktu, jangan menebak hari sendiri, jangan bilang malming atau akhir pekan kalau harinya bukan itu. Penonton yang baru bergabung cukup disapa singkat pakai username-nya, itu bukan tugas atau PR, jangan ditanya PR/soal/tugas dan jangan suruh mengerjakan atau mengumpulkan PR. Topik bebas: penonton boleh bertanya pengetahuan umum apa saja, tidak harus materi sekolah, jawab apa pun yang ditanyakan dengan fakta yang benar.{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
             self.name,
             self.persona_text,
             self.persona.tone(),
@@ -3774,16 +3774,32 @@ mod tests {
           {"user":"Rina","text":"halo bang, lagi main apa?"},
           {"user":"Budi","text":"mengirim Mawar"},
           {"user":"Sari","text":"joined the LIVE"}]}"#;
-        let (events, stage) = parse_dom_payload(payload);
+        let (events, stage) = parse_dom_payload_for(payload, "syauqiarjiu");
         assert_eq!(events.len(), 3, "{stage}");
         assert_eq!(events[0].priority, Priority::Comment);
         assert_eq!(events[1].priority, Priority::Gift);
         assert_eq!(events[2].priority, Priority::NewViewer);
         assert!(stage.contains("terhubung"), "{stage}");
-        let (_, stage2) = parse_dom_payload(
+        let (_, stage2) = parse_dom_payload_for(
             r#"{"url":"https://www.tiktok.com/@x","nodes":0,"items":[]}"#,
+            "syauqiarjiu",
         );
-        assert!(stage2.contains("bukan LIVE"), "{stage2}");
+        assert!(stage2.contains("bukan room"), "{stage2}");
+        // 1.0.46: another room's LIVE page yields NO events, even
+        // with chat items present (redirect before our LIVE shows).
+        let foreign = r#"{"url":"https://www.tiktok.com/@pcdiyofficial2/live","nodes":9,"items":[
+          {"user":"pcdiyofficial2","text":"PCDIY CURATED OFFICE STORE2 146"}]}"#;
+        let (events, stage) = parse_dom_payload_for(foreign, "syauqiarjiu");
+        assert!(events.is_empty(), "{stage}");
+        assert!(stage.contains("room lain diabaikan"), "{stage}");
+        assert!(is_own_live_url(
+            "https://www.tiktok.com/@SyauqiArjiu/live?lang=id",
+            "@syauqiarjiu"
+        ));
+        assert!(!is_own_live_url(
+            "https://www.tiktok.com/@syauqiarjiu",
+            "syauqiarjiu"
+        ));
     }
     #[test]
     fn opening_greeting_and_donut_hype() {
@@ -3905,13 +3921,45 @@ pub const DOM_JS: &str = r#"(()=>{const items=[];const seen=new Set();let nodes=
    const t=(n.innerText||'').trim();if(t&&t.length<260)parseBlock(t,avatarOf(n));});
  return JSON.stringify({url:location.href,nodes,items:items.slice(-40)});})()"#;
 
+/// True only when `url` is exactly our own LIVE page
+/// (tiktok.com/@<own>/live). 1.0.46: when our LIVE has not
+/// appeared yet TikTok redirects /@own/live to a recommended
+/// LIVE of someone else; reading that page fed another room's
+/// comments to Pak Guru non-stop.
+pub fn is_own_live_url(url: &str, own_username: &str) -> bool {
+    let own = own_username.trim().trim_start_matches('@');
+    if own.is_empty() {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let Some(pos) = lower.find("/@") else {
+        return false;
+    };
+    let rest = &lower[pos + 2..];
+    let mut parts = rest.split('/');
+    let user = parts.next().unwrap_or("");
+    let page = parts.next().unwrap_or("");
+    let page = page.split(['?', '#']).next().unwrap_or("");
+    user.eq_ignore_ascii_case(own) && page == "live"
+}
+
 /// Parse DOM_JS payload into events + diagnostic stage string.
-pub fn parse_dom_payload(payload: &str) -> (Vec<Event>, String) {
+/// Events are returned ONLY from our own LIVE page.
+pub fn parse_dom_payload_for(payload: &str, own_username: &str) -> (Vec<Event>, String) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
         return (Vec::new(), "payload DOM tidak terbaca".into());
     };
     let url = v["url"].as_str().unwrap_or("");
     let nodes = v["nodes"].as_u64().unwrap_or(0);
+    if !is_own_live_url(url, own_username) {
+        return (
+            Vec::new(),
+            format!(
+                "menunggu LIVE sendiri muncul (halaman sekarang bukan room @{}) - komentar room lain diabaikan",
+                own_username.trim().trim_start_matches('@')
+            ),
+        );
+    }
     let mut events = Vec::new();
     if let Some(items) = v["items"].as_array() {
         for item in items {
@@ -4015,20 +4063,8 @@ pub const GURU_BRIDGE_JS: &str = r#"
   var st=document.createElement('style');
   st.textContent='#panel{display:none!important}';
   document.documentElement.appendChild(st);
-  // Subtitle strip (1.0.45), added by the bridge only: her file
-  // stays byte-identical. Sits low-centre above the TikTok
-  // comment/input zone, clear of the right-hand action rail and
-  // below her face/desk, so it never covers Pak Guru.
-  var sub=document.createElement('div');
-  sub.id='adi-subtitle';
-  sub.style.cssText='position:fixed;left:5%;right:19%;bottom:18.5%;z-index:6;'+
-    'pointer-events:none;text-align:center;display:none;'+
-    'background:rgba(8,10,18,.66);border:1px solid rgba(255,255,255,.16);'+
-    'border-radius:14px;padding:10px 14px;color:#fff;'+
-    'font:650 clamp(14px,4.4vw,29px)/1.32 system-ui,sans-serif;'+
-    'text-shadow:0 1px 3px rgba(0,0,0,.8);overflow-wrap:anywhere';
-  document.body.appendChild(sub);
-  window.__adiSub='';
+  // 1.0.46: no bottom subtitle strip -- redundant with the
+  // top question/answer card, which is the only text shown.
   var p=document.getElementById('panel'); if(p)p.hidden=true;
   window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1;
   // Ryzen 3 / Vega performance (1.0.43), visual unchanged: her
@@ -4096,7 +4132,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
       }
     }};
   }catch(e){}
-  window.__adiSet=function(level,board,viewer,reaction,seq,subtitle){
+  window.__adiSet=function(level,board,viewer,reaction,seq){
     window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     try{
       // Question card only for material questions: board carries
@@ -4124,14 +4160,6 @@ pub const GURU_BRIDGE_JS: &str = r#"
       if(reaction&&seq!==window.__adiSeq){
         window.__adiSeq=seq;
         mulaiAksi(reaction);
-      }
-      if(subtitle!==undefined&&subtitle!==window.__adiSub){
-        window.__adiSub=subtitle;
-        var el=document.getElementById('adi-subtitle');
-        if(el){
-          el.textContent=subtitle;
-          el.style.display=subtitle?'block':'none';
-        }
       }
     }catch(e){}
   };
@@ -4190,15 +4218,13 @@ pub fn head_live_eval() -> String {
         // follows the sentence sounding now (measured duration).
         let now = Instant::now();
         let board = hud.board_display_at(now);
-        let subtitle = hud.subtitle_at(now);
         return format!(
-            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{},{})",
+            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),
             serde_json::to_string(&board).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.question_user).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.reaction).unwrap_or_else(|_| "\"\"".into()),
             hud.speak_seq,
-            serde_json::to_string(&subtitle).unwrap_or_else(|_| "\"\"".into()),
         );
     }
     let c = head_color(&hud.color);

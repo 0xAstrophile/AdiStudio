@@ -3,6 +3,33 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.46
+- No bottom subtitle strip: it duplicated the top
+  question/answer card, so the card is now the only text shown.
+- Free topics: Pak Guru answers general-knowledge questions on
+  any topic, not only school material; viewers joining are
+  greeted by username and never asked about homework or
+  assignments.
+- Own-room comments only: when our LIVE has not appeared yet,
+  TikTok redirects the own LIVE page to a recommended LIVE of
+  someone else, and the comment reader was reading that room --
+  Pak Guru kept talking about another room's comments. The DOM
+  reader now only accepts events from exactly
+  tiktok.com/@own-username/live, navigates back when redirected,
+  and sends each visible comment once instead of every poll.
+- Live Feed room resolution refuses a room that is not LIVE yet
+  (status must be LIVE) or that belongs to another account, and
+  never falls back to a remembered stale room when the platform
+  says we are not LIVE; it waits and re-resolves our own room
+  while TikTok takes time to show the LIVE. Disconnect forgets
+  the room.
+- External comments are accepted only while we are streaming.
+- Clean stop: Stop Streaming (and turning Adi AI off) now stops
+  the comment reader, clears the comment queue, pending reply
+  and Gemini request, cancels queued/current speech, clears
+  buffered voice audio and the speaker monitor, and clears the
+  Pak Guru card -- silence immediately, no draining backlog.
+
 ## 1.0.45
 - Pak Guru card bound to the real voice: the full question now
   stays on the card while it is actually being read aloud and

@@ -1213,18 +1213,42 @@ impl AdiStudio {
         self.cohost_reader_rx = Some(rx);
         let reader_status = self.cohost_reader_status.clone();
         let url = url.clone();
+        let own_username = username.clone();
         *reader_status.lock().unwrap() =
             "Pembaca komentar: membuka halaman LIVE di jendela terisolasi...".into();
         std::thread::spawn(move || {
+            // 1.0.46: DOM polls return the same visible rows every
+            // 3 s; send each comment once, not forever.
+            let mut seen: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut foreign_polls: u32 = 0;
             while !stop.load(Ordering::Relaxed) {
                 match browser_login::isolated_evaluate(cohost::DOM_JS) {
                     Ok(v) => {
                         if let Some(text) = v.as_str() {
-                            let (events, stage) = cohost::parse_dom_payload(text);
+                            let (events, stage) =
+                                cohost::parse_dom_payload_for(text, &own_username);
                             *reader_status.lock().unwrap() =
                                 format!("Pembaca komentar: {stage}.");
+                            if stage.contains("room lain diabaikan") {
+                                // Redirected to a recommended LIVE:
+                                // navigate back to our own page so
+                                // it lands when our LIVE appears.
+                                foreign_polls += 1;
+                                if foreign_polls % 4 == 0 {
+                                    let _ = browser_login::open_isolated_window(&url);
+                                }
+                            } else {
+                                foreign_polls = 0;
+                            }
+                            if seen.len() > 2000 {
+                                seen.clear();
+                            }
                             for ev in events {
-                                let _ = tx.send(ev);
+                                let key = format!("{}|{}", ev.user, ev.text);
+                                if seen.insert(key) {
+                                    let _ = tx.send(ev);
+                                }
                             }
                         } else {
                             *reader_status.lock().unwrap() =
@@ -1248,6 +1272,41 @@ impl AdiStudio {
             }
         });
     }
+    /// 1.0.46 clean stop: reader off, queue/pending/Gemini/TTS
+    /// dropped, card cleared. Pak Guru goes silent now, not
+    /// after draining everything another room sent.
+    fn cohost_stop_clean(&mut self) {
+        cohost::gemini_generation_invalidate();
+        self.cohost_gemini_rx = None;
+        self.cohost_gemini_event = None;
+        self.cohost_reader_stop.store(true, Ordering::Relaxed);
+        self.cohost_reader_rx = None;
+        self.cohost_queue.clear();
+        self.cohost_pending = None;
+        self.cohost_tts_pending.clear();
+        if let Some(tts) = &self.tts {
+            tts.cancel();
+        }
+        self.cohost_speaking_until = Instant::now();
+        self.cohost_board_gen += 1;
+        let mut hud = cohost::hud();
+        hud.question_user.clear();
+        hud.question_text.clear();
+        hud.caption.clear();
+        hud.viewer.clear();
+        hud.read_text.clear();
+        hud.board_text.clear();
+        hud.board_question.clear();
+        hud.subtitle_source.clear();
+        hud.subtitle_tts = 0;
+        hud.subtitle_started = None;
+        hud.subtitle_hold_until = None;
+        hud.board_flip_at = None;
+        hud.board_hold_until = None;
+        hud.speaking_until = None;
+        hud.speak_started = None;
+        cohost::set_hud(hud);
+    }
     fn cohost_set_enabled(&mut self, on: bool) {
         self.profile.cohost_enabled = on;
         if on {
@@ -1258,21 +1317,15 @@ impl AdiStudio {
             } else {
                 "Template".into()
             };
-            self.cohost_start_reader();
+            if self.engine.stats.lock().unwrap().streaming {
+                self.cohost_start_reader();
+            }
             // The AI opens the show by itself.
             let greet = cohost::Event::new("", "__opening__", cohost::Priority::Idle);
             self.cohost_queue.push(greet, "");
             self.cohost_last_event = Instant::now();
         } else {
-            cohost::gemini_generation_invalidate();
-            self.cohost_gemini_rx = None;
-            self.cohost_gemini_event = None;
-            self.cohost_reader_stop.store(true, Ordering::Relaxed);
-            self.cohost_reader_rx = None;
-            self.cohost_queue.clear();
-            self.cohost_pending = None;
-            self.cohost_tts_pending.clear();
-            self.cohost_board_gen += 1;
+            self.cohost_stop_clean();
             cohost::set_hud(cohost::HudState {
                 enabled: false,
                 name: self.cohost_display_name(),
@@ -1291,10 +1344,16 @@ impl AdiStudio {
         if !self.profile.cohost_enabled {
             return;
         }
+        // 1.0.46 own-room only: external comments (DOM reader +
+        // Live Feed) are accepted only while WE are streaming.
+        // Before our LIVE appears / after Stop, anything arriving
+        // is another room's and is discarded, never spoken.
+        let streaming_now = self.engine.stats.lock().unwrap().streaming;
         // DOM comment reader is Adi AI's main chat path (the signed
         // im/fetch feed may be refused): auto-connect/retry while
         // Adi AI is on and signed in, e.g. right after Start Streaming.
-        if self.cohost_reader_rx.is_none()
+        if streaming_now
+            && self.cohost_reader_rx.is_none()
             && self.session.as_ref().map(|s| s.is_logged_in()).unwrap_or(false)
             && self.cohost_reader_last_try.elapsed() > Duration::from_secs(15)
         {
@@ -1315,6 +1374,9 @@ impl AdiStudio {
             };
             for e in events {
                 self.cohost_feed_seq = self.cohost_feed_seq.max(e.seq);
+                if !streaming_now {
+                    continue;
+                }
                 let banned = self.profile.cohost_banned.clone();
                 match e.kind.as_str() {
                     "chat" => {
@@ -1393,6 +1455,9 @@ impl AdiStudio {
             }
         }
         for ev in incoming {
+            if !streaming_now {
+                continue;
+            }
             if ev.priority == cohost::Priority::Comment {
             }
             let banned = self.profile.cohost_banned.clone();
@@ -2124,10 +2189,14 @@ impl AdiStudio {
                 st.dual_streaming = false;
             }
             self.pause_live = false;
+            // Capture before disconnect (1.0.46 disconnect forgets
+            // the room so it can never be rejoined stale).
+            let stop_room_id = self.live.state.lock().unwrap().room_id.clone();
             self.live.disconnect();
+            self.cohost_stop_clean();
             if let Some(sess) = self.session.clone() {
                 if sess.is_logged_in() {
-                    let room_id = self.live.state.lock().unwrap().room_id.clone();
+                    let room_id = stop_room_id;
                     if !room_id.is_empty() {
                         std::thread::spawn(move || {
                             let _ = platform::finish_broadcast(&sess, &room_id);

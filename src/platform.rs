@@ -1170,6 +1170,21 @@ mod tests {
             "user": {"roomId": "456"}
         }});
         assert_eq!(parse_room_response(&json, "someone").unwrap(), "456");
+        // 1.0.46: roomId present but not LIVE yet -> refuse, never
+        // join a stale/recommended room.
+        let json = serde_json::json!({"data": {
+            "liveRoom": {"status": 0, "roomId": "789"},
+            "user": {"roomId": "789", "uniqueId": "someone"}
+        }});
+        assert!(parse_room_response(&json, "someone")
+            .unwrap_err()
+            .contains("not LIVE"));
+        // Response naming another account -> refuse their room.
+        let json = serde_json::json!({"data": {
+            "liveRoom": {"status": 2, "roomId": "999"},
+            "user": {"roomId": "999", "uniqueId": "pcdiyofficial2"}
+        }});
+        assert!(parse_room_response(&json, "someone").is_err());
     }
 
     #[test]
@@ -1529,6 +1544,10 @@ impl LiveFeed {
         let mut st = poison_lock(&self.state);
         st.connected = false;
         st.status = "Disconnected".into();
+        // 1.0.46 clean stop: forget the room so a later connect
+        // can never silently rejoin this (possibly ended or
+        // someone else's) room as the known-room fallback.
+        st.room_id.clear();
     }
     /// Connect to the live room of `username` (own account) and stream
     /// chat/gift/follow/like/viewer events over the webcast websocket.
@@ -1569,7 +1588,16 @@ impl LiveFeed {
                 // LIVE's room; signing that room makes the ws upgrade
                 // answer HTTP 200 (refused) -- proven 2026-12-26.
                 let resolved = resolve_room_id(&session, &username).or_else(|e| {
-                    if known_room_id.trim().is_empty() || known_room_id == "0" {
+                    // 1.0.46: never fall back to a remembered room
+                    // when the platform says we are not LIVE -- that
+                    // stale room is how another room's comments
+                    // kept arriving before our LIVE appeared. The
+                    // known room only covers transient resolve
+                    // failures (network), not not-live answers.
+                    if known_room_id.trim().is_empty()
+                        || known_room_id == "0"
+                        || live_feed_error_is_fatal(&e)
+                    {
                         Err(e)
                     } else {
                         Ok(known_room_id.clone())
@@ -1614,7 +1642,21 @@ impl LiveFeed {
                         (e, stable, fatal)
                     }
                 };
-                match feed_reconnect_decision(attempt, stable, fatal) {
+                // 1.0.46: "not LIVE yet" right after Start is
+                // normal while TikTok takes time to show the LIVE.
+                // Wait and re-resolve our own room every 5 s (up to
+                // ~2 min) instead of joining a remembered room or
+                // giving up before the LIVE appears.
+                let not_live_yet = {
+                    let l = msg.to_lowercase();
+                    l.contains("not live") || l.contains("no live room")
+                };
+                let decision = if not_live_yet && attempt < 24 {
+                    Some((attempt + 1, std::time::Duration::from_secs(5)))
+                } else {
+                    feed_reconnect_decision(attempt, stable, fatal)
+                };
+                match decision {
                     None => {
                         {
                             let mut st = poison_lock(&feed.state);
@@ -1739,8 +1781,25 @@ pub fn parse_room_response(json: &serde_json::Value, user: &str) -> Result<Strin
             json["message"].as_str().unwrap_or("no room")
         ));
     }
-    if status == 4 {
-        return Err(format!("@{user} is not LIVE right now (room ended)."));
+    // 1.0.46 own-room only: if the response names a different
+    // account, never join that room -- comments from someone
+    // else's LIVE must not reach Pak Guru.
+    let resp_user = data["user"]["uniqueId"]
+        .as_str()
+        .or_else(|| data["user"]["unique_id"].as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('@');
+    if !resp_user.is_empty() && !resp_user.eq_ignore_ascii_case(user) {
+        return Err(format!(
+            "No live room for @{user} yet (platform answered for another account). Start LIVE first, then connect Live Feed."
+        ));
+    }
+    // Status 2 = LIVE now (proven shape). Any other status with a
+    // roomId is a not-yet/ended room: joining it can land in a
+    // stale or recommended room, so refuse instead.
+    if status != 2 {
+        return Err(format!("@{user} is not LIVE right now (room status {status})."));
     }
     Ok(room_id)
 }

@@ -310,6 +310,14 @@ pub fn push_tts_audio(state: &SharedAudio, stereo: &[f32]) {
     );
 }
 
+/// 1.0.46 clean stop: drop every buffered TTS sample so Pak Guru
+/// goes silent immediately instead of draining the ring.
+pub fn clear_tts_audio(state: &SharedAudio) {
+    let mut st = state.lock().unwrap();
+    st.tts.ring.clear();
+    st.tts.expected_until = None;
+}
+
 pub fn tts_ring_secs(state: &SharedAudio) -> f32 {
     let st = state.lock().unwrap();
     st.tts.ring.len() as f32 / 2.0 / SAMPLE_RATE as f32
