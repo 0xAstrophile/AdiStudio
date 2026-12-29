@@ -684,7 +684,12 @@ impl AdiStudio {
         // Head browser runs whenever AI Co-host is ON, including
         // offline preview before LIVE (1.0.28); OFF stops it.
         let cohost_on = self.profile.cohost_enabled;
-        let cohost_persona = self.profile.cohost_persona.clone();
+        // Stage key = persona + Pak Guru visual option, so
+        // switching visual restarts the stage with that page.
+        let cohost_persona = cohost::stage_key(
+            &self.profile.cohost_persona,
+            &self.profile.cohost_guru_visual,
+        );
         for scene in &self.profile.scenes {
             for src in &scene.sources {
                 collect(src, &mut wanted, cohost_head, cohost_on, &cohost_persona);
@@ -812,6 +817,7 @@ impl AdiStudio {
         // must be complete whenever AI Co-host is ON, speaking or not.
         hud.enabled = self.profile.cohost_enabled;
         hud.persona = self.profile.cohost_persona.clone();
+        hud.guru_visual = self.profile.cohost_guru_visual.clone();
         hud.color = self.profile.cohost_color.clone();
         hud.style = self.profile.cohost_style.clone();
         hud.name = self.cohost_display_name();
@@ -1074,6 +1080,7 @@ impl AdiStudio {
             gift_goal_current: self.cohost_gift_coins,
             gift_goal_target: self.profile.cohost_gift_goal,
             persona: self.profile.cohost_persona.clone(),
+            guru_visual: self.profile.cohost_guru_visual.clone(),
             // Her Guru scene's own reaction keys (REAKSI in her
             // file): join q, comment t, gifts 1..6 by effect.
             reaction: match ev.priority {
@@ -2007,6 +2014,44 @@ impl AdiStudio {
                                 }
                             }
                         });
+                    // Pak Guru visual option (1.0.47): previous
+                    // scene stays, Adi's newer student scene is
+                    // an added choice. Only affects Guru stage.
+                    if current == cohost::Persona::Guru {
+                        let siswa = self.profile.cohost_guru_visual == "siswa";
+                        egui::ComboBox::from_label(
+                            self.tr2("Pak Guru visual", "Tampilan Pak Guru"),
+                        )
+                        .selected_text(if siswa {
+                            self.tr2(
+                                "Pak Guru + student (new)",
+                                "Pak Guru + siswa (baru)",
+                            )
+                        } else {
+                            self.tr2(
+                                "Pak Guru classic (previous)",
+                                "Pak Guru klasik (sebelumnya)",
+                            )
+                        })
+                        .show_ui(ui, |ui| {
+                            for (key, en, id) in [
+                                ("klasik", "Pak Guru classic (previous)", "Pak Guru klasik (sebelumnya)"),
+                                ("siswa", "Pak Guru + student (new)", "Pak Guru + siswa (baru)"),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        self.profile.cohost_guru_visual == key,
+                                        self.tr2(en, id),
+                                    )
+                                    .clicked()
+                                {
+                                    self.profile.cohost_guru_visual = key.into();
+                                    self.cohost_sync_hud_meta();
+                                    self.sync_providers();
+                                }
+                            }
+                        });
+                    }
                     ui.label(self.tr2(
                         "Persona text (how Adi AI talks; answers stay short, context = last 8 turns)",
                         "Teks persona (cara Adi AI ngobrol; jawaban tetap pendek, konteks 8 giliran terakhir)",

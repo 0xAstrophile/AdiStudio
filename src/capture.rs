@@ -278,10 +278,10 @@ pub fn start_provider_cfg(
             Some(std::thread::spawn(move || {
                 let dir = std::env::temp_dir().join("adistudio-adi-ai-head");
                 let _ = std::fs::create_dir_all(&dir);
-                let page = dir.join(if persona == "guru" {
-                    "pak-guru-ai.html"
-                } else {
-                    "ai-host-manusia.html"
+                let page = dir.join(match persona.as_str() {
+                    "guru" => "pak-guru-ai.html",
+                    "guru-siswa" => "pak-guru-ai-siswa.html",
+                    _ => "ai-host-manusia.html",
                 });
                 if std::fs::write(&page, crate::cohost::stage_page_html(&persona)).is_err() {
                     let mut st = state.lock().unwrap();

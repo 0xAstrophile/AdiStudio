@@ -1850,6 +1850,10 @@ pub struct HudState {
     /// Active persona key ("guru" = Pak Guru AI full scene from
     /// her pak-guru-ai.html; anything else = Adi AI head stage).
     pub persona: String,
+    /// Pak Guru visual option: "klasik" (previous scene) or
+    /// "siswa" (newer scene with student). Only picks the stage
+    /// page + card styling; persona logic stays Guru either way.
+    pub guru_visual: String,
     /// Scene reaction key for the Guru page (its own REAKSI keys:
     /// q join, t comment, 1..6 gifts) + sequence so each utterance
     /// triggers it exactly once. Empty = no reaction.
@@ -2112,6 +2116,25 @@ impl HudState {
                 } else {
                     guru_board_text(&self.board_text)
                 }
+            }
+        }
+    }
+
+    /// True when the card currently shows the ANSWER (not the
+    /// question): the siswa visual styles its card differently
+    /// for answers (her own `jawab` card class).
+    pub fn board_is_answer_at(&self, now: Instant) -> bool {
+        if self.board_display_at(now).is_empty() {
+            return false;
+        }
+        match self.board_phase {
+            BoardPhase::Idle => false,
+            BoardPhase::Question => {
+                !self.board_text.trim().is_empty()
+                    && self.board_flip_at.map(|t| now >= t).unwrap_or(false)
+            }
+            BoardPhase::Answer => {
+                !self.board_flip_at.map(|t| now < t).unwrap_or(false)
             }
         }
     }
@@ -3162,6 +3185,44 @@ mod tests {
     }
 
     #[test]
+    fn guru_siswa_visual_is_added_option_old_scene_kept() {
+        // 1.0.47: Adi's pak-guru-ai__8.html (teacher + student)
+        // is an ADDED selectable visual; the previous scene
+        // stays byte-identical and selectable as klasik.
+        assert!(GURU_SISWA_HTML.contains("<title>Pak Guru AI</title>"));
+        assert!(GURU_SISWA_HTML.contains("id=\"jawab\"")
+            && GURU_SISWA_HTML.contains("id=\"nf\"")
+            && GURU_SISWA_HTML.contains("siswaBicara")
+            && GURU_SISWA_HTML.contains("kartu\").classList.add(\"jawab\")"));
+        // Offline: only three.js XHTML namespace + his https:
+        // photo-URL check regex, no network loads.
+        assert_eq!(GURU_SISWA_HTML.matches("http").count(),
+            GURU_SISWA_HTML.matches("http://www.w3.org/1999/xhtml").count() + 1);
+        assert!(GURU_SISWA_HTML.contains("/^https:/"));
+        let page = stage_page_html("guru-siswa");
+        let cut = GURU_SISWA_HTML.rfind("</body>").unwrap();
+        assert!(page.starts_with(&GURU_SISWA_HTML[..cut]),
+            "his new scene embedded byte-identical before the bridge");
+        assert!(page.contains("#panel{display:none!important}"));
+        assert!(page.contains("classList.toggle('jawab'"),
+            "bridge drives his answer card styling");
+        // Old scene untouched and still the klasik page.
+        assert!(!GURU_HTML.contains("siswaBicara"));
+        assert_ne!(stage_page_html("guru"), stage_page_html("guru-siswa"));
+        assert_eq!(stage_key("guru", "klasik"), "guru");
+        assert_eq!(stage_key("guru", "siswa"), "guru-siswa");
+        assert_eq!(stage_key("adi-ai", "siswa"), "adi-ai");
+        // Card phase: question first, answer after flip.
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        hud.board_begin_question(7, "Kenapa langit biru?", t0);
+        assert!(!hud.board_is_answer_at(t0));
+        hud.board_set_answer(7, "Karena hamburan cahaya.", t0);
+        hud.board_question_finished(7, t0);
+        assert!(hud.board_is_answer_at(t0 + BOARD_MIN_QUESTION));
+    }
+
+    #[test]
     fn guru_card_waits_for_real_speech_end() {
         // 1.0.45 (Adi): soal jangan hilang sebelum selesai
         // dibacakan; selesai baca baru pindah jawaban; jawaban
@@ -4049,6 +4110,15 @@ pub const HEAD_BRIDGE_JS: &str = r#"
 /// analyser path. Offline three.js (MIT, in-file license).
 pub const GURU_HTML: &str = include_str!("../assets/pak-guru-ai.html");
 
+/// Adi's newer Pak Guru AI page (`pak-guru-ai__8.html`, sent
+/// 2026-12-29): same teacher plus a student beside him who
+/// mouths the question, answer-styled card (`jawab` class),
+/// viewer photo in the reaction toast. Added as a selectable
+/// visual option (1.0.47) WITHOUT removing the previous scene;
+/// embedded byte-identical exactly as his file.
+pub const GURU_SISWA_HTML: &str =
+    include_str!("../assets/pak-guru-ai-siswa.html");
+
 /// Minimal bridge appended to her Guru scene at runtime (her file
 /// on disk stays byte-identical). Hides `#panel` (board text /
 /// viewer name / sentence inputs + reaction buttons) from the
@@ -4092,6 +4162,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
     setInterval(function(){r.shadowMap.needsUpdate=true;},100);
     var animated=new Set();
     [typeof guru!=='undefined'?guru:null,
+     typeof siswa!=='undefined'?siswa:null,
      typeof kepala!=='undefined'?kepala:null,
      typeof mulut!=='undefined'?mulut:null,
      typeof senyum!=='undefined'?senyum:null]
@@ -4132,7 +4203,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
       }
     }};
   }catch(e){}
-  window.__adiSet=function(level,board,viewer,reaction,seq){
+  window.__adiSet=function(level,board,viewer,reaction,seq,isAnswer,avatar){
     window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     try{
       // Question card only for material questions: board carries
@@ -4142,7 +4213,21 @@ pub const GURU_BRIDGE_JS: &str = r#"
         window.__adiBoard=board;
         var kn=document.getElementById('kn'), kq=document.getElementById('kq');
         var material=board&&board.indexOf('Silakan Bertanya')!==0;
-        if(kn)kn.textContent=material&&viewer?viewer+' bertanya':'';
+        if(kn)kn.textContent=material?(isAnswer?'Pak Guru menjawab':(viewer?viewer+' bertanya':'')):'' ;
+        // Siswa visual (his page): answer card gets her own
+        // jawab styling, the student mouths the question while
+        // it is read, kalimat drives his focus zoom to the
+        // teacher while answering. No-ops on the klasik page,
+        // which has none of these.
+        var kartu=document.getElementById('kartu');
+        if(kartu)kartu.classList.toggle('jawab',!!(material&&isAnswer));
+        try{
+          if(typeof tampil!=='undefined')tampil=!!material;
+          if(typeof siswaBicara!=='undefined')
+            siswaBicara=(material&&!isAnswer)?performance.now()+Math.max(900,Math.min(6000,board.length*55)):0;
+          if(typeof kalimat!=='undefined')
+            kalimat=(material&&isAnswer)?board.toLowerCase():'';
+        }catch(e){}
         if(kq){
           var txt=material?board.replace(/\n/g,' '):'Tulis pertanyaanmu di komentar 👇';
           kq.textContent=txt;
@@ -4159,7 +4244,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
       }
       if(reaction&&seq!==window.__adiSeq){
         window.__adiSeq=seq;
-        mulaiAksi(reaction);
+        mulaiAksi(reaction,viewer,avatar);
       }
     }catch(e){}
   };
@@ -4187,10 +4272,26 @@ pub fn head_page_html() -> String {
 /// classroom scene; every other persona = her Adi AI head page.
 /// Never a substitute/fallback page.
 pub fn stage_page_html(persona: &str) -> String {
-    if persona == "guru" {
+    // "guru" = previous Pak Guru scene, "guru-siswa" = Adi's
+    // newer scene with the student (1.0.47 visual option; the
+    // previous scene stays selectable, never removed).
+    if persona == "guru-siswa" {
+        page_with_bridge(GURU_SISWA_HTML, GURU_BRIDGE_JS)
+    } else if persona == "guru" {
         page_with_bridge(GURU_HTML, GURU_BRIDGE_JS)
     } else {
         head_page_html()
+    }
+}
+
+/// Stage key carried in the AiCohost source media_path: persona
+/// plus, for Guru, the chosen visual, so switching either
+/// restarts the stage browser with the right page.
+pub fn stage_key(persona: &str, guru_visual: &str) -> String {
+    if persona == "guru" && guru_visual == "siswa" {
+        "guru-siswa".into()
+    } else {
+        persona.to_string()
     }
 }
 
@@ -4219,12 +4320,15 @@ pub fn head_live_eval() -> String {
         let now = Instant::now();
         let board = hud.board_display_at(now);
         return format!(
-            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{})",
+            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),
             serde_json::to_string(&board).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.question_user).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.reaction).unwrap_or_else(|_| "\"\"".into()),
             hud.speak_seq,
+            hud.board_is_answer_at(now),
+            serde_json::to_string(&hud.question_avatar)
+                .unwrap_or_else(|_| "\"\"".into()),
         );
     }
     let c = head_color(&hud.color);

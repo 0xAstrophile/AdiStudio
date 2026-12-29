@@ -763,6 +763,14 @@ pub struct Profile {
     pub cohost_name: String,
     #[serde(default = "default_cohost_persona")]
     pub cohost_persona: String,
+    /// Pak Guru AI stage visual option (1.0.47): "klasik" = the
+    /// previous pak-guru-ai.html scene (kept, default so existing
+    /// installs look the same), "siswa" = Adi's newer
+    /// pak-guru-ai__8.html scene with the student beside the
+    /// teacher. Both pages ship byte-identical; this only picks
+    /// which one the Guru persona stage renders.
+    #[serde(default = "default_cohost_guru_visual")]
+    pub cohost_guru_visual: String,
     /// Editable Adi AI persona text for the Gemini prompt.
     #[serde(default = "default_cohost_persona_text")]
     pub cohost_persona_text: String,
@@ -799,6 +807,7 @@ pub struct Profile {
 }
 pub fn default_cohost_name() -> String { "Adi AI".into() }
 pub fn default_cohost_persona() -> String { "adi-ai".into() }
+pub fn default_cohost_guru_visual() -> String { "klasik".into() }
 pub fn default_cohost_persona_text() -> String {
     crate::cohost::DEFAULT_PERSONA_TEXT.into()
 }
@@ -904,6 +913,7 @@ impl Default for Profile {
             cohost_enabled: false,
             cohost_name: default_cohost_name(),
             cohost_persona: default_cohost_persona(),
+            cohost_guru_visual: default_cohost_guru_visual(),
             cohost_persona_text: default_cohost_persona_text(),
             cohost_topic: String::new(),
             cohost_banned: String::new(),

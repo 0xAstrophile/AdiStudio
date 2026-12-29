@@ -3,6 +3,19 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.47
+- Pak Guru visual option: Adi's newer Pak Guru scene
+  (pak-guru-ai__8.html, teacher with a student beside him who
+  mouths the question, answer-styled card, viewer photo in the
+  reaction toast) is added as a selectable visual under
+  Persona & settings -> Pak Guru visual. The previous classic
+  scene is kept and stays the default, so existing installs
+  look the same until the new visual is chosen. Both pages
+  ship byte-identical exactly as supplied; switching visual
+  restarts the stage with the chosen page, and the question /
+  answer card, reactions, and clean-stop behaviour work the
+  same on either visual.
+
 ## 1.0.46
 - No bottom subtitle strip: it duplicated the top
   question/answer card, so the card is now the only text shown.
