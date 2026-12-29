@@ -506,6 +506,9 @@ fn idle_compose_key(
     hud.gift_goal_target.hash(&mut h);
     hud.head_status.hash(&mut h);
     hud.reader_live.hash(&mut h);
+    hud.board_question.hash(&mut h);
+    hud.board_text.hash(&mut h);
+    hud.subtitle_source.hash(&mut h);
     for src in &scene.sources {
         src.id.hash(&mut h);
         src.visible.hash(&mut h);

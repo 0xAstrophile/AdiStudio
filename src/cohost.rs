@@ -119,11 +119,15 @@ pub struct Event {
     /// Comment already read aloud while Gemini was thinking
     /// (latency pipeline); speak only the reply then.
     pub preread: bool,
+    /// Pak Guru card generation this event owns (0 = none yet).
+    /// Card transitions from an older generation are ignored, so
+    /// a stale timer/event can never hide a newer card (1.0.45).
+    pub board_gen: u64,
 }
 impl Event {
     pub fn new(user: &str, text: &str, priority: Priority) -> Self {
         Self { user: user.into(), text: text.into(), priority,
-               gift_name: String::new(), avatar_url: String::new(), gift_coins: 0, preread: false }
+               gift_name: String::new(), avatar_url: String::new(), gift_coins: 0, preread: false, board_gen: 0 }
     }
 }
 
@@ -1774,6 +1778,39 @@ impl Queue {
 }
 
 // ---- shared HUD state for the compositor ----
+
+/// Which stage of the Pak Guru question card is on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BoardPhase {
+    #[default]
+    Idle,
+    Question,
+    Answer,
+}
+
+/// What a tracked TTS utterance is for, so its real
+/// Started/Finished/Failed events drive the right card stage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TtsRole {
+    Question { generation: u64, display: String },
+    Answer { generation: u64, display: String },
+    /// Guru chatter/greeting/gift: subtitle only, no card.
+    Subtitle { display: String },
+    Plain,
+}
+
+/// Brief hold after the answer audio ends before the card
+/// leaves and the next comment may start (1.0.45).
+pub const BOARD_HOLD: Duration = Duration::from_millis(1800);
+/// Last subtitle sentence lingers this long after speech ends.
+pub const SUBTITLE_HOLD: Duration = Duration::from_millis(700);
+/// Minimum time the full question card is readable, even when
+/// the question audio itself is very short (kept from 1.0.44).
+pub const BOARD_MIN_QUESTION: Duration = Duration::from_millis(2500);
+/// If answer synthesis fails for good, the answer card stays
+/// readable this long instead of vanishing mid-read.
+pub const BOARD_FAILED_HOLD: Duration = Duration::from_millis(4000);
+
 #[derive(Clone, Default)]
 pub struct HudState {
     pub enabled: bool,
@@ -1825,8 +1862,23 @@ pub struct HudState {
     pub board_text: String,
     pub board_question: String,
     pub board_question_since: Option<Instant>,
-    pub board_answer_at: Option<Instant>,
-    pub board_until: Option<Instant>,
+    /// Audio-bound card state (1.0.45): the card flips from the
+    /// full question to the full answer only when the question
+    /// audio has really finished (or the answer audio starts),
+    /// and the answer stays until its audio finishes plus a
+    /// brief hold. No guessed-duration timer can hide it early.
+    pub board_generation: u64,
+    pub board_phase: BoardPhase,
+    pub board_question_done: bool,
+    pub board_flip_at: Option<Instant>,
+    pub board_hold_until: Option<Instant>,
+    /// Subtitle strip (1.0.45): the sentence being spoken right
+    /// now, advanced by the measured duration of the real audio.
+    pub subtitle_tts: u64,
+    pub subtitle_source: String,
+    pub subtitle_started: Option<Instant>,
+    pub subtitle_dur: Duration,
+    pub subtitle_hold_until: Option<Instant>,
     /// Head-browser status for stage + panel: empty once her head
     /// frame is arriving; otherwise why it is still waiting
     /// (starting / browser error). Never a substitute head.
@@ -1913,6 +1965,279 @@ impl HudState {
         // guessing: silence/pauses/finished audio = mouth closed.
         crate::audio::tts_level_now().unwrap_or(0.0)
     }
+
+    // ---- Pak Guru card bound to real speech (1.0.45) ----
+    // Every transition is generation-checked: an event or timer
+    // belonging to an older question can never flip or hide the
+    // card of a newer one.
+
+    /// A new question takes the card: full question up from now,
+    /// no expiry timer while it is read / thought about.
+    pub fn board_begin_question(&mut self, generation: u64, question: &str, now: Instant) {
+        self.board_generation = generation;
+        self.board_phase = BoardPhase::Question;
+        self.board_question = question.trim().to_string();
+        self.board_text = String::new();
+        self.board_question_since = Some(now);
+        self.board_question_done = false;
+        self.board_flip_at = None;
+        self.board_hold_until = None;
+    }
+
+    /// The answer text is known (and its audio enqueued). The
+    /// card stays on the question until the question audio has
+    /// really finished; only then does it flip.
+    pub fn board_set_answer(&mut self, generation: u64, answer: &str, now: Instant) -> bool {
+        if generation != self.board_generation || self.board_phase == BoardPhase::Idle {
+            return false;
+        }
+        self.board_text = answer.trim().to_string();
+        if self.board_question_done {
+            self.board_flip_at = Some(self.board_min_question_until(now));
+        }
+        true
+    }
+
+    fn board_min_question_until(&self, now: Instant) -> Instant {
+        self.board_question_since
+            .map(|t| t + BOARD_MIN_QUESTION)
+            .unwrap_or(now)
+            .max(now)
+    }
+
+    /// Question audio really finished: flip to the answer (after
+    /// the minimum readable hold), never before.
+    pub fn board_question_finished(&mut self, generation: u64, now: Instant) -> bool {
+        if generation != self.board_generation {
+            return false;
+        }
+        self.board_question_done = true;
+        if !self.board_text.trim().is_empty() && self.board_phase == BoardPhase::Question {
+            self.board_flip_at = Some(self.board_min_question_until(now));
+        }
+        true
+    }
+
+    /// Question audio failed for good after retries: keep the
+    /// question card up; flip only when the answer is there.
+    pub fn board_question_failed(&mut self, generation: u64, now: Instant) -> bool {
+        self.board_question_finished(generation, now)
+    }
+
+    /// Answer audio started: the card must show the answer being
+    /// spoken, so flip now even if the minimum question hold
+    /// would run a little longer (speech wins over the timer).
+    pub fn board_answer_started(&mut self, generation: u64) -> bool {
+        if generation != self.board_generation {
+            return false;
+        }
+        self.board_phase = BoardPhase::Answer;
+        self.board_flip_at = None;
+        true
+    }
+
+    /// Answer audio really finished: hold the full answer a
+    /// brief moment, then the card may leave.
+    pub fn board_answer_finished(&mut self, generation: u64, now: Instant) -> bool {
+        if generation != self.board_generation {
+            return false;
+        }
+        self.board_phase = BoardPhase::Answer;
+        self.board_flip_at = None;
+        self.board_hold_until = Some(now + BOARD_HOLD);
+        true
+    }
+
+    /// Answer audio failed for good: the answer card stays
+    /// readable instead of disappearing mid-read.
+    pub fn board_answer_failed(&mut self, generation: u64, now: Instant) -> bool {
+        if generation != self.board_generation {
+            return false;
+        }
+        self.board_phase = BoardPhase::Answer;
+        self.board_flip_at = None;
+        self.board_hold_until = Some(now + BOARD_FAILED_HOLD);
+        true
+    }
+
+    /// Muted path (no audio exists to bind to): flip/hold use
+    /// the estimate, still generation-owned by this card.
+    pub fn board_muted_answer(&mut self, generation: u64, answer: &str, now: Instant) -> bool {
+        if generation != self.board_generation {
+            return false;
+        }
+        self.board_text = answer.trim().to_string();
+        let flip = self.board_min_question_until(now);
+        self.board_phase = BoardPhase::Answer;
+        self.board_flip_at = Some(flip);
+        self.board_hold_until = Some(flip + speak_duration(answer) + BOARD_HOLD);
+        true
+    }
+
+    /// Clear the card under a fresh generation (chatter/idle):
+    /// late events from the previous card become no-ops.
+    pub fn board_clear(&mut self, generation: u64) {
+        self.board_generation = generation;
+        self.board_phase = BoardPhase::Idle;
+        self.board_question = String::new();
+        self.board_text = String::new();
+        self.board_question_since = None;
+        self.board_question_done = false;
+        self.board_flip_at = None;
+        self.board_hold_until = None;
+    }
+
+    /// Card text to show at `now`: full question while it is
+    /// read/thought about, full answer while it is spoken plus
+    /// the brief hold, empty (her default card) otherwise.
+    pub fn board_display_at(&self, now: Instant) -> String {
+        match self.board_phase {
+            BoardPhase::Idle => String::new(),
+            BoardPhase::Question => {
+                let flip = !self.board_text.trim().is_empty()
+                    && self.board_flip_at.map(|t| now >= t).unwrap_or(false);
+                if flip {
+                    guru_board_text(&self.board_text)
+                } else {
+                    guru_board_text(&self.board_question)
+                }
+            }
+            BoardPhase::Answer => {
+                if self.board_flip_at.map(|t| now < t).unwrap_or(false) {
+                    // Muted path: question still in its read hold.
+                    return guru_board_text(&self.board_question);
+                }
+                if self.board_hold_until.map(|t| now >= t).unwrap_or(false) {
+                    String::new()
+                } else {
+                    guru_board_text(&self.board_text)
+                }
+            }
+        }
+    }
+
+    // ---- Subtitle strip bound to real speech (1.0.45) ----
+
+    /// Audio for `tts_id` started with this measured duration:
+    /// subtitle sentences advance across exactly that span.
+    pub fn subtitle_begin(
+        &mut self,
+        tts_id: u64,
+        source: &str,
+        now: Instant,
+        duration: Duration,
+    ) {
+        self.subtitle_tts = tts_id;
+        self.subtitle_source = source.trim().to_string();
+        self.subtitle_started = Some(now);
+        self.subtitle_dur = duration;
+        self.subtitle_hold_until = None;
+    }
+
+    /// Audio finished: keep the last sentence a brief moment.
+    pub fn subtitle_finish(&mut self, tts_id: u64, now: Instant) -> bool {
+        if tts_id == 0 || tts_id != self.subtitle_tts {
+            return false;
+        }
+        self.subtitle_hold_until = Some(now + SUBTITLE_HOLD);
+        true
+    }
+
+    /// Audio failed: no subtitle for speech that never sounded.
+    pub fn subtitle_fail(&mut self, tts_id: u64) -> bool {
+        if tts_id == 0 || tts_id != self.subtitle_tts {
+            return false;
+        }
+        self.subtitle_tts = 0;
+        self.subtitle_source = String::new();
+        self.subtitle_started = None;
+        self.subtitle_hold_until = None;
+        true
+    }
+
+    /// Subtitle sentence at `now` (empty before the audio starts
+    /// and after the brief post-speech hold).
+    pub fn subtitle_at(&self, now: Instant) -> String {
+        let Some(started) = self.subtitle_started else {
+            return String::new();
+        };
+        if self.subtitle_source.trim().is_empty() || now < started {
+            return String::new();
+        }
+        let elapsed = now.duration_since(started);
+        if elapsed <= self.subtitle_dur {
+            return subtitle_chunk_at(&self.subtitle_source, elapsed, self.subtitle_dur);
+        }
+        match self.subtitle_hold_until {
+            Some(until) if now < until => {
+                subtitle_chunk_at(&self.subtitle_source, self.subtitle_dur, self.subtitle_dur)
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Subtitle chunks: one sentence at a time; a very long sentence
+/// is split at commas / word bounds so the strip stays readable.
+/// Chunk timing is proportional to chunk length across the
+/// MEASURED audio duration (honest limit: the neural voice does
+/// not return per-word timestamps here, so sync is per sentence
+/// over the real total, not per word).
+pub fn subtitle_chunks(text: &str) -> Vec<String> {
+    const MAX: usize = 84;
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split_inclusive(['.', '!', '?', '\n']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if part.chars().count() <= MAX {
+            out.push(part.to_string());
+            continue;
+        }
+        // Long sentence: comma pieces, then word packing.
+        let mut cur = String::new();
+        for piece in part.split_inclusive([',', ';']) {
+            for word in piece.split_whitespace() {
+                if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > MAX {
+                    out.push(std::mem::take(&mut cur));
+                }
+                if !cur.is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+            }
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur.trim().to_string());
+        }
+    }
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(text.trim().to_string());
+    }
+    out
+}
+
+/// The subtitle chunk sounding at `elapsed` of `duration`.
+pub fn subtitle_chunk_at(text: &str, elapsed: Duration, duration: Duration) -> String {
+    let chunks = subtitle_chunks(text);
+    if chunks.is_empty() {
+        return String::new();
+    }
+    if duration.is_zero() {
+        return chunks.into_iter().next().unwrap_or_default();
+    }
+    let total: usize = chunks.iter().map(|c| c.chars().count().max(1)).sum();
+    let target = (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0)
+        * total as f64;
+    let mut acc = 0usize;
+    for chunk in &chunks {
+        acc += chunk.chars().count().max(1);
+        if target < acc as f64 {
+            return chunk.clone();
+        }
+    }
+    chunks.into_iter().last().unwrap_or_default()
 }
 /// Deterministic mouth envelope at speech time `t` seconds.
 pub fn mouth_level_at(t: f32) -> f32 {
@@ -2837,6 +3162,128 @@ mod tests {
     }
 
     #[test]
+    fn guru_card_waits_for_real_speech_end() {
+        // 1.0.45 (Adi): soal jangan hilang sebelum selesai
+        // dibacakan; selesai baca baru pindah jawaban; jawaban
+        // jangan hilang sebelum selesai + tahan sebentar.
+        let t0 = Instant::now();
+        let q = "Kenapa langit berwarna biru?";
+        let a = "Karena cahaya matahari dihamburkan udara. Warna biru paling kuat dihamburkan, jadi langit terlihat biru.";
+        let mut hud = HudState::default();
+        hud.board_begin_question(7, q, t0);
+        assert_eq!(hud.board_display_at(t0), q);
+        // Answer known while the question is still being read:
+        // card must NOT flip yet, however long reading takes.
+        assert!(hud.board_set_answer(7, a, t0 + Duration::from_secs(1)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(30)), q,
+            "question card flipped before its audio finished");
+        // Question audio really finishes at +30 s: flip now.
+        assert!(hud.board_question_finished(7, t0 + Duration::from_secs(30)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(30)), a);
+        // Long answer still speaking at +90 s: still up.
+        assert!(hud.board_answer_started(7));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(90)), a,
+            "answer card vanished mid-speech");
+        // Answer audio finishes: brief hold, then default card.
+        assert!(hud.board_answer_finished(7, t0 + Duration::from_secs(95)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(96)), a);
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(95) + BOARD_HOLD), "");
+    }
+
+    #[test]
+    fn guru_card_short_question_keeps_minimum_read_hold() {
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        hud.board_begin_question(3, "Berapa 2 tambah 2?", t0);
+        assert!(hud.board_set_answer(3, "Empat.", t0));
+        // Audio done after 1 s, but the card stays readable 2.5 s
+        // while the answer has not started sounding yet.
+        assert!(hud.board_question_finished(3, t0 + Duration::from_secs(1)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(2)), "Berapa 2 tambah 2?");
+        assert_eq!(hud.board_display_at(t0 + BOARD_MIN_QUESTION), "Empat.");
+        // If the answer audio starts sooner, speech wins the flip.
+        let mut hud2 = HudState::default();
+        hud2.board_begin_question(4, "Berapa 2 tambah 2?", t0);
+        assert!(hud2.board_set_answer(4, "Empat.", t0));
+        assert!(hud2.board_question_finished(4, t0 + Duration::from_secs(1)));
+        assert!(hud2.board_answer_started(4));
+        assert_eq!(hud2.board_display_at(t0 + Duration::from_secs(1)), "Empat.");
+    }
+
+    #[test]
+    fn guru_card_old_generation_cannot_hide_new_card() {
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        hud.board_begin_question(1, "Soal lama?", t0);
+        assert!(hud.board_set_answer(1, "Jawaban lama.", t0));
+        // A newer question takes the card.
+        hud.board_begin_question(2, "Soal baru yang lebih panjang?", t0 + Duration::from_secs(5));
+        // Stale events/timers from generation 1 are no-ops.
+        assert!(!hud.board_question_finished(1, t0 + Duration::from_secs(6)));
+        assert!(!hud.board_answer_started(1));
+        assert!(!hud.board_answer_finished(1, t0 + Duration::from_secs(6)));
+        assert!(!hud.board_answer_failed(1, t0 + Duration::from_secs(6)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(60)),
+            "Soal baru yang lebih panjang?");
+        // Chatter clears under a fresh generation; late answer
+        // events from the question cannot resurrect the card.
+        hud.board_clear(3);
+        assert!(!hud.board_answer_finished(2, t0 + Duration::from_secs(61)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(61)), "");
+    }
+
+    #[test]
+    fn guru_card_tts_failure_keeps_card_readable() {
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        hud.board_begin_question(9, "Kenapa bulan berubah bentuk?", t0);
+        // Question TTS fails for good: question stays while the
+        // answer is prepared, then flips to the answer.
+        assert!(hud.board_question_failed(9, t0 + Duration::from_secs(2)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(20)),
+            "Kenapa bulan berubah bentuk?");
+        assert!(hud.board_set_answer(9, "Karena sudut cahaya matahari berubah.", t0 + Duration::from_secs(20)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(20)),
+            "Karena sudut cahaya matahari berubah.");
+        // Answer TTS fails too: card stays readable, then leaves.
+        assert!(hud.board_answer_failed(9, t0 + Duration::from_secs(21)));
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(24)),
+            "Karena sudut cahaya matahari berubah.");
+        assert_eq!(hud.board_display_at(t0 + Duration::from_secs(21) + BOARD_FAILED_HOLD), "");
+    }
+
+    #[test]
+    fn subtitle_follows_sentence_over_measured_duration() {
+        let text = "Halo Rina, selamat datang. Hari ini kita belajar pecahan. Siapa mau coba contoh pertama?";
+        let chunks = subtitle_chunks(text);
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        let dur = Duration::from_secs(12);
+        assert_eq!(subtitle_chunk_at(text, Duration::ZERO, dur), chunks[0]);
+        assert_eq!(subtitle_chunk_at(text, Duration::from_secs(6), dur), chunks[1]);
+        assert_eq!(subtitle_chunk_at(text, Duration::from_secs(11), dur), chunks[2]);
+        assert_eq!(subtitle_chunk_at(text, dur, dur), chunks[2]);
+        // Hud-level: nothing before audio starts, sentence while
+        // it sounds, last sentence through the brief hold, then off.
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        hud.subtitle_source = text.into();
+        assert_eq!(hud.subtitle_at(t0), "", "subtitle before audio start");
+        hud.subtitle_begin(42, text, t0, dur);
+        assert_eq!(hud.subtitle_at(t0 + Duration::from_secs(1)), chunks[0]);
+        assert_eq!(hud.subtitle_at(t0 + Duration::from_secs(6)), chunks[1]);
+        // A stale finish from another utterance changes nothing.
+        assert!(!hud.subtitle_finish(41, t0 + Duration::from_secs(6)));
+        assert_eq!(hud.subtitle_at(t0 + Duration::from_secs(11)), chunks[2]);
+        assert!(hud.subtitle_finish(42, t0 + dur));
+        assert_eq!(hud.subtitle_at(t0 + dur + Duration::from_millis(300)), chunks[2]);
+        assert_eq!(hud.subtitle_at(t0 + dur + SUBTITLE_HOLD), "");
+        // Long single sentence splits into readable chunks.
+        let long = "Pecahan adalah bagian dari satu benda utuh yang dibagi sama besar, misalnya satu kue dibagi empat potong yang sama, lalu kita ambil satu potongnya saja untuk dimakan bersama teman";
+        let lc = subtitle_chunks(long);
+        assert!(lc.len() >= 2 && lc.iter().all(|c| c.chars().count() <= 84), "{lc:?}");
+    }
+
+    #[test]
     fn speech_stays_fresh_no_same_opener_back_to_back() {
         // Ximena 03:15: everything fresh, no fixed sentence pattern.
         let mut b = Brain::new(Persona::AdiAi, "Adi AI", "", "");
@@ -3482,7 +3929,7 @@ pub fn parse_dom_payload(payload: &str) -> (Vec<Event>, String) {
                 } else {
                     (Priority::Comment, String::new())
                 };
-            events.push(Event { avatar_url: item["avatar"].as_str().unwrap_or("").trim().to_string(), ..Event { user, text, priority, gift_name, avatar_url: String::new(), gift_coins: 0, preread: false } });
+            events.push(Event { avatar_url: item["avatar"].as_str().unwrap_or("").trim().to_string(), ..Event { user, text, priority, gift_name, avatar_url: String::new(), gift_coins: 0, preread: false, board_gen: 0 } });
         }
     }
     let stage = if !url.contains("/live") {
@@ -3568,6 +4015,20 @@ pub const GURU_BRIDGE_JS: &str = r#"
   var st=document.createElement('style');
   st.textContent='#panel{display:none!important}';
   document.documentElement.appendChild(st);
+  // Subtitle strip (1.0.45), added by the bridge only: her file
+  // stays byte-identical. Sits low-centre above the TikTok
+  // comment/input zone, clear of the right-hand action rail and
+  // below her face/desk, so it never covers Pak Guru.
+  var sub=document.createElement('div');
+  sub.id='adi-subtitle';
+  sub.style.cssText='position:fixed;left:5%;right:19%;bottom:18.5%;z-index:6;'+
+    'pointer-events:none;text-align:center;display:none;'+
+    'background:rgba(8,10,18,.66);border:1px solid rgba(255,255,255,.16);'+
+    'border-radius:14px;padding:10px 14px;color:#fff;'+
+    'font:650 clamp(14px,4.4vw,29px)/1.32 system-ui,sans-serif;'+
+    'text-shadow:0 1px 3px rgba(0,0,0,.8);overflow-wrap:anywhere';
+  document.body.appendChild(sub);
+  window.__adiSub='';
   var p=document.getElementById('panel'); if(p)p.hidden=true;
   window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1;
   // Ryzen 3 / Vega performance (1.0.43), visual unchanged: her
@@ -3635,7 +4096,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
       }
     }};
   }catch(e){}
-  window.__adiSet=function(level,board,viewer,reaction,seq){
+  window.__adiSet=function(level,board,viewer,reaction,seq,subtitle){
     window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
     try{
       // Question card only for material questions: board carries
@@ -3663,6 +4124,14 @@ pub const GURU_BRIDGE_JS: &str = r#"
       if(reaction&&seq!==window.__adiSeq){
         window.__adiSeq=seq;
         mulaiAksi(reaction);
+      }
+      if(subtitle!==undefined&&subtitle!==window.__adiSub){
+        window.__adiSub=subtitle;
+        var el=document.getElementById('adi-subtitle');
+        if(el){
+          el.textContent=subtitle;
+          el.style.display=subtitle?'block':'none';
+        }
       }
     }catch(e){}
   };
@@ -3714,27 +4183,22 @@ pub fn guru_board_text(text: &str) -> String {
 pub fn head_live_eval() -> String {
     let hud = hud();
     if hud.persona == "guru" {
-        // Card (1.0.44): full question first (while read/thought),
-        // then the full answer; default card otherwise.
+        // Card (1.0.45): full question while it is really being
+        // read / thought about, flip to the full answer only
+        // after the question audio finished, hold the answer
+        // until its audio finished plus a brief hold. Subtitle
+        // follows the sentence sounding now (measured duration).
         let now = Instant::now();
-        let board_live = hud.board_until.map(|t| t > now).unwrap_or(false);
-        let board = if board_live
-            && !hud.board_question.trim().is_empty()
-            && hud.board_answer_at.map(|t| t > now).unwrap_or(true)
-        {
-            guru_board_text(&hud.board_question)
-        } else if board_live && !hud.board_text.trim().is_empty() {
-            guru_board_text(&hud.board_text)
-        } else {
-            guru_board_text("")
-        };
+        let board = hud.board_display_at(now);
+        let subtitle = hud.subtitle_at(now);
         return format!(
-            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{})",
+            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),
             serde_json::to_string(&board).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.question_user).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.reaction).unwrap_or_else(|_| "\"\"".into()),
             hud.speak_seq,
+            serde_json::to_string(&subtitle).unwrap_or_else(|_| "\"\"".into()),
         );
     }
     let c = head_color(&hud.color);

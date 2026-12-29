@@ -1661,8 +1661,24 @@ impl VstHostProcess {
 
 // ================= TTS =================
 
+/// Real playback lifecycle of one tracked utterance (1.0.45).
+/// `Started` carries the MEASURED duration of the decoded audio
+/// that is about to be fed to the mix in real time, and
+/// `Finished` fires only after the paced feeder has pushed the
+/// last chunk. The Pak Guru question/answer card and subtitle
+/// are bound to these events, never to a guessed timer: a card
+/// cannot flip or vanish while its audio is still playing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TtsEvent {
+    Started { id: u64, duration: std::time::Duration },
+    Finished { id: u64 },
+    Failed { id: u64, error: String },
+}
+
 pub struct TtsQueue {
-    tx: std::sync::mpsc::Sender<(String, String)>,
+    tx: std::sync::mpsc::Sender<(u64, String, String)>,
+    events: std::sync::mpsc::Receiver<TtsEvent>,
+    next_id: std::sync::atomic::AtomicU64,
     pub spoken: Arc<Mutex<u64>>,
     /// Exact last voice result for the UI: never fail silently.
     pub status: Arc<Mutex<String>>,
@@ -1809,8 +1825,10 @@ impl TtsQueue {
     /// current one, so replies do not gap. Voice is locked per
     /// utterance at enqueue time; no local fallback voice exists.
     pub fn start(audio: crate::audio::SharedAudio) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
-        let (play_tx, play_rx) = std::sync::mpsc::channel::<(Vec<u8>, &'static str)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, String, String)>();
+        let (play_tx, play_rx) =
+            std::sync::mpsc::channel::<(u64, Vec<u8>, &'static str)>();
+        let (event_tx, events) = std::sync::mpsc::channel::<TtsEvent>();
         let spoken = Arc::new(Mutex::new(0u64));
         let status = Arc::new(Mutex::new("Suara Adi AI siap (Ardi, terkunci).".to_string()));
         let monitor = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1823,8 +1841,9 @@ impl TtsQueue {
             let status = status.clone();
             let monitor = monitor.clone();
             let volume = volume.clone();
+            let event_tx = event_tx.clone();
             std::thread::spawn(move || {
-                while let Ok((wav, label)) = play_rx.recv() {
+                while let Ok((id, wav, label)) = play_rx.recv() {
                     match crate::audio::parse_wav(&wav) {
                         Ok(mut samples) => {
                             let vol = volume.lock().unwrap().clamp(0.0, 1.5);
@@ -1835,6 +1854,13 @@ impl TtsQueue {
                             // envelope at playback start.
                             crate::audio::begin_tts_playback(&samples);
                             *spoken.lock().unwrap() += 1;
+                            // Measured duration of the exact audio
+                            // being fed (48 kHz stereo samples).
+                            let duration = std::time::Duration::from_secs_f64(
+                                samples.len() as f64 / 2.0
+                                    / crate::audio::SAMPLE_RATE as f64,
+                            );
+                            let _ = event_tx.send(TtsEvent::Started { id, duration });
                             // Speaker monitor runs in parallel and can
                             // never block or chop the digital mix:
                             // the LIVE voice is TTS -> mixer -> RTMP,
@@ -1875,10 +1901,14 @@ impl TtsQueue {
                                     std::thread::sleep(due - elapsed);
                                 }
                             }
+                            // The last chunk has been fed at its
+                            // real-time due point: speech is done.
+                            let _ = event_tx.send(TtsEvent::Finished { id });
                         }
                         Err(e) => {
                             *status.lock().unwrap() =
                                 format!("Suara Adi AI gagal: WAV tidak terbaca ({e}).");
+                            let _ = event_tx.send(TtsEvent::Failed { id, error: e });
                         }
                     }
                 }
@@ -1889,11 +1919,12 @@ impl TtsQueue {
         {
             let status = status.clone();
             let cache = cache.clone();
+            let event_tx = event_tx.clone();
             std::thread::spawn(move || {
                 let mut conn: Option<EdgeVoiceConn> = None;
                 let mut breaker = VoiceBreaker::default();
                 let mut prewarmed_for: Option<String> = None;
-                while let Ok((text, voice_choice)) = rx.recv() {
+                while let Ok((id, text, voice_choice)) = rx.recv() {
                     // Prewarm common phrases once per locked voice, in
                     // the background, sharing the cache.
                     if prewarmed_for.as_deref() != Some(voice_choice.as_str()) {
@@ -1919,7 +1950,7 @@ impl TtsQueue {
                         &text, &voice_choice, &mut conn, &mut breaker, &cache, &status,
                     ) {
                         Ok(wav) => {
-                            let _ = play_tx.send((wav, voice_label(&voice_choice)));
+                            let _ = play_tx.send((id, wav, voice_label(&voice_choice)));
                         }
                         Err(e) => {
                             // No robot fallback: stay silent briefly,
@@ -1930,21 +1961,55 @@ impl TtsQueue {
                                     voice_label(&voice_choice)
                                 );
                             }
+                            // Final failure after retries: the card
+                            // layer keeps the card up (never drops
+                            // it mid-read) and moves on honestly.
+                            let _ = event_tx.send(TtsEvent::Failed { id, error: e });
                         }
                     }
                 }
             });
         }
-        Self { tx, spoken, status, monitor, volume, voice }
-    }
-    pub fn speak(&self, text: &str) {
-        let clean: String = text.chars().take(420).collect();
-        if !clean.trim().is_empty() {
-            // Lock the voice NOW: queued sentences keep this voice
-            // even if the panel choice changes while they wait.
-            let voice = self.voice.lock().unwrap().clone();
-            let _ = self.tx.send((clean, voice));
+        Self {
+            tx,
+            events,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            spoken,
+            status,
+            monitor,
+            volume,
+            voice,
         }
+    }
+    /// Enqueue one utterance and return its tracking id (0 =
+    /// nothing enqueued). Started/Finished/Failed for this id
+    /// arrive via `poll_events`.
+    pub fn speak(&self, text: &str) -> u64 {
+        // 1.0.45: was 420 chars, which silently cut a long answer
+        // mid-sentence while the card showed it in full. Synthesis
+        // already chunks at 180 chars, so a generous bound is safe.
+        let clean: String = text.chars().take(1000).collect();
+        if clean.trim().is_empty() {
+            return 0;
+        }
+        // Lock the voice NOW: queued sentences keep this voice
+        // even if the panel choice changes while they wait.
+        let voice = self.voice.lock().unwrap().clone();
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.tx.send((id, clean, voice)).is_err() {
+            return 0;
+        }
+        id
+    }
+    /// Drain pending playback lifecycle events (non-blocking).
+    pub fn poll_events(&self) -> Vec<TtsEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.events.try_recv() {
+            out.push(ev);
+        }
+        out
     }
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()

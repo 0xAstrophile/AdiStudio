@@ -375,6 +375,13 @@ struct AdiStudio {
     cohost_last_speak: Instant,
     cohost_last_event: Instant,
     cohost_speaking_until: Instant,
+    /// Tracked TTS utterances not yet finished/failed (1.0.45):
+    /// the next comment never starts while speech is pending,
+    /// so a card can never be replaced mid-read.
+    cohost_tts_pending:
+        std::collections::BTreeMap<u64, (cohost::TtsRole, Instant)>,
+    /// Pak Guru card generation counter (stale-event guard).
+    cohost_board_gen: u64,
     cohost_gift_coins: u64,
     /// Last LiveFeed seq already fed to Adi AI (chat/gift/like/share).
     cohost_feed_seq: u64,
@@ -589,6 +596,8 @@ impl AdiStudio {
             cohost_last_speak: Instant::now() - Duration::from_secs(60),
             cohost_last_event: Instant::now(),
             cohost_speaking_until: Instant::now(),
+            cohost_tts_pending: std::collections::BTreeMap::new(),
+            cohost_board_gen: 0,
             cohost_gift_coins: 0,
             cohost_feed_seq: 0,
             cohost_like_burst: 0,
@@ -850,6 +859,130 @@ impl AdiStudio {
                 .unwrap_or(false);
         cohost::set_hud(hud);
     }
+    /// Enqueue tracked speech; its real Started/Finished/Failed
+    /// events (polled in cohost_tick) drive card + subtitle.
+    fn cohost_tts_speak(&mut self, text: &str, role: cohost::TtsRole) -> u64 {
+        if self.tts.is_none() {
+            self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+        }
+        let Some(tts) = &self.tts else { return 0 };
+        *tts.volume.lock().unwrap() = self.profile.cohost_volume;
+        *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
+        let id = tts.speak(text);
+        if id != 0 {
+            self.cohost_tts_pending.insert(id, (role, Instant::now()));
+        }
+        id
+    }
+
+    /// Apply real TTS lifecycle events to the Pak Guru card and
+    /// subtitle (1.0.45). This is the ONLY path that flips the
+    /// question card to the answer or lets it leave: question
+    /// audio finished -> flip; answer audio finished -> brief
+    /// hold -> next comment. Failure keeps the card readable.
+    fn cohost_poll_tts(&mut self) {
+        let mut events = match &self.tts {
+            Some(tts) => tts.poll_events(),
+            None => Vec::new(),
+        };
+        // Watchdog: an utterance with no event for 120 s is
+        // treated as failed so the queue can never wedge forever.
+        let stale: Vec<u64> = self
+            .cohost_tts_pending
+            .iter()
+            .filter(|(_, (_, since))| since.elapsed() > Duration::from_secs(120))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            events.push(extras::TtsEvent::Failed {
+                id,
+                error: "suara tidak ada kabar 120 detik".into(),
+            });
+        }
+        for event in events {
+            let now = Instant::now();
+            match event {
+                extras::TtsEvent::Started { id, duration } => {
+                    let Some((role, _)) = self.cohost_tts_pending.get(&id).cloned()
+                    else {
+                        continue;
+                    };
+                    let mut hud = cohost::hud();
+                    hud.speak_started = Some(now);
+                    hud.speak_dur = duration;
+                    hud.speaking_until = Some(now + duration);
+                    match &role {
+                        cohost::TtsRole::Question { display, .. } => {
+                            hud.subtitle_begin(id, display, now, duration);
+                        }
+                        cohost::TtsRole::Answer { generation, display } => {
+                            hud.board_answer_started(*generation);
+                            hud.subtitle_begin(id, display, now, duration);
+                        }
+                        cohost::TtsRole::Subtitle { display } => {
+                            hud.subtitle_begin(id, display, now, duration);
+                        }
+                        cohost::TtsRole::Plain => {}
+                    }
+                    cohost::set_hud(hud);
+                    if now + duration > self.cohost_speaking_until {
+                        self.cohost_speaking_until = now + duration;
+                    }
+                }
+                extras::TtsEvent::Finished { id } => {
+                    let Some((role, _)) = self.cohost_tts_pending.remove(&id)
+                    else {
+                        continue;
+                    };
+                    let mut hud = cohost::hud();
+                    hud.subtitle_finish(id, now);
+                    match &role {
+                        cohost::TtsRole::Question { generation, .. } => {
+                            hud.board_question_finished(*generation, now);
+                        }
+                        cohost::TtsRole::Answer { generation, .. } => {
+                            hud.board_answer_finished(*generation, now);
+                            self.cohost_speaking_until = now + cohost::BOARD_HOLD;
+                        }
+                        cohost::TtsRole::Subtitle { .. } => {
+                            self.cohost_speaking_until = now + cohost::SUBTITLE_HOLD;
+                        }
+                        cohost::TtsRole::Plain => {
+                            self.cohost_speaking_until = now;
+                        }
+                    }
+                    hud.speaking_until = Some(self.cohost_speaking_until);
+                    cohost::set_hud(hud);
+                }
+                extras::TtsEvent::Failed { id, error: _ } => {
+                    let Some((role, _)) = self.cohost_tts_pending.remove(&id)
+                    else {
+                        continue;
+                    };
+                    let mut hud = cohost::hud();
+                    hud.subtitle_fail(id);
+                    match &role {
+                        cohost::TtsRole::Question { generation, .. } => {
+                            // Card stays up; flip when answer lands.
+                            hud.board_question_failed(*generation, now);
+                        }
+                        cohost::TtsRole::Answer { generation, .. } => {
+                            hud.board_answer_failed(*generation, now);
+                            self.cohost_speaking_until =
+                                now + cohost::BOARD_FAILED_HOLD;
+                        }
+                        cohost::TtsRole::Subtitle { .. }
+                        | cohost::TtsRole::Plain => {
+                            self.cohost_speaking_until = now;
+                        }
+                    }
+                    hud.speaking_until = Some(self.cohost_speaking_until);
+                    cohost::set_hud(hud);
+                }
+            }
+        }
+    }
+
     fn cohost_speak(&mut self, ev: &cohost::Event, reply: String) {
         // Narration-box flow: Adi AI reads the viewer's comment/gift
         // aloud first (box shows it), then speaks the answer (box
@@ -863,7 +996,15 @@ impl AdiStudio {
             }
             _ => String::new(),
         };
-        let spoken = if ev.preread || read_text.is_empty() {
+        let guru = self.profile.cohost_persona == "guru";
+        let guru_question = guru
+            && ev.priority == cohost::Priority::Comment
+            && cohost::classify_comment(&ev.text).is_question();
+        // Pak Guru question (1.0.45): question and answer are two
+        // separate tracked utterances, so the card flip is bound
+        // to the question audio really finishing. Other speech
+        // keeps the single-utterance narration flow.
+        let spoken = if guru_question || ev.preread || read_text.is_empty() {
             reply.clone()
         } else if ev.priority == cohost::Priority::Gift {
             format!("{read_text}. {reply}")
@@ -875,7 +1016,13 @@ impl AdiStudio {
         } else {
             (spoken.len() - reply.len()) as f32 / spoken.len().max(1) as f32
         };
-        let dur = cohost::speak_duration(&spoken);
+        // Estimate only as a fallback gate; real Started/Finished
+        // events and the pending set govern the card (1.0.45).
+        let dur = if guru_question && !ev.preread {
+            cohost::speak_duration(&read_text) + cohost::speak_duration(&reply)
+        } else {
+            cohost::speak_duration(&spoken)
+        };
         let prev = cohost::hud();
         cohost::set_hud(cohost::HudState {
             enabled: true,
@@ -943,52 +1090,88 @@ impl AdiStudio {
                 _ => String::new(),
             },
             speak_seq: prev.speak_seq + 1,
-            // Card (1.0.44): every Pak Guru question shows the
-            // full question first, then flips to the full answer
-            // when the answer starts being spoken. Preread already
-            // showed the question while Gemini thought; keep it up
-            // at least 2.5 s total so it can actually be read.
-            board_text: if self.profile.cohost_persona == "guru"
-                && ev.priority == cohost::Priority::Comment
-                && cohost::classify_comment(&ev.text).is_question()
-            {
-                reply.clone()
-            } else {
-                String::new()
-            },
-            board_question: if self.profile.cohost_persona == "guru"
-                && ev.priority == cohost::Priority::Comment
-                && cohost::classify_comment(&ev.text).is_question()
-            {
-                ev.text.trim().to_string()
-            } else {
-                String::new()
-            },
+            // Card state is owned by the audio-bound transitions
+            // below (1.0.45); carry the previous card through
+            // this HUD rebuild so a preread question never blinks.
+            board_text: prev.board_text.clone(),
+            board_question: prev.board_question.clone(),
             board_question_since: prev.board_question_since,
-            board_answer_at: {
-                let start = Instant::now();
-                let flip = start + dur.mul_f32(read_frac.clamp(0.0, 1.0));
-                let min_show = prev
-                    .board_question_since
-                    .map(|t| t + Duration::from_millis(2500))
-                    .unwrap_or(flip);
-                Some(flip.max(min_show))
-            },
-            board_until: Some(Instant::now() + dur + Duration::from_secs(2)),
+            board_generation: prev.board_generation,
+            board_phase: prev.board_phase,
+            board_question_done: prev.board_question_done,
+            board_flip_at: prev.board_flip_at,
+            board_hold_until: prev.board_hold_until,
+            subtitle_tts: prev.subtitle_tts,
+            subtitle_source: prev.subtitle_source.clone(),
+            subtitle_started: prev.subtitle_started,
+            subtitle_dur: prev.subtitle_dur,
+            subtitle_hold_until: prev.subtitle_hold_until,
             head_status: prev.head_status.clone(),
         });
-        if !self.profile.cohost_muted {
-            if self.tts.is_none() {
-                self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+        let now = Instant::now();
+        if guru_question {
+            let generation = if ev.board_gen != 0 {
+                ev.board_gen
+            } else {
+                self.cohost_board_gen += 1;
+                self.cohost_board_gen
+            };
+            if ev.board_gen == 0 {
+                let mut hud = cohost::hud();
+                hud.board_begin_question(generation, &ev.text, now);
+                cohost::set_hud(hud);
             }
-            if let Some(tts) = &self.tts {
-                *tts.volume.lock().unwrap() = self.profile.cohost_volume;
-                *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
-                tts.speak(&spoken);
+            if self.profile.cohost_muted {
+                // No audio to bind to: estimate flip/hold only.
+                let mut hud = cohost::hud();
+                hud.board_muted_answer(generation, &reply, now);
+                cohost::set_hud(hud);
+            } else {
+                if !ev.preread {
+                    let q = ev.text.trim();
+                    let end = if q.ends_with(['?', '!', '.']) { "" } else { "." };
+                    let phrase = format!(
+                        "Komentar dari {}: {q}{end}",
+                        cohost::safe_name(&ev.user)
+                    );
+                    self.cohost_tts_speak(
+                        &phrase,
+                        cohost::TtsRole::Question {
+                            generation,
+                            display: q.to_string(),
+                        },
+                    );
+                }
+                self.cohost_tts_speak(
+                    &reply,
+                    cohost::TtsRole::Answer {
+                        generation,
+                        display: reply.clone(),
+                    },
+                );
+                let mut hud = cohost::hud();
+                hud.board_set_answer(generation, &reply, now);
+                cohost::set_hud(hud);
+            }
+        } else {
+            // Chatter/greeting/gift/idle: no question card, and a
+            // fresh generation makes late card events no-ops.
+            self.cohost_board_gen += 1;
+            let generation = self.cohost_board_gen;
+            let mut hud = cohost::hud();
+            hud.board_clear(generation);
+            cohost::set_hud(hud);
+            if !self.profile.cohost_muted {
+                let role = if guru {
+                    cohost::TtsRole::Subtitle { display: spoken.clone() }
+                } else {
+                    cohost::TtsRole::Plain
+                };
+                self.cohost_tts_speak(&spoken, role);
             }
         }
         self.cohost_last_speak = Instant::now();
-        self.cohost_speaking_until = Instant::now() + dur;
+        self.cohost_speaking_until = Instant::now() + dur + cohost::BOARD_HOLD;
         self.cohost_status = format!("{}: {reply}", self.cohost_display_name());
     }
     fn cohost_start_reader(&mut self) {
@@ -1088,6 +1271,8 @@ impl AdiStudio {
             self.cohost_reader_rx = None;
             self.cohost_queue.clear();
             self.cohost_pending = None;
+            self.cohost_tts_pending.clear();
+            self.cohost_board_gen += 1;
             cohost::set_hud(cohost::HudState {
                 enabled: false,
                 name: self.cohost_display_name(),
@@ -1100,6 +1285,9 @@ impl AdiStudio {
         }
     }
     fn cohost_tick(&mut self) {
+        // Real speech events first: they flip/hold the Pak Guru
+        // card and free the queue exactly when audio ends.
+        self.cohost_poll_tts();
         if !self.profile.cohost_enabled {
             return;
         }
@@ -1298,7 +1486,11 @@ impl AdiStudio {
             }
         }
         let now = Instant::now();
-        if now < self.cohost_speaking_until || self.cohost_pending.is_some() || self.cohost_gemini_rx.is_some() {
+        if now < self.cohost_speaking_until
+            || !self.cohost_tts_pending.is_empty()
+            || self.cohost_pending.is_some()
+            || self.cohost_gemini_rx.is_some()
+        {
             return;
         }
         // Latency (1.0.32): real comments/gifts never wait out the
@@ -1342,33 +1534,37 @@ impl AdiStudio {
                 && matches!(ev.priority, cohost::Priority::Comment | cohost::Priority::Gift)
             {
                 let phrase = self.cohost_brain().preread_phrase(&ev);
-                if self.tts.is_none() {
-                    self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
-                }
-                if let Some(tts) = &self.tts {
-                    *tts.volume.lock().unwrap() = self.profile.cohost_volume;
-                    *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
-                    tts.speak(&phrase);
-                }
+                let guru_question = self.profile.cohost_persona == "guru"
+                    && ev.priority == cohost::Priority::Comment
+                    && cohost::classify_comment(&ev.text).is_question();
+                let role = if guru_question {
+                    self.cohost_board_gen += 1;
+                    ev.board_gen = self.cohost_board_gen;
+                    cohost::TtsRole::Question {
+                        generation: ev.board_gen,
+                        display: ev.text.trim().to_string(),
+                    }
+                } else if self.profile.cohost_persona == "guru" {
+                    cohost::TtsRole::Subtitle { display: phrase.clone() }
+                } else {
+                    cohost::TtsRole::Plain
+                };
+                self.cohost_tts_speak(&phrase, role);
                 ev.preread = true;
                 self.cohost_last_speak = Instant::now();
+                self.cohost_speaking_until =
+                    Instant::now() + cohost::speak_duration(&phrase);
                 // Card shows the full question from the moment it
                 // is read aloud, through Gemini thinking, until
-                // the answer flips it (1.0.44).
-                if self.profile.cohost_persona == "guru"
-                    && ev.priority == cohost::Priority::Comment
-                    && cohost::classify_comment(&ev.text).is_question()
-                {
+                // the question audio really finishes and the
+                // answer flips it (1.0.45: no expiry timer).
+                if guru_question {
                     let mut hud = cohost::hud();
                     hud.enabled = true;
                     hud.persona = self.profile.cohost_persona.clone();
                     hud.question_user = cohost::safe_name(&ev.user);
                     hud.question_text = ev.text.clone();
-                    hud.board_question = ev.text.trim().to_string();
-                    hud.board_question_since = Some(Instant::now());
-                    hud.board_text = String::new();
-                    hud.board_answer_at = None;
-                    hud.board_until = Some(Instant::now() + Duration::from_secs(45));
+                    hud.board_begin_question(ev.board_gen, &ev.text, Instant::now());
                     hud.speaking_until =
                         Some(Instant::now() + cohost::speak_duration(&phrase));
                     cohost::set_hud(hud);

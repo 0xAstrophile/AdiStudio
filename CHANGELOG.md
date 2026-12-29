@@ -3,6 +3,29 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.45
+- Pak Guru card bound to the real voice: the full question now
+  stays on the card while it is actually being read aloud and
+  while the answer is prepared, and flips to the full answer
+  only after the question audio has really finished. The full
+  answer stays while it is spoken, plus a brief hold, before
+  the card leaves and the next comment starts. Question and
+  answer are separate tracked utterances; the flip/hold are
+  driven by measured playback start/finish events, never by a
+  guessed-duration timer, and a stale event from an older
+  question can never hide a newer card. If voice synthesis
+  fails after retries, the card stays readable instead of
+  vanishing mid-read. Long answers are no longer silently cut
+  at 420 characters.
+- Subtitle strip for Pak Guru: the sentence being spoken is
+  shown low-centre (clear of the teacher and the TikTok action
+  rail), advancing per sentence across the measured duration
+  of the real audio — question text while the question is
+  read, answer text while the answer is spoken. Honest limit:
+  sync is per sentence over the measured total, not per word.
+- The pak-guru-ai.html visual is unchanged, byte-identical;
+  card/subtitle live in the bridge layer around it.
+
 ## 1.0.44
 - LIVE actually appears, fast: a rejected RTMP publish (dead or
   expired room/stream key) is no longer swallowed — the server
