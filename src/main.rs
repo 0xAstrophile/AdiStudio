@@ -390,6 +390,11 @@ struct AdiStudio {
     cohost_like_user: String,
     cohost_like_since: Instant,
     cohost_last_social_thanks: Instant,
+    /// 1.0.49 Method 2: LIVE runs in official TikTok LIVE Studio
+    /// via AdiStudio virtual camera (no stream key). Comments
+    /// from Adi's own room are accepted exactly as while RTMP
+    /// streaming; turning it off stops Pak Guru cleanly.
+    external_live: bool,
 }
 
 
@@ -604,6 +609,7 @@ impl AdiStudio {
             cohost_like_user: String::new(),
             cohost_like_since: Instant::now(),
             cohost_last_social_thanks: Instant::now() - Duration::from_secs(120),
+            external_live: false,
         };
         app.language_id = app.profile.language_id;
         app.ui_scale = app.profile.ui_scale_percent.max(50) as f32 / 100.0;
@@ -1324,7 +1330,7 @@ impl AdiStudio {
             } else {
                 "Template".into()
             };
-            if self.engine.stats.lock().unwrap().streaming {
+            if self.engine.stats.lock().unwrap().streaming || self.external_live {
                 self.cohost_start_reader();
             }
             // The AI opens the show by itself.
@@ -1355,7 +1361,8 @@ impl AdiStudio {
         // Live Feed) are accepted only while WE are streaming.
         // Before our LIVE appears / after Stop, anything arriving
         // is another room's and is discarded, never spoken.
-        let streaming_now = self.engine.stats.lock().unwrap().streaming;
+        let streaming_now =
+            self.engine.stats.lock().unwrap().streaming || self.external_live;
         // DOM comment reader is Adi AI's main chat path (the signed
         // im/fetch feed may be refused): auto-connect/retry while
         // Adi AI is on and signed in, e.g. right after Start Streaming.
@@ -8021,8 +8028,8 @@ impl AdiStudio {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(self.tr2(
-                        "Go LIVE with your signed-in account: 1) title/category below, 2) Create LIVE Room (Server URL + key fill in automatically), 3) Go LIVE. No manual stream key needed.",
-                        "LIVE pakai akun yang sudah login: 1) judul/kategori di bawah, 2) Buat Room LIVE (Server URL + key terisi otomatis), 3) Go LIVE. Stream key manual tidak wajib.",
+                        "Method 1 (automatic, stays): title/category below, Create LIVE Room, Go LIVE. If the platform grants no stream key, Method 2 below goes LIVE through official TikTok LIVE Studio with the AdiStudio virtual camera - no stream key needed.",
+                        "Metode 1 (otomatis, tetap ada): judul/kategori di bawah, Buat Room LIVE, Go LIVE. Kalau platform tidak memberi stream key, Metode 2 di bawah LIVE lewat TikTok LIVE Studio resmi pakai kamera virtual AdiStudio - tanpa stream key.",
                     ))
                     .size(11.5)
                     .color(TEXT),
@@ -8299,7 +8306,111 @@ impl AdiStudio {
                         .size(13.0),
                     );
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(self.tr2(
+                        "Method 2 - no stream key: official TikTok LIVE Studio + virtual camera",
+                        "Metode 2 - tanpa stream key: TikTok LIVE Studio resmi + kamera virtual",
+                    ))
+                    .strong()
+                    .color(TEXT)
+                    .size(12.5),
+                );
+                ui.label(
+                    egui::RichText::new(self.tr2(
+                        "1) Start the virtual camera here. 2) Open official TikTok LIVE Studio, add Camera source 'AdiStudio', fit it full portrait, add Desktop Audio (Pak Guru voice monitor). 3) Go LIVE there. 4) Press the connect button below so Pak Guru reads and answers comments from your own room.",
+                        "1) Nyalakan kamera virtual di sini. 2) Buka TikTok LIVE Studio resmi, tambah sumber Camera 'AdiStudio', pasang penuh portrait, tambah Desktop Audio (suara monitor Pak Guru). 3) Go LIVE di sana. 4) Tekan tombol sambungkan di bawah supaya Pak Guru membaca dan menjawab komentar dari room kamu sendiri.",
+                    ))
+                    .size(11.5)
+                    .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                    let vcam_label = if vcam::is_enabled() {
+                        self.tr2("Virtual camera: ON (tap to stop)", "Kamera virtual: NYALA (tekan untuk matikan)")
+                    } else {
+                        self.tr2("Start virtual camera", "Nyalakan kamera virtual")
+                    };
+                    if ui
+                        .add_sized([w, 32.0], egui::Button::new(vcam_label))
+                        .clicked()
+                    {
+                        if vcam::is_enabled() {
+                            vcam::stop();
+                            self.profile.virtual_camera = false;
+                            self.notice = Some(self.tr2("Virtual camera stopped.", "Kamera virtual dimatikan.").into());
+                        } else {
+                            match vcam::start() {
+                                Ok(msg) => {
+                                    self.profile.virtual_camera = true;
+                                    self.notice = Some(msg);
+                                }
+                                Err(e) => self.notice = Some(e),
+                            }
+                        }
+                    }
+                    let ext_label = if self.external_live {
+                        self.tr2("LIVE in LIVE Studio: connected (tap to end)", "LIVE di LIVE Studio: tersambung (tekan untuk akhiri)")
+                    } else {
+                        self.tr2("I am LIVE in LIVE Studio - connect comments", "Saya sudah LIVE di LIVE Studio - sambungkan komentar")
+                    };
+                    if ui
+                        .add_sized([w, 32.0], egui::Button::new(ext_label))
+                        .clicked()
+                    {
+                        if self.external_live {
+                            self.external_live = false;
+                            self.live.disconnect();
+                            self.cohost_stop_clean();
+                            self.notice = Some(self.tr2(
+                                "Method 2 LIVE ended: Pak Guru stopped, comments disconnected.",
+                                "LIVE Metode 2 diakhiri: Pak Guru berhenti, komentar diputus.",
+                            ).into());
+                        } else {
+                            match self.session.clone() {
+                                Some(sess) if sess.is_logged_in() => {
+                                    self.external_live = true;
+                                    if !self.live.state.lock().unwrap().connected {
+                                        self.live.connect(sess.clone(), sess.username.clone());
+                                    }
+                                    if self.profile.cohost_enabled {
+                                        self.cohost_reader_last_try =
+                                            Instant::now() - Duration::from_secs(60);
+                                        self.cohost_start_reader();
+                                    }
+                                    self.notice = Some(format!(
+                                        "{} @{}",
+                                        self.tr2(
+                                            "Method 2 connected: Pak Guru answers comments from your LIVE room",
+                                            "Metode 2 tersambung: Pak Guru menjawab komentar dari room LIVE kamu",
+                                        ),
+                                        sess.username
+                                    ));
+                                }
+                                _ => {
+                                    self.show_signin = true;
+                                    self.notice = Some(self.tr2(
+                                        "Sign in with your own account first.",
+                                        "Masuk dengan akunmu dulu.",
+                                    ).into());
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(self.tr2(
+                        "Method 3 - manual RTMP (only if the platform gave you a key)",
+                        "Metode 3 - RTMP manual (hanya kalau platform memberi key)",
+                    ))
+                    .strong()
+                    .color(TEXT)
+                    .size(12.5),
+                );
+                ui.add_space(4.0);
                 ui.label(egui::RichText::new(self.tr2("Server URL (auto-filled from your account; manual entry = alternative path)", "Server URL (terisi otomatis dari akunmu; isi manual = jalur alternatif)")).size(11.5).color(DIM));
                 ui.text_edit_singleline(&mut self.profile.rtmp_url);
                 ui.label(

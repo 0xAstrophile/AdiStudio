@@ -3223,6 +3223,27 @@ mod tests {
     }
 
     #[test]
+    fn guru_mouth_and_camera_follow_question_answer_idle() {
+        // 1.0.49 (Adi): mulut harus ngucap; kamera ke siswa saat
+        // pertanyaan, ke guru saat menjawab sampai selesai, lalu
+        // balik ke awal sendiri.
+        assert_eq!(guru_stage_phase("", false), "idle");
+        assert_eq!(guru_stage_phase("Kenapa?", false), "question");
+        assert_eq!(guru_stage_phase("Karena.", true), "answer");
+        assert_eq!(guru_stage_phase("", true), "idle");
+        let page = stage_page_html("guru-siswa");
+        let bridge = &page[GURU_SISWA_HTML.rfind("</body>").unwrap()..];
+        assert!(bridge.contains("__adiPhase==='question'"));
+        assert!(bridge.contains("__adiPhase==='answer'"));
+        assert!(bridge.contains("pose(mSiswa"));
+        assert!(bridge.contains("pose(mulut,senyum,open)"));
+        assert!(bridge.contains("pose(mulut,senyum,0)"));
+        assert!(!bridge.contains("board.length*55"),
+            "camera must not use a guessed question duration");
+        assert!(!bridge.contains("ukuran()"));
+    }
+
+    #[test]
     fn guru_card_waits_for_real_speech_end() {
         // 1.0.45 (Adi): soal jangan hilang sebelum selesai
         // dibacakan; selesai baca baru pindah jawaban; jawaban
@@ -4136,7 +4157,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
   // 1.0.46: no bottom subtitle strip -- redundant with the
   // top question/answer card, which is the only text shown.
   var p=document.getElementById('panel'); if(p)p.hidden=true;
-  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1;
+  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1; window.__adiPhase='idle'; window.__adiSpeaking=false;
   // Ryzen 3 / Vega performance (1.0.43), visual unchanged: her
   // page renders at display vsync (60) while AdiStudio captures
   // the stage at 24 fps, so cap real WebGL renders to 24 fps;
@@ -4188,6 +4209,32 @@ pub const GURU_BRIDGE_JS: &str = r#"
         else if(fps>23&&ratio<1){next=Math.min(1,ratio+0.15);}
         if(next!==ratio){ratio=next; r.setPixelRatio(ratio);}
       }
+      // 1.0.49 mouth + camera are driven from the real speech
+      // state on every rendered frame, after Adi's own animation
+      // loop has run, so the frame that reaches the stream is the
+      // one with the right mouth open: student while the question
+      // is read, teacher while the answer (or any other line) is
+      // spoken, both closed when the voice stops. His page files
+      // stay byte-identical; this only poses their mouth objects.
+      try{
+        var lv=Math.max(0,Math.min(1,window.__adiLevel||0));
+        var open=window.__adiSpeaking?(lv>0.02?Math.min(1,0.35+lv*1.15):0):0;
+        var pose=function(mouth,smile,o){
+          if(!mouth)return;
+          mouth.visible=o>0.05;
+          if(smile)smile.visible=!mouth.visible;
+          mouth.scale.set(1-o*0.12,0.2+o*0.95,1);
+        };
+        var hasStudent=(typeof mSiswa!=='undefined'&&mSiswa);
+        var reaction=(typeof aksi!=='undefined'&&aksi);
+        if(window.__adiPhase==='question'&&hasStudent){
+          pose(mSiswa,(typeof sSiswa!=='undefined'?sSiswa:null),open);
+          if(!reaction)pose(mulut,senyum,0);
+        }else{
+          if(hasStudent)pose(mSiswa,(typeof sSiswa!=='undefined'?sSiswa:null),0);
+          if(!reaction)pose(mulut,senyum,open);
+        }
+      }catch(e){}
       origRender(a,b);
     };
   }catch(e){}
@@ -4203,9 +4250,23 @@ pub const GURU_BRIDGE_JS: &str = r#"
       }
     }};
   }catch(e){}
-  window.__adiSet=function(level,board,viewer,reaction,seq,isAnswer,avatar){
+  window.__adiSet=function(level,board,viewer,reaction,seq,isAnswer,avatar,phase,speaking){
     window.__adiLevel=Math.max(level,(window.__adiLevel||0)*0.72); if(level<0.02)window.__adiLevel=level;
+    window.__adiPhase=phase||'idle'; window.__adiSpeaking=!!speaking;
     try{
+      // 1.0.49 camera follows the card phase for as long as it
+      // lasts (refreshed on every eval, never a guessed duration):
+      // question -> student, answer -> teacher until it finishes,
+      // idle -> back to the opening framing by itself.
+      var until=performance.now()+2500;
+      if(typeof siswaBicara!=='undefined')
+        siswaBicara=window.__adiPhase==='question'?until:0;
+      if(typeof guruSampai!=='undefined')
+        guruSampai=window.__adiPhase==='answer'?until:0;
+      if(typeof tampil!=='undefined')
+        tampil=window.__adiPhase!=='idle';
+      if(typeof kalimat!=='undefined'&&window.__adiPhase!=='answer')
+        kalimat='';
       // Question card only for material questions: board carries
       // the short material answer while it is spoken; every other
       // comment kind leaves her default card untouched.
@@ -4221,13 +4282,6 @@ pub const GURU_BRIDGE_JS: &str = r#"
         // which has none of these.
         var kartu=document.getElementById('kartu');
         if(kartu)kartu.classList.toggle('jawab',!!(material&&isAnswer));
-        try{
-          if(typeof tampil!=='undefined')tampil=!!material;
-          if(typeof siswaBicara!=='undefined')
-            siswaBicara=(material&&!isAnswer)?performance.now()+Math.max(900,Math.min(6000,board.length*55)):0;
-          if(typeof kalimat!=='undefined')
-            kalimat=(material&&isAnswer)?board.toLowerCase():'';
-        }catch(e){}
         if(kq){
           var txt=material?board.replace(/\n/g,' '):'Tulis pertanyaanmu di komentar 👇';
           kq.textContent=txt;
@@ -4304,6 +4358,20 @@ pub fn guru_board_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Camera/mouth phase for the Guru stage (1.0.49): the student
+/// is framed and mouths the question while the question card is
+/// up, the teacher while the answer card is up, and the opening
+/// framing returns by itself once the card leaves.
+pub fn guru_stage_phase(board: &str, is_answer: bool) -> &'static str {
+    if board.trim().is_empty() {
+        "idle"
+    } else if is_answer {
+        "answer"
+    } else {
+        "question"
+    }
+}
+
 /// JS expression the browser thread evaluates ~10x/s to drive her
 /// stage from AdiStudio state. Adi AI head: TTS level, panel
 /// colour, gift burst. Guru scene: TTS level, chalkboard text
@@ -4319,16 +4387,22 @@ pub fn head_live_eval() -> String {
         // follows the sentence sounding now (measured duration).
         let now = Instant::now();
         let board = hud.board_display_at(now);
+        let is_answer = hud.board_is_answer_at(now);
+        // 1.0.49: camera/mouth phase follows the card for its
+        // whole life, not a guessed timer.
+        let phase = guru_stage_phase(&board, is_answer);
         return format!(
-            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{},{},{})",
+            "window.__adiSet&&window.__adiSet({:.3},{},{},{},{},{},{},{},{})",
             hud.level().clamp(0.0, 1.0),
             serde_json::to_string(&board).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.question_user).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&hud.reaction).unwrap_or_else(|_| "\"\"".into()),
             hud.speak_seq,
-            hud.board_is_answer_at(now),
+            is_answer,
             serde_json::to_string(&hud.question_avatar)
                 .unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(phase).unwrap_or_else(|_| "\"idle\"".into()),
+            hud.speaking(),
         );
     }
     let c = head_color(&hud.color);

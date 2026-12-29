@@ -3,6 +3,29 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.49
+- Another way to go LIVE when the platform grants no stream
+  key, with the current automatic method kept as Method 1:
+  category names are normalized (Edukasi -> Education), the
+  push URL is read from every known room/create response
+  nesting plus room/info for the created room, and one clean
+  retry without category/topic runs when no room was created.
+  New Method 2 in Manage Broadcast needs no stream key at all:
+  start the AdiStudio virtual camera, add it as a camera source
+  in official TikTok LIVE Studio with Desktop Audio, go LIVE
+  there, then connect comments in AdiStudio so Pak Guru reads
+  and answers from the own room; ending Method 2 stops Pak
+  Guru cleanly. Manual RTMP remains as Method 3. Platform
+  eligibility is never bypassed.
+- Pak Guru mouth and camera follow the real speech state:
+  the student is framed and mouths the question while the
+  question card is up, the teacher is framed and mouths the
+  answer until it finishes, then the opening framing returns
+  by itself. Mouths are posed from the actual voice level on
+  every rendered frame (both closed when the voice stops),
+  replacing the guessed question-duration timer. Both supplied
+  Pak Guru pages stay byte-identical.
+
 ## 1.0.48
 - Pak Guru stage auto-recovery: the stage browser (Edge) could
   exit with code 0 during startup -- handing the launch to an

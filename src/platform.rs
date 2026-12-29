@@ -2912,14 +2912,99 @@ pub struct BroadcastInfo {
     pub message: String,
 }
 
-/// Create a LIVE room for own account; returns push URL/key the
-/// platform grants. Eligibility is the platform's decision.
-pub fn create_broadcast(
+/// Category names the platform accepts on room/create. Adi typed
+/// "Edukasi" (1.0.48 screenshot): free-text Indonesian category /
+/// topic can make the platform answer without a push URL, so map
+/// the known names and drop unknown free text on the retry below.
+pub fn normalize_broadcast_category(category: &str) -> String {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "game" | "gaming" | "permainan" => "Game".into(),
+        "music" | "musik" => "Music".into(),
+        "chat" | "ngobrol" | "obrolan" => "Chat".into(),
+        "education" | "edukasi" | "pendidikan" | "belajar" => "Education".into(),
+        "" => String::new(),
+        other => {
+            // Keep a title-cased known-looking value, never guess IDs.
+            let mut c = other.chars();
+            match c.next() {
+                Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Find an RTMP push URL anywhere in a platform JSON payload
+/// (room/create and room/info nest it differently per region /
+/// account: stream_url.rtmp_push_url, rtmps_push_url, push_url).
+pub fn find_push_url(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for key in ["rtmp_push_url", "rtmps_push_url", "push_url"] {
+                if let Some(u) = map.get(key).and_then(|v| v.as_str()) {
+                    let u = u.trim();
+                    if u.starts_with("rtmp://") || u.starts_with("rtmps://") {
+                        return Some(u.to_owned());
+                    }
+                }
+            }
+            // Prefer the main portrait stream_url over any nested
+            // secondary canvas.
+            if let Some(u) = map.get("stream_url").and_then(find_push_url) {
+                return Some(u);
+            }
+            map.values().find_map(find_push_url)
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(find_push_url),
+        _ => None,
+    }
+}
+
+fn broadcast_room_id(json: &serde_json::Value) -> String {
+    let data = &json["data"];
+    for v in [
+        &data["id_str"],
+        &data["id"],
+        &data["room_id_str"],
+        &data["room_id"],
+        &data["room"]["id_str"],
+        &data["room"]["id"],
+    ] {
+        if let Some(s) = v.as_str() {
+            if !s.trim().is_empty() && s.trim() != "0" {
+                return s.trim().to_owned();
+            }
+        }
+        if let Some(n) = v.as_u64() {
+            if n > 0 {
+                return n.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn split_push_url(push: &str) -> (String, String) {
+    match push.rfind('/') {
+        Some(i) if i + 1 < push.len() => {
+            (push[..i].to_owned(), push[i + 1..].to_owned())
+        }
+        _ => (push.to_owned(), String::new()),
+    }
+}
+
+struct CreateAttempt {
+    info: Option<BroadcastInfo>,
+    room_id: String,
+    detail: String,
+}
+
+fn create_broadcast_attempt(
     session: &Session,
     title: &str,
     category: &str,
     topic: &str,
-) -> Result<BroadcastInfo, String> {
+) -> Result<CreateAttempt, String> {
     let body = format!(
         "title={}&live_room_mode=0&hashtag_id=&game_tag_id=&anchor_replay=0&category={}&topic={}",
         url_encode(title),
@@ -2938,36 +3023,95 @@ pub fn create_broadcast(
         &headers,
         Some(body.as_bytes()),
     )?;
+    let status = resp.status;
     let json = resp.json()?;
-    let data = &json["data"];
-    let room_id = data["id_str"]
-        .as_str()
-        .or_else(|| data["id"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let push = data["stream_url"]["rtmp_push_url"]
-        .as_str()
-        .or_else(|| data["rtmp_push_url"].as_str())
-        .unwrap_or("")
-        .to_owned();
+    let room_id = broadcast_room_id(&json);
+    let mut push = find_push_url(&json).unwrap_or_default();
+    // Room created but push URL omitted from this response shape:
+    // ask room/info for the same room before giving up (1.0.49).
+    if push.is_empty() && !room_id.is_empty() {
+        if let Ok(info_push) = room_info_push_url(session, &room_id) {
+            push = info_push;
+        }
+    }
     if push.is_empty() {
+        let code = json["status_code"].as_i64().unwrap_or(-1);
+        let msg = json["message"]
+            .as_str()
+            .or_else(|| json["data"]["message"].as_str())
+            .unwrap_or("no push url");
+        return Ok(CreateAttempt {
+            info: None,
+            room_id,
+            detail: format!("HTTP {status}, status_code {code}: {msg}"),
+        });
+    }
+    let (rtmp_url, stream_key) = split_push_url(&push);
+    Ok(CreateAttempt {
+        info: Some(BroadcastInfo {
+            room_id: room_id.clone(),
+            rtmp_url,
+            stream_key,
+            message: "LIVE room created by platform".into(),
+        }),
+        room_id,
+        detail: String::new(),
+    })
+}
+
+fn room_info_push_url(session: &Session, room_id: &str) -> Result<String, String> {
+    let path = format!(
+        "/webcast/room/info/?aid=1988&app_name=tiktok_web&device_platform=web_pc&language=en&room_id={}",
+        url_encode(room_id)
+    );
+    let resp = https_request(
+        "GET",
+        "webcast.tiktok.com",
+        &path,
+        &auth_headers(session),
+        None,
+    )?;
+    let json = resp.json()?;
+    find_push_url(&json).ok_or_else(|| "room/info returned no push url".into())
+}
+
+/// Create a LIVE room for own account; returns push URL/key the
+/// platform grants. Eligibility is the platform's decision.
+/// Method 1 (automatic) stays exactly this; 1.0.49 only makes it
+/// harder to fail spuriously: category names are normalized, the
+/// push URL is read from every known response nesting (plus
+/// room/info), and one clean retry without category/topic runs
+/// when the first attempt created no room at all. When the
+/// platform still grants nothing, Manage Broadcast Method 2
+/// (virtual camera into official LIVE Studio) and Method 3
+/// (manual RTMP) remain available; nothing is bypassed.
+pub fn create_broadcast(
+    session: &Session,
+    title: &str,
+    category: &str,
+    topic: &str,
+) -> Result<BroadcastInfo, String> {
+    let category = normalize_broadcast_category(category);
+    let first = create_broadcast_attempt(session, title, &category, topic.trim())?;
+    if let Some(info) = first.info {
+        return Ok(info);
+    }
+    // Clean retry only when no room exists yet: retrying after a
+    // room was created would collide with that living room.
+    if first.room_id.is_empty() && (!category.is_empty() || !topic.trim().is_empty()) {
+        let retry = create_broadcast_attempt(session, title, "", "")?;
+        if let Some(info) = retry.info {
+            return Ok(info);
+        }
         return Err(format!(
-            "Platform did not grant a stream key (HTTP {}): {}. Your account may not be eligible for LIVE yet; AdiStudio cannot bypass that.",
-            resp.status,
-            json["message"].as_str().unwrap_or("no push url")
+            "Platform did not grant a stream key ({}; clean retry: {}). Use Method 2 in Manage Broadcast (virtual camera into official TikTok LIVE Studio, no stream key) or Method 3 (manual RTMP). AdiStudio cannot bypass platform eligibility.",
+            first.detail, retry.detail
         ));
     }
-    // split push url into server + key (last path segment)
-    let (rtmp_url, stream_key) = match push.rfind('/') {
-        Some(i) => (push[..i].to_owned(), push[i + 1..].to_owned()),
-        None => (push.clone(), String::new()),
-    };
-    Ok(BroadcastInfo {
-        room_id,
-        rtmp_url,
-        stream_key,
-        message: "LIVE room created by platform".into(),
-    })
+    Err(format!(
+        "Platform did not grant a stream key ({}). Use Method 2 in Manage Broadcast (virtual camera into official TikTok LIVE Studio, no stream key) or Method 3 (manual RTMP). AdiStudio cannot bypass platform eligibility.",
+        first.detail
+    ))
 }
 
 pub fn update_broadcast(
@@ -4357,6 +4501,25 @@ mod platform_gap_tests {
             &serde_json::json!({"status_code": 5, "message": "no"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn broadcast_push_url_variants_and_category() {
+        // 1.0.49: no-push-url must not be a dead end from response
+        // nesting or an Indonesian category name.
+        assert_eq!(normalize_broadcast_category("Edukasi"), "Education");
+        assert_eq!(normalize_broadcast_category("musik"), "Music");
+        assert_eq!(normalize_broadcast_category(""), "");
+        let a = serde_json::json!({"data":{"id_str":"42","stream_url":{"rtmp_push_url":"rtmp://push.example/stage/key1"}}});
+        assert_eq!(find_push_url(&a).unwrap(), "rtmp://push.example/stage/key1");
+        assert_eq!(broadcast_room_id(&a), "42");
+        let b = serde_json::json!({"data":{"room":{"id":77},"stream_url":{"rtmps_push_url":"rtmps://push.example/stage/key2"}}});
+        assert_eq!(find_push_url(&b).unwrap(), "rtmps://push.example/stage/key2");
+        assert_eq!(broadcast_room_id(&b), "77");
+        let none = serde_json::json!({"status_code":1,"message":"no push url","data":{}});
+        assert!(find_push_url(&none).is_none());
+        assert_eq!(split_push_url("rtmp://h/stage/k"),
+            ("rtmp://h/stage".into(), "k".into()));
     }
 
     #[test]
