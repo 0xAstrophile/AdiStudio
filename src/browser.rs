@@ -198,6 +198,55 @@ fn is_startup_failure(err: &str) -> bool {
         || err.contains("no page target")
 }
 
+/// 1.0.52 stage frame interval (pure, tested). Speaking/gift
+/// keeps the full cap at governor level 0 so the mouth chews in
+/// sync; idle drops to ~8 fps. When the engine governor sheds
+/// non-LIVE work first (level >= 1), the stage eases before any
+/// LIVE frame is dropped: speaking 24 fps at level 1, 20 fps at
+/// level >= 2 (still smooth mouth motion), idle 5/4/3 fps.
+/// Non-adaptive sources (plain Browser Source) always use base.
+pub(crate) fn stage_interval(
+    base: Duration,
+    adaptive: bool,
+    speaking_or_gift: bool,
+    perf_level: u8,
+) -> Duration {
+    if !adaptive || base == Duration::ZERO {
+        return base;
+    }
+    if speaking_or_gift {
+        match perf_level {
+            0 => base,
+            1 => base.max(Duration::from_millis(42)),
+            _ => base.max(Duration::from_millis(50)),
+        }
+    } else {
+        match perf_level {
+            0 => Duration::from_millis(125),
+            1 => Duration::from_millis(200),
+            2 => Duration::from_millis(250),
+            _ => Duration::from_millis(333),
+        }
+    }
+}
+
+/// Live-eval (mouth level) cadence matching stage_interval:
+/// evaluating faster than frames are acked only burns CPU in
+/// both processes.
+pub(crate) fn live_eval_interval(speaking_or_gift: bool, perf_level: u8) -> Duration {
+    if speaking_or_gift {
+        match perf_level {
+            0 => Duration::from_millis(33),
+            1 => Duration::from_millis(42),
+            _ => Duration::from_millis(50),
+        }
+    } else if perf_level >= 1 {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(150)
+    }
+}
+
 fn url_ok(url: &str) -> bool {
     url.starts_with("http://")
         || url.starts_with("https://")
@@ -597,6 +646,67 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
+/// Decode one screencast frame (base64 JPEG/PNG) into the
+/// provider state. Scratch buffer reused across frames.
+fn publish_screencast(
+    state: &SharedProvider,
+    data: &str,
+    scratch: &mut Vec<u8>,
+    frames: &mut u32,
+    fps_since: &mut Instant,
+) -> bool {
+    if base64_decode_into(data, scratch).is_none() {
+        return false;
+    }
+    let Ok(img) = image::load_from_memory(scratch) else {
+        return false;
+    };
+    let rgba = img.into_rgba8(); // 1.0.39: no extra copy
+    let (w, h) = (rgba.width(), rgba.height());
+    *frames += 1;
+    let mut st = state.lock().unwrap();
+    st.width = w;
+    st.height = h;
+    st.frame = Some(Arc::new(Frame {
+        width: w,
+        height: h,
+        rgba: rgba.into_raw(),
+    }));
+    st.error = None;
+    st.status = None;
+    st.frames_received += 1;
+    st.last_frame = Some(Instant::now());
+    if fps_since.elapsed() >= Duration::from_secs(1) {
+        st.fps = *frames as f32 / fps_since.elapsed().as_secs_f32();
+        *frames = 0;
+        *fps_since = Instant::now();
+    }
+    true
+}
+
+/// Ack a screencast frame, paced on an absolute grid when
+/// capped (sleep overshoot absorbed by the next ack instead of
+/// drifting the stage below its cap / jittering the mouth).
+fn ack_screencast(
+    cdp: &mut Cdp,
+    session_id: serde_json::Value,
+    pacer: &mut crate::engine::FramePacer,
+    epoch: Instant,
+    interval: Duration,
+) -> Result<(), String> {
+    if interval > Duration::ZERO {
+        let wait = pacer.pace_from_last(Instant::now().duration_since(epoch), interval);
+        if wait > Duration::ZERO {
+            crate::engine::wait_until(Instant::now() + wait, Duration::ZERO);
+        }
+    }
+    cdp.send(
+        "Page.screencastFrameAck",
+        serde_json::json!({ "sessionId": session_id }),
+    )?;
+    Ok(())
+}
+
 fn session_inner(
     state: &SharedProvider,
     stop: &Arc<AtomicBool>,
@@ -741,18 +851,19 @@ fn session_inner(
         }
     }
 
-    // 1.0.37 adaptive stage pacing: while Adi AI speaks (or a gift
-    // effect runs) the mouth frames are prioritised at full cap;
-    // idle LISTENING drops to 12 fps so the headless browser +
-    // JPEG decode stop eating the low-spec laptop. Output fps and
-    // the stage look are unchanged.
+    // Adaptive stage pacing (1.0.37, governor-aware 1.0.52):
+    // speaking/gift at full cap so the mouth chews in sync, idle
+    // LISTENING ~8 fps; under CPU saturation the stage eases
+    // before any LIVE frame is shed (see stage_interval).
     let stage_adaptive = cfg.live_eval.is_some();
     let frame_interval = if cfg.fps_cap > 0 {
         Duration::from_secs_f64(1.0 / cfg.fps_cap as f64)
     } else {
         Duration::ZERO
     };
-    let mut last_ack = Instant::now() - frame_interval;
+    let mut ack_pacer = crate::engine::FramePacer::default();
+    let session_epoch = Instant::now();
+    let mut decode_scratch: Vec<u8> = Vec::new();
     let mut frames: u32 = 0;
     let mut fps_since = Instant::now();
     let mut got_frame = false;
@@ -796,11 +907,18 @@ fn session_inner(
             }
         }
 
-        if let Some(eval) = cfg.live_eval {
-            // Mouth level first: 33 ms while speaking, 100 ms idle.
+        // One hud snapshot per iteration (it clones ~20 strings),
+        // shared by the eval cadence and the ack interval below.
+        let stage_active = if stage_adaptive {
             let hud_now = crate::cohost::hud();
-            let eval_ms = if hud_now.speaking() || hud_now.gift_active() { 33 } else { 150 };
-            if last_live_eval.elapsed() >= Duration::from_millis(eval_ms) {
+            hud_now.speaking() || hud_now.gift_active()
+        } else {
+            false
+        };
+        if let Some(eval) = cfg.live_eval {
+            let eval_interval =
+                live_eval_interval(stage_active, crate::engine::perf_level());
+            if last_live_eval.elapsed() >= eval_interval {
                 last_live_eval = Instant::now();
                 let _ = cdp.send(
                     "Runtime.evaluate",
@@ -808,10 +926,61 @@ fn session_inner(
                 );
             }
         }
-        let mut msg = match cdp.next_message(Duration::from_millis(50)) {
+        let event = match cdp.next_event(Duration::from_millis(50)) {
             Ok(Some(m)) => m,
             Ok(None) => continue, // timeout tick: re-check stop/control
             Err(e) => return Err(e),
+        };
+        // Fast path: screencast frame sliced straight out of the
+        // raw message -- no serde Value copy of the base64 frame.
+        let mut msg = match event {
+            CdpEvent::Raw(text) => {
+                if let Some((session_id, data)) = extract_screencast(&text) {
+                    let session_id = serde_json::json!(session_id);
+                    // Uncapped: ack first so the browser paints the
+                    // next frame while we decode this one. Capped:
+                    // ack after decode + pacing, which is the cap.
+                    if frame_interval == Duration::ZERO {
+                        ack_screencast(
+                            &mut cdp,
+                            session_id.clone(),
+                            &mut ack_pacer,
+                            session_epoch,
+                            Duration::ZERO,
+                        )?;
+                    }
+                    if publish_screencast(
+                        state,
+                        data,
+                        &mut decode_scratch,
+                        &mut frames,
+                        &mut fps_since,
+                    ) {
+                        got_frame = true;
+                    }
+                    if frame_interval > Duration::ZERO {
+                        let interval = stage_interval(
+                            frame_interval,
+                            stage_adaptive,
+                            stage_active,
+                            crate::engine::perf_level(),
+                        );
+                        ack_screencast(
+                            &mut cdp,
+                            session_id,
+                            &mut ack_pacer,
+                            session_epoch,
+                            interval,
+                        )?;
+                    }
+                    continue;
+                }
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => v,
+                    Err(e) => return Err(format!("bad CDP message: {e}")),
+                }
+            }
+            CdpEvent::Queued(v) => v,
         };
         // 1.0.41: take params out by remove, never cloned -- a
         // screencastFrame params object carries the whole base64
@@ -826,68 +995,47 @@ fn session_inner(
         }
         match method {
             "Page.screencastFrame" => {
+                // Queued-event path (frame seen during a CDP call);
+                // fresh frames take the raw fast path above.
                 let session_id = params
                     .as_object_mut()
                     .and_then(|o| o.remove("sessionId"))
                     .unwrap_or_default();
-                // Uncapped: ack first so the browser paints the next
-                // frame while we decode this one (throughput =
-                // max(paint, decode), not the sum). Capped: ack after
-                // decode + throttle below, which is the cap mechanism.
                 if frame_interval == Duration::ZERO {
-                    cdp.send(
-                        "Page.screencastFrameAck",
-                        serde_json::json!({ "sessionId": session_id }),
+                    ack_screencast(
+                        &mut cdp,
+                        session_id.clone(),
+                        &mut ack_pacer,
+                        session_epoch,
+                        Duration::ZERO,
                     )?;
                 }
                 if let Some(serde_json::Value::String(data)) =
                     params.as_object_mut().and_then(|o| o.remove("data"))
                 {
-                    if let Some(bytes) = base64_decode(&data) {
-                        if let Ok(img) = image::load_from_memory(&bytes) {
-                            let rgba = img.into_rgba8(); // 1.0.39: no extra copy
-                            let (w, h) = (rgba.width(), rgba.height());
-                            frames += 1;
-                            got_frame = true;
-                            let mut st = state.lock().unwrap();
-                            st.width = w;
-                            st.height = h;
-                            st.frame = Some(Arc::new(Frame {
-                                width: w,
-                                height: h,
-                                rgba: rgba.into_raw(),
-                            }));
-                            st.error = None;
-                            st.status = None;
-                            st.frames_received += 1;
-                            st.last_frame = Some(Instant::now());
-                            if fps_since.elapsed() >= Duration::from_secs(1) {
-                                st.fps = frames as f32 / fps_since.elapsed().as_secs_f32();
-                                frames = 0;
-                                fps_since = Instant::now();
-                            }
-                        }
+                    if publish_screencast(
+                        state,
+                        &data,
+                        &mut decode_scratch,
+                        &mut frames,
+                        &mut fps_since,
+                    ) {
+                        got_frame = true;
                     }
                 }
                 if frame_interval > Duration::ZERO {
-                    let interval = if stage_adaptive {
-                        let hud_now = crate::cohost::hud();
-                        if hud_now.speaking() || hud_now.gift_active() {
-                            frame_interval
-                        } else {
-                            Duration::from_millis(125) // ~8 fps idle (1.0.38)
-                        }
-                    } else {
-                        frame_interval
-                    };
-                    let wait = interval.saturating_sub(last_ack.elapsed());
-                    if wait > Duration::ZERO {
-                        std::thread::sleep(wait);
-                    }
-                    last_ack = Instant::now();
-                    cdp.send(
-                        "Page.screencastFrameAck",
-                        serde_json::json!({ "sessionId": session_id }),
+                    let interval = stage_interval(
+                        frame_interval,
+                        stage_adaptive,
+                        stage_active,
+                        crate::engine::perf_level(),
+                    );
+                    ack_screencast(
+                        &mut cdp,
+                        session_id,
+                        &mut ack_pacer,
+                        session_epoch,
+                        interval,
                     )?;
                 }
             }
@@ -921,7 +1069,8 @@ fn session_inner(
                             if std::env::var_os("ADISTUDIO_BROWSER_DEBUG").is_some() {
                                 eprintln!("[browser-audio] {payload}");
                             }
-                        } else if let Some(bytes) = base64_decode(&payload) {
+                        } else if base64_decode_into(&payload, &mut decode_scratch).is_some() {
+                            let bytes = &decode_scratch;
                             if bytes.len() >= 8 && bytes.len() % 4 == 0 {
                                 let samples: Vec<f32> = bytes
                                     .chunks_exact(4)
@@ -1249,13 +1398,21 @@ impl Ws {
                         if fin {
                             let data = std::mem::take(&mut self.frag);
                             self.frag_opcode = 0;
-                            return Ok(Some(String::from_utf8_lossy(&data).into_owned()));
+                            // Zero-copy when valid UTF-8 (CDP JSON
+                            // always is); lossy only as fallback.
+                            return Ok(Some(
+                                String::from_utf8(data)
+                                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                            ));
                         }
                         continue;
                     }
                     0x1 | 0x2 => {
                         if fin {
-                            return Ok(Some(String::from_utf8_lossy(&payload).into_owned()));
+                            return Ok(Some(
+                                String::from_utf8(payload)
+                                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                            ));
                         }
                         self.frag = payload;
                         self.frag_opcode = opcode;
@@ -1288,6 +1445,11 @@ pub(crate) struct Cdp {
     ws: Ws,
     next_id: u64,
     queued_events: Vec<serde_json::Value>,
+}
+
+enum CdpEvent {
+    Raw(String),
+    Queued(serde_json::Value),
 }
 
 impl Cdp {
@@ -1350,15 +1512,27 @@ impl Cdp {
 
     /// Next event (queued first); Ok(None) on timeout tick.
     fn next_message(&mut self, timeout: Duration) -> Result<Option<serde_json::Value>, String> {
-        if !self.queued_events.is_empty() {
-            return Ok(Some(self.queued_events.remove(0)));
-        }
-        match self.ws.next_text(timeout)? {
-            Some(text) => {
+        match self.next_event(timeout)? {
+            Some(CdpEvent::Queued(v)) => Ok(Some(v)),
+            Some(CdpEvent::Raw(text)) => {
                 let v: serde_json::Value =
                     serde_json::from_str(&text).map_err(|e| format!("bad CDP message: {e}"))?;
                 Ok(Some(v))
             }
+            None => Ok(None),
+        }
+    }
+
+    /// Next event without JSON-parsing it: queued events (seen
+    /// during a call) are already Values; fresh messages stay
+    /// raw text so the screencast fast path can slice the
+    /// base64 frame out without copying it (extract_screencast).
+    fn next_event(&mut self, timeout: Duration) -> Result<Option<CdpEvent>, String> {
+        if !self.queued_events.is_empty() {
+            return Ok(Some(CdpEvent::Queued(self.queued_events.remove(0))));
+        }
+        match self.ws.next_text(timeout)? {
+            Some(text) => Ok(Some(CdpEvent::Raw(text))),
             None => Ok(None),
         }
     }
@@ -1395,20 +1569,38 @@ pub(crate) fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+const B64_TABLE: [u8; 256] = {
     let mut table = [255u8; 256];
-    for (i, c) in B64.iter().enumerate() {
-        table[*c as usize] = i as u8;
+    let mut i = 0;
+    while i < 64 {
+        table[B64[i] as usize] = i as u8;
+        i += 1;
     }
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    table
+};
+
+#[allow(dead_code)] // tests + fallback; hot path uses base64_decode_into
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    base64_decode_into(text, &mut out)?;
+    Some(out)
+}
+
+/// Decode into a reused scratch buffer (screencast hot path:
+/// no fresh allocation per frame). Returns None on invalid
+/// input, leaving `out` cleared.
+pub(crate) fn base64_decode_into(text: &str, out: &mut Vec<u8>) -> Option<()> {
+    out.clear();
+    out.reserve(text.len() / 4 * 3);
     let mut acc: u32 = 0;
     let mut nbits = 0;
     for &c in text.as_bytes() {
         if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
             continue;
         }
-        let v = table[c as usize];
+        let v = B64_TABLE[c as usize];
         if v == 255 {
+            out.clear();
             return None;
         }
         acc = (acc << 6) | v as u32;
@@ -1418,7 +1610,40 @@ pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
             out.push((acc >> nbits) as u8);
         }
     }
-    Some(out)
+    Some(())
+}
+
+/// 1.0.52 fast path: pull (sessionId, data) out of a raw
+/// Page.screencastFrame CDP message without parsing it into a
+/// serde_json::Value -- that parse copied the whole base64 frame
+/// into a new String every tick (on top of the WS payload and
+/// text copies). Base64 contains no quotes/escapes, so the data
+/// value is a plain slice of the message. Returns None for any
+/// other message or unexpected shape; caller falls back to the
+/// full JSON parse. Pure, unit-tested.
+pub(crate) fn extract_screencast(text: &str) -> Option<(u64, &str)> {
+    if !text.contains("\"Page.screencastFrame\"") {
+        return None;
+    }
+    let data_key = "\"data\":\"";
+    let data_start = text.find(data_key)? + data_key.len();
+    let data_end = text[data_start..].find('"')? + data_start;
+    let data = &text[data_start..data_end];
+    let sid_key = "\"sessionId\":";
+    let sid_start = text.find(sid_key)? + sid_key.len();
+    let mut session_id: u64 = 0;
+    let mut any_digit = false;
+    for &b in text[sid_start..].as_bytes() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        any_digit = true;
+        session_id = session_id.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    if !any_digit {
+        return None;
+    }
+    Some((session_id, data))
 }
 
 #[cfg(test)]
@@ -1443,6 +1668,54 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
         assert!(base64_decode("!!!").is_none());
+    }
+
+    #[test]
+    fn stage_interval_speaking_idle_and_governor() {
+        let base = Duration::from_micros(33_333); // 30 fps cap
+        // Speaking: full cap normally, eased before LIVE shed.
+        assert_eq!(stage_interval(base, true, true, 0), base);
+        assert_eq!(stage_interval(base, true, true, 1), Duration::from_millis(42));
+        assert_eq!(stage_interval(base, true, true, 2), Duration::from_millis(50));
+        assert_eq!(stage_interval(base, true, true, 3), Duration::from_millis(50));
+        // Idle: ~8 fps, easing further under saturation.
+        assert_eq!(stage_interval(base, true, false, 0), Duration::from_millis(125));
+        assert_eq!(stage_interval(base, true, false, 1), Duration::from_millis(200));
+        assert_eq!(stage_interval(base, true, false, 3), Duration::from_millis(333));
+        // Plain Browser Source / uncapped: untouched.
+        assert_eq!(stage_interval(base, false, false, 3), base);
+        assert_eq!(stage_interval(Duration::ZERO, true, true, 3), Duration::ZERO);
+        // Eval cadence follows the stage.
+        assert_eq!(live_eval_interval(true, 0), Duration::from_millis(33));
+        assert_eq!(live_eval_interval(true, 2), Duration::from_millis(50));
+        assert_eq!(live_eval_interval(false, 0), Duration::from_millis(150));
+        assert_eq!(live_eval_interval(false, 1), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn extract_screencast_slices_without_json_parse() {
+        let msg = r#"{"method":"Page.screencastFrame","params":{"data":"/9j/4AAQSkZJRg==","metadata":{"timestamp":1.5},"sessionId":42}}"#;
+        assert_eq!(extract_screencast(msg), Some((42, "/9j/4AAQSkZJRg==")));
+        // Field order swapped still works.
+        let msg2 = r#"{"params":{"sessionId":7,"data":"aGVsbG8="},"method":"Page.screencastFrame"}"#;
+        assert_eq!(extract_screencast(msg2), Some((7, "aGVsbG8=")));
+        // Other methods / malformed shapes fall back to JSON parse.
+        assert_eq!(extract_screencast(r#"{"method":"Page.loadEventFired","params":{}}"#), None);
+        assert_eq!(extract_screencast(r#"{"method":"Page.screencastFrame","params":{}}"#), None);
+        assert_eq!(extract_screencast("not json"), None);
+    }
+
+    #[test]
+    fn base64_decode_into_reuses_scratch() {
+        let mut scratch = Vec::with_capacity(1024);
+        let cap = scratch.capacity();
+        assert!(base64_decode_into("Zm9vYmFy", &mut scratch).is_some());
+        assert_eq!(scratch, b"foobar");
+        assert!(base64_decode_into("aGVsbG8=", &mut scratch).is_some());
+        assert_eq!(scratch, b"hello");
+        assert_eq!(scratch.capacity(), cap);
+        assert!(base64_decode_into("!!!", &mut scratch).is_none());
+        assert!(scratch.is_empty());
     }
 
     #[test]

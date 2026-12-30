@@ -337,37 +337,74 @@ impl RtmpClient {
         msg_type: u8,
         payload: &[u8],
     ) -> Result<(), String> {
-        // fmt 0 header
+        self.send_message_parts(csid, timestamp, stream_id, msg_type, &[], payload)
+    }
+
+    /// Send `prefix ++ payload` as one RTMP message without
+    /// copying either part (1.0.52): video/audio used to build
+    /// a fresh Vec copying the whole encoded frame just to
+    /// prepend 5/2 tag bytes, and every chunk allocated a
+    /// header Vec. Headers are stack arrays now and chunk
+    /// slices write straight from the caller's buffers --
+    /// meaningful memory bandwidth on a Ryzen 3 at 30 fps.
+    fn send_message_parts(
+        &mut self,
+        csid: u32,
+        timestamp: u32,
+        stream_id: u32,
+        msg_type: u8,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let total = prefix.len() + payload.len();
         let mut first = true;
         let mut offset = 0usize;
         loop {
-            let remaining = payload.len() - offset;
-            let take = remaining.min(self.chunk_size);
-            let mut header = Vec::new();
-            if first {
-                header.push((csid & 0x3F) as u8); // fmt 0
+            let take = (total - offset).min(self.chunk_size);
+            // fmt 0 first chunk, fmt 3 continuations.
+            let mut header = [0u8; 16];
+            let header_len = if first {
+                header[0] = (csid & 0x3F) as u8;
                 let ts = timestamp.min(0xFFFFFF);
-                header.extend_from_slice(&ts.to_be_bytes()[1..]);
-                header.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
-                header.push(msg_type);
-                header.extend_from_slice(&stream_id.to_le_bytes());
-                if timestamp >= 0xFFFFFF {
-                    header.extend_from_slice(&timestamp.to_be_bytes());
-                }
+                header[1..4].copy_from_slice(&ts.to_be_bytes()[1..]);
+                header[4..7].copy_from_slice(&(total as u32).to_be_bytes()[1..]);
+                header[7] = msg_type;
+                header[8..12].copy_from_slice(&stream_id.to_le_bytes());
                 first = false;
-            } else {
-                header.push(0xC0 | (csid & 0x3F) as u8); // fmt 3
                 if timestamp >= 0xFFFFFF {
-                    header.extend_from_slice(&timestamp.to_be_bytes());
+                    header[12..16].copy_from_slice(&timestamp.to_be_bytes());
+                    16
+                } else {
+                    12
                 }
-            }
-            self.io
-                .write_all(&header)
-                .and_then(|_| self.io.write_all(&payload[offset..offset + take]))
-                .map_err(|e| format!("RTMP send failed: {e}"))?;
-            self.bytes_sent += (header.len() + take) as u64;
+            } else {
+                header[0] = 0xC0 | (csid & 0x3F) as u8;
+                if timestamp >= 0xFFFFFF {
+                    header[1..5].copy_from_slice(&timestamp.to_be_bytes());
+                    5
+                } else {
+                    1
+                }
+            };
+            // The chunk range [offset, offset+take) may span
+            // the prefix/payload boundary: write at most two
+            // slices, never a copy.
+            let end = offset + take;
+            let write = |io: &mut Transport| -> std::io::Result<()> {
+                io.write_all(&header[..header_len])?;
+                if offset < prefix.len() {
+                    io.write_all(&prefix[offset..end.min(prefix.len())])?;
+                }
+                if end > prefix.len() {
+                    let start = offset.saturating_sub(prefix.len());
+                    io.write_all(&payload[start..end - prefix.len()])?;
+                }
+                Ok(())
+            };
+            write(&mut self.io).map_err(|e| format!("RTMP send failed: {e}"))?;
+            self.bytes_sent += (header_len + take) as u64;
             offset += take;
-            if offset >= payload.len() {
+            if offset >= total {
                 break;
             }
         }
@@ -601,22 +638,15 @@ impl RtmpClient {
 
     /// avcc: length-prefixed NAL units
     pub fn send_video(&mut self, avcc: &[u8], pts_ms: u32, keyframe: bool) -> Result<(), String> {
-        let mut payload = Vec::with_capacity(avcc.len() + 5);
-        payload.push(if keyframe { 0x17 } else { 0x27 });
-        payload.push(0x01);
-        payload.extend_from_slice(&[0, 0, 0]); // composition time offset (no B-frames)
-        payload.extend_from_slice(avcc);
-        self.send_message(6, pts_ms, self.stream_id, 9, &payload)?;
+        // FLV tag prefix; composition time offset 0 (no B-frames).
+        let prefix = [if keyframe { 0x17 } else { 0x27 }, 0x01, 0, 0, 0];
+        self.send_message_parts(6, pts_ms, self.stream_id, 9, &prefix, avcc)?;
         self.note_bytes();
         Ok(())
     }
 
     pub fn send_audio(&mut self, aac_au: &[u8], pts_ms: u32) -> Result<(), String> {
-        let mut payload = Vec::with_capacity(aac_au.len() + 2);
-        payload.push(0xAF);
-        payload.push(0x01);
-        payload.extend_from_slice(aac_au);
-        self.send_message(7, pts_ms, self.stream_id, 8, &payload)?;
+        self.send_message_parts(7, pts_ms, self.stream_id, 8, &[0xAF, 0x01], aac_au)?;
         self.note_bytes();
         Ok(())
     }
@@ -710,6 +740,94 @@ pub struct RtmpSinkStats {
     pub dropped_video: u64,
     pub sent_bitrate_kbps: u32,
     pub error: Option<String>,
+    /// 1.0.52 monitoring: estimated time the current backlog
+    /// needs to drain at the measured send bitrate.
+    pub queue_latency_ms: u32,
+    /// 1.0.52: adaptive send level 0 (normal) ..= 3 (shedding
+    /// non-key video aggressively to protect audio/latency).
+    pub adaptive_level: u8,
+    /// High-water mark of queued_bytes since connect.
+    pub peak_queued_bytes: usize,
+    /// Payload bytes actually written by the sender thread.
+    pub sent_payload_bytes: u64,
+}
+
+/// Drop non-key video above this backlog (~2 s at safe bitrate);
+/// audio keeps flowing and timestamps stay monotonic.
+pub const RTMP_VIDEO_DROP_BYTES: usize = 700_000;
+
+/// Estimated drain time for `queued_bytes` at `sent_kbps`.
+/// Before the first bitrate window exists, estimate against
+/// the nominal safe bitrate instead of reporting 0/inf.
+pub fn queue_latency_ms(queued_bytes: usize, sent_kbps: u32) -> u32 {
+    let kbps = if sent_kbps == 0 { 2500 } else { sent_kbps } as u64;
+    (queued_bytes as u64 * 8 / kbps).min(u32::MAX as u64) as u32
+}
+
+/// Adaptive send policy (1.0.52). Audit: there was NO adaptive
+/// bitrate anywhere -- encoder bitrate is fixed at output
+/// creation (engine/encode, out of this slice) and the sink
+/// only dropped non-key video above a fixed 700 KB backlog,
+/// so a degrading uplink accumulated ~2 s of latency before
+/// shedding anything, then froze video until the queue
+/// drained. This policy reacts to estimated queue LATENCY:
+/// level rises immediately as latency grows (drop threshold
+/// halves per level, effectively stepping the sent video
+/// bitrate down), and recovers one level at a time only
+/// after 2 s of clean (<350 ms) queue, so it cannot flap.
+/// Audio and keyframes are never dropped by the policy.
+/// Pure logic: caller supplies elapsed time, unit-testable.
+/// True encoder-bitrate adaptation still needs engine wiring
+/// (reported pending); this bounds latency/audio loss today.
+#[derive(Default)]
+pub struct AdaptiveSendPolicy {
+    level: u8,
+    clean_ms: u32,
+}
+
+impl AdaptiveSendPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn level(&self) -> u8 {
+        self.level
+    }
+    /// Feed one observation; returns the (possibly new) level.
+    pub fn update(&mut self, queued_bytes: usize, sent_kbps: u32, dt_ms: u32) -> u8 {
+        let latency = queue_latency_ms(queued_bytes, sent_kbps);
+        let target = if latency > 2000 {
+            3
+        } else if latency > 1200 {
+            2
+        } else if latency > 700 {
+            1
+        } else {
+            0
+        };
+        if target > self.level {
+            self.level = target;
+            self.clean_ms = 0;
+        } else if latency < 350 {
+            self.clean_ms = self.clean_ms.saturating_add(dt_ms);
+            if self.clean_ms >= 2000 && self.level > 0 {
+                self.level -= 1;
+                self.clean_ms = 0;
+            }
+        } else {
+            // Mid-range latency: hold level, restart the
+            // clean timer (hysteresis, no flapping).
+            self.clean_ms = 0;
+        }
+        self.level
+    }
+    /// Non-key drop threshold at the current level: halves
+    /// per level from the level-0 backlog cap.
+    pub fn drop_threshold_bytes(&self) -> usize {
+        RTMP_VIDEO_DROP_BYTES >> self.level
+    }
+    pub fn should_drop_nonkey(&self, queued_bytes: usize) -> bool {
+        queued_bytes > self.drop_threshold_bytes()
+    }
 }
 
 pub struct RtmpSink {
@@ -719,11 +837,11 @@ pub struct RtmpSink {
     bitrate: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
     alive: Arc<AtomicBool>,
+    policy: Mutex<(AdaptiveSendPolicy, Instant)>,
+    adaptive_level: Arc<AtomicU64>,
+    peak_queued: Arc<AtomicUsize>,
+    sent_payload: Arc<AtomicU64>,
 }
-
-/// Drop non-key video above this backlog (~2 s at safe bitrate);
-/// audio keeps flowing and timestamps stay monotonic.
-pub const RTMP_VIDEO_DROP_BYTES: usize = 700_000;
 
 impl RtmpSink {
     pub fn spawn(mut client: RtmpClient) -> Self {
@@ -733,11 +851,13 @@ impl RtmpSink {
         let bitrate = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
         let alive = Arc::new(AtomicBool::new(true));
+        let sent_payload = Arc::new(AtomicU64::new(0));
         {
             let queued = queued.clone();
             let bitrate = bitrate.clone();
             let error = error.clone();
             let alive = alive.clone();
+            let sent_payload = sent_payload.clone();
             std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
                     let (len, result) = match &msg {
@@ -757,6 +877,9 @@ impl RtmpSink {
                     };
                     queued.fetch_sub(len.min(queued.load(Ordering::Relaxed)), Ordering::Relaxed);
                     bitrate.store(client.bitrate_kbps() as u64, Ordering::Relaxed);
+                    if result.is_ok() {
+                        sent_payload.fetch_add(len as u64, Ordering::Relaxed);
+                    }
                     if let Err(e) = result {
                         *poison_lock(&error) = Some(e);
                         break;
@@ -765,7 +888,18 @@ impl RtmpSink {
                 alive.store(false, Ordering::Relaxed);
             });
         }
-        Self { tx, queued, dropped_video, bitrate, error, alive }
+        Self {
+            tx,
+            queued,
+            dropped_video,
+            bitrate,
+            error,
+            alive,
+            policy: Mutex::new((AdaptiveSendPolicy::new(), Instant::now())),
+            adaptive_level: Arc::new(AtomicU64::new(0)),
+            peak_queued: Arc::new(AtomicUsize::new(0)),
+            sent_payload,
+        }
     }
 
     fn enqueue(&self, msg: RtmpMsg, len: usize) -> Result<(), String> {
@@ -774,7 +908,8 @@ impl RtmpSink {
                 .clone()
                 .unwrap_or_else(|| "RTMP sender stopped".into()));
         }
-        self.queued.fetch_add(len, Ordering::Relaxed);
+        let now_queued = self.queued.fetch_add(len, Ordering::Relaxed) + len;
+        self.peak_queued.fetch_max(now_queued, Ordering::Relaxed);
         match self.tx.try_send(msg) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
@@ -805,7 +940,20 @@ impl RtmpSink {
     }
     /// Returns Ok(false) when the frame was dropped to protect audio.
     pub fn send_video(&self, avcc: &[u8], pts_ms: u32, keyframe: bool) -> Result<bool, String> {
-        if !keyframe && self.queued.load(Ordering::Relaxed) > RTMP_VIDEO_DROP_BYTES {
+        // Adaptive policy observes every video frame (keyframe
+        // included, so recovery timing keeps running); only
+        // non-key frames can be shed.
+        let queued = self.queued.load(Ordering::Relaxed);
+        let drop = {
+            let mut guard = poison_lock(&self.policy);
+            let (policy, last) = &mut *guard;
+            let dt_ms = last.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            *last = Instant::now();
+            let level = policy.update(queued, self.bitrate_kbps(), dt_ms);
+            self.adaptive_level.store(level as u64, Ordering::Relaxed);
+            !keyframe && policy.should_drop_nonkey(queued)
+        };
+        if drop {
             self.dropped_video.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
@@ -828,11 +976,17 @@ impl RtmpSink {
         self.bitrate.load(Ordering::Relaxed) as u32
     }
     pub fn stats(&self) -> RtmpSinkStats {
+        let queued_bytes = self.queued.load(Ordering::Relaxed);
+        let sent_bitrate_kbps = self.bitrate_kbps();
         RtmpSinkStats {
-            queued_bytes: self.queued.load(Ordering::Relaxed),
+            queued_bytes,
             dropped_video: self.dropped_video.load(Ordering::Relaxed),
-            sent_bitrate_kbps: self.bitrate_kbps(),
+            sent_bitrate_kbps,
             error: poison_lock(&self.error).clone(),
+            queue_latency_ms: queue_latency_ms(queued_bytes, sent_bitrate_kbps),
+            adaptive_level: self.adaptive_level.load(Ordering::Relaxed) as u8,
+            peak_queued_bytes: self.peak_queued.load(Ordering::Relaxed),
+            sent_payload_bytes: self.sent_payload.load(Ordering::Relaxed),
         }
     }
     pub fn take_error(&self) -> Option<String> {
@@ -847,6 +1001,67 @@ mod sink_tests {
     fn video_drop_threshold_protects_audio() {
         assert!(RTMP_VIDEO_DROP_BYTES >= 300_000);
         assert!(RTMP_VIDEO_DROP_BYTES <= 1_500_000);
+    }
+
+    #[test]
+    fn queue_latency_estimate() {
+        // 312_500 B at 2500 kbps = exactly 1 s of backlog.
+        assert_eq!(queue_latency_ms(312_500, 2500), 1000);
+        assert_eq!(queue_latency_ms(0, 2500), 0);
+        // No measured bitrate yet: nominal estimate, not 0.
+        assert_eq!(queue_latency_ms(312_500, 0), 1000);
+        // Slow uplink: same queue = 4x the latency.
+        assert_eq!(queue_latency_ms(312_500, 625), 4000);
+    }
+
+    #[test]
+    fn adaptive_policy_drops_earlier_as_latency_grows() {
+        let mut p = AdaptiveSendPolicy::new();
+        assert_eq!(p.level(), 0);
+        assert_eq!(p.drop_threshold_bytes(), RTMP_VIDEO_DROP_BYTES);
+        assert!(!p.should_drop_nonkey(600_000));
+        assert!(p.should_drop_nonkey(800_000));
+        // 800 ms queue latency -> level 1, threshold halves:
+        // frames that passed at level 0 now shed.
+        // 250_000 B at 2500 kbps = 800 ms.
+        assert_eq!(p.update(250_000, 2500, 33), 1);
+        assert_eq!(p.drop_threshold_bytes(), RTMP_VIDEO_DROP_BYTES / 2);
+        assert!(p.should_drop_nonkey(400_000));
+        // Severe backlog jumps straight to level 3.
+        assert_eq!(p.update(1_000_000, 2500, 33), 3);
+        assert_eq!(p.drop_threshold_bytes(), RTMP_VIDEO_DROP_BYTES / 8);
+        assert!(p.should_drop_nonkey(100_000));
+        assert!(!p.should_drop_nonkey(50_000));
+    }
+
+    #[test]
+    fn adaptive_policy_recovers_stepwise_without_flapping() {
+        let mut p = AdaptiveSendPolicy::new();
+        assert_eq!(p.update(1_000_000, 2500, 33), 3);
+        // Clean queue (<350 ms) for 1.9 s: still level 3.
+        for _ in 0..57 {
+            p.update(10_000, 2500, 33);
+        }
+        assert_eq!(p.level(), 3);
+        // Crossing 2 s clean: one step down, not straight to 0.
+        p.update(10_000, 2500, 200);
+        assert_eq!(p.level(), 2);
+        // Mid-range latency (500 ms) holds the level and
+        // resets the clean timer: no flap back up or down.
+        for _ in 0..100 {
+            p.update(156_250, 2500, 33); // 500 ms
+        }
+        assert_eq!(p.level(), 2);
+        // Sustained clean again: steps down 2 -> 1 -> 0.
+        for _ in 0..61 {
+            p.update(10_000, 2500, 33);
+        }
+        assert_eq!(p.level(), 1);
+        for _ in 0..61 {
+            p.update(10_000, 2500, 33);
+        }
+        assert_eq!(p.level(), 0);
+        assert_eq!(p.drop_threshold_bytes(), RTMP_VIDEO_DROP_BYTES);
     }
 }
 

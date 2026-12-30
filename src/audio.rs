@@ -128,9 +128,26 @@ fn push_samples_cap(ch: &mut Channel, stereo: &[f32], cap_secs: usize) {
     }
     ch.ring.extend(stereo.iter().copied());
     let max = (SAMPLE_RATE as usize) * cap_secs * 2;
-    while ch.ring.len() > max {
-        ch.ring.pop_front();
-        ch.dropped_frames += 1;
+    if ch.ring.len() > max {
+        // Bulk-trim the excess in one drain instead of a
+        // pop_front per sample on the capture callback path.
+        let excess = ch.ring.len() - max;
+        ch.ring.drain(..excess);
+        ch.dropped_frames += excess as u64;
+    }
+}
+
+/// Final-mix ceiling: -0.18 dB. The mix bus (mic + desktop +
+/// TTS + extras) previously hard-clamped at +-1.0, so loud
+/// Adi AI speech over desktop audio clipped harshly; the
+/// pro-chain limiter only ever covered the mic bus, and only
+/// when enabled. Soft knee from 0.9*ceiling, identity below
+/// it, so normal-level TTS is bit-identical to before.
+pub const MIX_CEILING: f32 = 0.98;
+
+fn limit_mix(out: &mut [f32]) {
+    for s in out.iter_mut() {
+        *s = crate::extras::soft_limit(*s, MIX_CEILING);
     }
 }
 
@@ -152,16 +169,18 @@ pub fn drain_mixed(
     ] {
         let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
         let avail = (ch.ring.len() / 2).min(frames);
+        let audible = !muted && gain != 0.0;
         for i in 0..avail * 2 {
             let s = ch.ring.pop_front().unwrap_or(0.0);
-            if !muted {
+            if audible {
                 out[i] += s * gain;
             }
         }
         // drop stale backlog beyond 0.5s to stay in sync
         let max = (SAMPLE_RATE as usize) / 2 * 2;
-        while ch.ring.len() > max {
-            ch.ring.pop_front();
+        if ch.ring.len() > max {
+            let excess = ch.ring.len() - max;
+            ch.ring.drain(..excess);
         }
     }
     for which in 0..5 {
@@ -181,9 +200,7 @@ pub fn drain_mixed(
             out[i] += s;
         }
     }
-    for s in out.iter_mut() {
-        *s = s.clamp(-1.0, 1.0);
-    }
+    limit_mix(&mut out);
     out
 }
 
@@ -233,7 +250,7 @@ static TTS_TIMELINE: Mutex<Option<TtsTimeline>> = Mutex::new(None);
 /// 0, so voice stops -> mouth stops.
 pub fn tts_envelope(stereo: &[f32]) -> Vec<f32> {
     let frame = (SAMPLE_RATE as usize / 30) * 2; // 33 ms stereo
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(stereo.len() / frame.max(2) + 1);
     let mut smooth = 0.0f32;
     let mut voiced_run = 0usize; // consecutive voiced frames
     for chunk in stereo.chunks(frame.max(2)) {
@@ -351,9 +368,10 @@ pub fn drain_tracks(
     let take = |ch: &mut Channel, gain: f32, muted: bool, trim_backlog: bool| -> Vec<f32> {
         let mut out = vec![0f32; frames * 2];
         let avail = (ch.ring.len() / 2).min(frames);
+        let audible = !muted && gain != 0.0;
         for i in 0..avail * 2 {
             let s = ch.ring.pop_front().unwrap_or(0.0);
-            if !muted {
+            if audible {
                 out[i] = s * gain;
             }
         }
@@ -362,8 +380,9 @@ pub fn drain_tracks(
         // chopped pads longer than 0.5s to their last fragment.
         if trim_backlog {
             let max = (SAMPLE_RATE as usize) / 2 * 2;
-            while ch.ring.len() > max {
-                ch.ring.pop_front();
+            if ch.ring.len() > max {
+                let excess = ch.ring.len() - max;
+                ch.ring.drain(..excess);
             }
         }
         out
@@ -374,39 +393,49 @@ pub fn drain_tracks(
     let mic_avail = (st.mic.ring.len() / 2).min(frames);
     let mut mic = take(&mut st.mic, mic_gain, mic_muted, true);
     let mut desktop = take(&mut st.desktop, desktop_gain, desktop_muted, true);
+    // 1.0.52: accumulate the five queued buses straight into
+    // `extras`. The old code allocated a full frames*2 Vec per
+    // bus per drain (5 allocs + a copy pass at 30 drains/s)
+    // only to add it in and drop it.
     let mut extras = vec![0f32; frames * 2];
     for which in 0..5 {
-        let part = {
-            let ch = match which {
-                0 => &mut st.soundboard,
-                1 => &mut st.media,
-                2 => &mut st.reastream,
-                3 => &mut st.browser,
-                _ => &mut st.tts,
-            };
-            if which == 4 {
-                let avail = (ch.ring.len() / 2).min(frames);
-                note_tts_drain(ch, frames, avail);
-            }
-            take(ch, 1.0, false, false)
+        let ch = match which {
+            0 => &mut st.soundboard,
+            1 => &mut st.media,
+            2 => &mut st.reastream,
+            3 => &mut st.browser,
+            _ => &mut st.tts,
         };
-        for (o, v) in extras.iter_mut().zip(part) {
-            *o += v;
+        let avail = (ch.ring.len() / 2).min(frames);
+        if which == 4 {
+            note_tts_drain(ch, frames, avail);
+        }
+        for slot in extras.iter_mut().take(avail * 2) {
+            *slot += ch.ring.pop_front().unwrap_or(0.0);
         }
     }
     drop(st);
     // pro-audio chain on mic + ducking on desktop (real mix path).
     // Muted/gain-zero/no-real-mic-samples: skip denoise + chain
     // (mic bus is exact zeros; TTS in `extras` is untouched).
-    let mic_peak = pro.process_mic(
-        &mut mic,
-        mic_muted || mic_gain == 0.0 || mic_avail == 0,
-    );
+    // 1.0.52: also skip when the mic device exists and delivers
+    // samples but they are digital silence (peak <= -60 dB, the
+    // same SIGNAL_THRESHOLD the meter uses) -- the unmuted
+    // no-physical-mic laptop otherwise ran RNNoise on silence
+    // every drain. The peak scan is trivial next to one
+    // RNNoise frame; sub-threshold samples are inaudible and
+    // below the gate threshold anyway.
+    let mic_absent = mic_muted
+        || mic_gain == 0.0
+        || mic_avail == 0
+        || mic.iter().all(|s| s.abs() <= SIGNAL_THRESHOLD);
+    let mic_peak = pro.process_mic(&mut mic, mic_absent);
     pro.duck_desktop(&mut desktop, mic_peak);
     let mut mix = vec![0f32; frames * 2];
     for i in 0..frames * 2 {
-        mix[i] = (mic[i] + desktop[i] + extras[i]).clamp(-1.0, 1.0);
+        mix[i] = mic[i] + desktop[i] + extras[i];
     }
+    limit_mix(&mut mix);
     vec![mix, mic, desktop, extras]
 }
 
@@ -561,6 +590,13 @@ struct Resampler {
     src_rate: u32,
     pos: f64,
     last: [f32; 2],
+    /// Reused scratch (1.0.52): the capture callback used to
+    /// allocate a converted Vec, a stereo Vec and an output
+    /// Vec on EVERY cpal callback. All three buffers now live
+    /// here / in the callback closure and reach steady-state
+    /// capacity after the first callbacks.
+    stereo: Vec<[f32; 2]>,
+    scratch_in: Vec<f32>,
 }
 impl Resampler {
     fn new(src_rate: u32) -> Self {
@@ -568,16 +604,20 @@ impl Resampler {
             src_rate,
             pos: 0.0,
             last: [0.0, 0.0],
+            stereo: Vec::new(),
+            scratch_in: Vec::new(),
         }
     }
     /// input interleaved with `channels`, output stereo 48k
-    fn process(&mut self, input: &[f32], channels: usize) -> Vec<f32> {
+    /// into the caller's reused buffer (cleared first).
+    fn process_into(&mut self, input: &[f32], channels: usize, out: &mut Vec<f32>) {
+        out.clear();
         if channels == 0 {
-            return Vec::new();
+            return;
         }
         let frames = input.len() / channels;
-        let mut stereo: Vec<[f32; 2]> = Vec::with_capacity(frames + 1);
-        stereo.push(self.last);
+        self.stereo.clear();
+        self.stereo.push(self.last);
         for i in 0..frames {
             let l = input[i * channels];
             let r = if channels > 1 {
@@ -585,26 +625,47 @@ impl Resampler {
             } else {
                 l
             };
-            stereo.push([l, r]);
+            self.stereo.push([l, r]);
         }
-        if let Some(last) = stereo.last() {
+        if let Some(last) = self.stereo.last() {
             self.last = *last;
         }
         let step = self.src_rate as f64 / SAMPLE_RATE as f64;
-        let mut out = Vec::new();
         let mut p = self.pos;
-        while (p as usize) + 1 < stereo.len() {
+        while (p as usize) + 1 < self.stereo.len() {
             let idx = p as usize;
             let frac = (p - idx as f64) as f32;
             for c in 0..2 {
-                out.push(stereo[idx][c] * (1.0 - frac) + stereo[idx + 1][c] * frac);
+                out.push(
+                    self.stereo[idx][c] * (1.0 - frac) + self.stereo[idx + 1][c] * frac,
+                );
             }
             p += step;
         }
-        self.pos = p - (stereo.len() - 1) as f64;
+        self.pos = p - (self.stereo.len() - 1) as f64;
         if self.pos < 0.0 {
             self.pos = 0.0;
         }
+    }
+    /// Typed capture samples (i16/u16/f32) converted through
+    /// the reused scratch, no per-callback allocation.
+    fn process_typed<T: Copy>(
+        &mut self,
+        data: &[T],
+        channels: usize,
+        conv: impl Fn(T) -> f32,
+        out: &mut Vec<f32>,
+    ) {
+        let mut scratch = std::mem::take(&mut self.scratch_in);
+        scratch.clear();
+        scratch.extend(data.iter().map(|s| conv(*s)));
+        self.process_into(&scratch, channels, out);
+        self.scratch_in = scratch;
+    }
+    #[cfg(test)]
+    fn process(&mut self, input: &[f32], channels: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.process_into(input, channels, &mut out);
         out
     }
 }
@@ -810,15 +871,19 @@ fn run_cpal_once(
         ($t:ty, $conv:expr) => {{
             let state = state.clone();
             let resampler = resampler.clone();
+            // Reused across callbacks (1.0.52): zero steady-
+            // state allocation in the capture callback.
+            let mut out_buf: Vec<f32> = Vec::new();
             device.build_input_stream(
                 stream_config.clone(),
                 move |data: &[$t], _: &cpal::InputCallbackInfo| {
-                    let conv: &dyn Fn($t) -> f32 = &$conv;
-                    let floats: Vec<f32> = data.iter().map(|s| conv(*s)).collect();
-                    let out = resampler.lock().unwrap().process(&floats, channels);
+                    resampler
+                        .lock()
+                        .unwrap()
+                        .process_typed(data, channels, $conv, &mut out_buf);
                     let mut st = state.lock().unwrap();
                     let ch = if is_mic { &mut st.mic } else { &mut st.desktop };
-                    push_samples(ch, &out);
+                    push_samples(ch, &out_buf);
                 },
                 err_fn,
                 None,
@@ -928,6 +993,85 @@ mod tests {
             assert_eq!(tracks[0], tts, "mix != TTS alone");
         }
         assert_eq!(muted, absent);
+    }
+
+    #[test]
+    fn silent_mic_device_skips_processing_tts_unchanged() {
+        // 1.0.52: mic device present, unmuted, but delivering
+        // digital silence (peak <= -60 dB) must behave exactly
+        // like muted/absent: mic track exact zeros (no RNNoise
+        // on silence), TTS bus + mix bit-identical.
+        let tts: Vec<f32> = (0..1600)
+            .flat_map(|i| {
+                let v = (i as f32 / 1600.0) * 0.8 - 0.4;
+                [v, -v]
+            })
+            .collect();
+        let state = new_shared();
+        {
+            let mut st = state.lock().unwrap();
+            push_samples(&mut st.mic, &vec![0.0005f32; 1600 * 2]);
+        }
+        push_tts_audio(&state, &tts);
+        let mut pro = crate::extras::ProChain::new(crate::extras::ProAudio::default());
+        let tracks = drain_tracks(&state, 1600, 1.0, false, 1.0, true, &mut pro);
+        assert!(tracks[1].iter().all(|v| *v == 0.0), "silent mic not zero");
+        assert_eq!(tracks[3], tts, "TTS/extras changed");
+        assert_eq!(tracks[0], tts, "mix != TTS alone");
+    }
+
+    #[test]
+    fn mix_bus_soft_limited_not_hard_clipped() {
+        // Loud TTS (0.9) + loud desktop (0.9) = 1.8 pre-limit:
+        // mix must stay under the ceiling, stay positive and
+        // monotonic in input, never flat-top at exactly 1.0.
+        let run = |level: f32| {
+            let state = new_shared();
+            {
+                let mut st = state.lock().unwrap();
+                push_samples(&mut st.desktop, &vec![level; 1600 * 2]);
+            }
+            push_tts_audio(&state, &vec![level; 1600 * 2]);
+            let mut pro =
+                crate::extras::ProChain::new(crate::extras::ProAudio::default());
+            drain_tracks(&state, 1600, 0.0, true, 1.0, false, &mut pro)[0][0]
+        };
+        let (a, b, c) = (run(0.3), run(0.45), run(0.9));
+        assert!((a - 0.6).abs() < 1e-6, "below knee identity: {a}");
+        assert!(b > 0.882 && b <= MIX_CEILING, "knee region: {b}");
+        assert!(c > b && c <= MIX_CEILING && c < 1.0, "limited: {c}");
+        // drain_mixed path limits too, NaN cannot pass through.
+        let state = new_shared();
+        push_tts_audio(&state, &[2.0, f32::NAN, -2.0, 0.5]);
+        let out = drain_mixed(&state, 2, 0.0, true, 0.0, true);
+        assert!(out[0] <= MIX_CEILING && out[0] > 0.9, "{out:?}");
+        assert_eq!(out[1], 0.0);
+        assert!(out[2] >= -MIX_CEILING && out[2] < -0.9, "{out:?}");
+        assert_eq!(out[3], 0.5);
+    }
+
+    #[test]
+    fn resampler_reuses_buffers_no_per_callback_alloc() {
+        let mut r = Resampler::new(44100);
+        let input = vec![0.5f32; 1024 * 2];
+        let mut out: Vec<f32> = Vec::new();
+        r.process_into(&input, 2, &mut out);
+        let (ptr, cap) = (out.as_ptr(), out.capacity());
+        let stereo_cap = r.stereo.capacity();
+        for _ in 0..50 {
+            r.process_into(&input, 2, &mut out);
+        }
+        assert_eq!(out.as_ptr(), ptr, "output buffer reallocated");
+        assert_eq!(out.capacity(), cap);
+        assert_eq!(r.stereo.capacity(), stereo_cap);
+        // Typed path (i16 capture) reuses its scratch too.
+        let data = vec![16384i16; 1024 * 2];
+        r.process_typed(&data, 2, |s: i16| s as f32 / 32768.0, &mut out);
+        let scratch_cap = r.scratch_in.capacity();
+        assert!(scratch_cap >= data.len());
+        r.process_typed(&data, 2, |s: i16| s as f32 / 32768.0, &mut out);
+        assert_eq!(r.scratch_in.capacity(), scratch_cap);
+        assert!(out.iter().all(|v| (*v - 0.5).abs() < 0.01), "{:?}", &out[..4]);
     }
 
     #[test]

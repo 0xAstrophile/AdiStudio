@@ -647,6 +647,60 @@ pub fn lin_to_db(lin: f32) -> f32 {
     20.0 * lin.max(1e-9).log10()
 }
 
+/// Soft-knee limiter: identity below 90% of `ceiling`, then a
+/// tanh knee asymptoting AT the ceiling (never above it, no
+/// hard-clip harmonics). Continuous value AND slope at the
+/// knee. The old mic limiter (`ceiling * tanh(v/ceiling)` only
+/// above the ceiling) was discontinuous: v just over the
+/// ceiling dropped to 0.76*ceiling in one sample. Non-finite
+/// input (a NaN from any upstream DSP) becomes silence instead
+/// of poisoning the AAC encoder. Pure; used for the mic chain
+/// and the final mix bus (audio::drain_tracks/drain_mixed),
+/// which previously hard-clamped TTS+desktop+mic at +-1.0.
+pub fn soft_limit(v: f32, ceiling: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let ceiling = ceiling.clamp(0.01, 1.0);
+    let knee = ceiling * 0.9;
+    let a = v.abs();
+    if a <= knee {
+        v
+    } else {
+        let width = ceiling - knee;
+        v.signum() * (knee + width * ((a - knee) / width).tanh())
+    }
+}
+
+/// Scene-transition easing (smoothstep): slow-fast-slow, exact
+/// 0 at t=0 and 1 at t=1, monotonic. Audit 1.0.52: transitions
+/// do NOT live in extras.rs -- engine.rs computes linear
+/// wall-clock progress (`elapsed_ms / transition_ms`, already
+/// delta-time / fps-independent) and compose::transition_frame
+/// blends linearly. This helper + `transition_progress_ms`
+/// are the easing half, ready for the engine to call instead
+/// of the raw ratio; wiring it is a one-line engine change
+/// (out of this slice's file scope, reported as pending).
+/// Because progress is a pure function of elapsed wall time,
+/// sampling it at 15/30/60 fps yields the same value at the
+/// same instant -- frame rate only changes sample density.
+pub fn transition_ease(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Eased transition progress for `elapsed_ms` into a
+/// `duration_ms` transition. Zero/negative duration = done.
+pub fn transition_progress_ms(elapsed_ms: f32, duration_ms: f32) -> f32 {
+    if duration_ms <= 0.0 {
+        return 1.0;
+    }
+    transition_ease(elapsed_ms / duration_ms)
+}
+
 #[derive(Default)]
 struct Biquad {
     b0: f32,
@@ -885,11 +939,8 @@ impl ProChain {
                 v = self.eq_mid.process(v, ch);
                 v = self.eq_high.process(v, ch);
                 v *= comp_gain;
-                // soft limiter to ceiling
-                if v.abs() > ceiling {
-                    v = ceiling * (v / ceiling).tanh();
-                }
-                *s = v.clamp(-1.0, 1.0);
+                // soft-knee limiter, asymptote = ceiling
+                *s = soft_limit(v, ceiling);
                 peak = peak.max(s.abs());
             }
         }
@@ -906,7 +957,7 @@ impl ProChain {
             let ceiling = db_to_lin(cfg.limiter_ceiling_db.min(0.0));
             peak = 0.0;
             for s in pcm.iter_mut() {
-                *s = (*s * g).clamp(-ceiling, ceiling);
+                *s = soft_limit(*s * g, ceiling);
                 peak = peak.max(s.abs());
             }
         }
@@ -924,6 +975,13 @@ impl ProChain {
         } else {
             1.0
         };
+        // No mic signal and gain already fully recovered (the
+        // no-mic / Adi AI case): touching every desktop sample
+        // to multiply by ~1.0 is pure waste on a Ryzen 3.
+        if target >= 1.0 && (self.duck_gain - 1.0).abs() < 1e-4 {
+            self.duck_gain = 1.0;
+            return;
+        }
         // smooth ~80 ms
         let coeff = 1.0f32 - (-1.0f32 / (80.0 * 48.0)).exp();
         for frame in desktop.chunks_exact_mut(2) {
@@ -4302,6 +4360,84 @@ mod tests {
         let mut quiet = vec![0.001f32; 48000 * 2];
         let qpeak = chain.process_mic(&mut quiet, false);
         assert!(qpeak < 0.001, "gate peak {qpeak}");
+    }
+
+    #[test]
+    fn soft_limiter_continuous_bounded_identity_below_knee() {
+        let ceiling = db_to_lin(-1.5); // 0.841
+        // Identity below the knee (quiet TTS/mic untouched).
+        for v in [0.0f32, 0.1, -0.5, 0.7] {
+            assert_eq!(soft_limit(v, ceiling), v);
+        }
+        // Bounded by the ceiling even for absurd input, and
+        // monotonic -- no discontinuity at the knee (the old
+        // formula dropped 0.85 -> ~0.64 in one sample).
+        let mut prev = f32::NEG_INFINITY;
+        for i in -200..=200 {
+            let v = i as f32 * 0.02;
+            let y = soft_limit(v, ceiling);
+            assert!(y.abs() <= ceiling, "v={v} y={y}");
+            assert!(y >= prev, "not monotonic at {v}");
+            if i > -200 {
+                assert!((y - prev).abs() <= 0.021, "jump at {v}: {prev}->{y}");
+            }
+            prev = y;
+        }
+        assert!(soft_limit(10.0, ceiling) <= ceiling);
+        assert!(soft_limit(10.0, ceiling) > ceiling * 0.99);
+        // NaN/inf upstream can never reach the encoder.
+        assert_eq!(soft_limit(f32::NAN, ceiling), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY, ceiling), 0.0);
+    }
+
+    #[test]
+    fn transition_easing_fps_independent() {
+        assert_eq!(transition_ease(0.0), 0.0);
+        assert_eq!(transition_ease(1.0), 1.0);
+        assert_eq!(transition_ease(-1.0), 0.0);
+        assert_eq!(transition_ease(2.0), 1.0);
+        assert_eq!(transition_ease(f32::NAN), 0.0);
+        assert!((transition_ease(0.5) - 0.5).abs() < 1e-6);
+        // Slow start / slow end vs linear.
+        assert!(transition_ease(0.25) < 0.25);
+        assert!(transition_ease(0.75) > 0.75);
+        // Same wall instant, sampled at 15/30/60 fps grids that
+        // share the instant -> identical progress. t=200 ms is
+        // frame 3/6/12 respectively; progress depends on
+        // elapsed time only, never on frame count.
+        let at_200ms = transition_progress_ms(200.0, 300.0);
+        for fps in [15.0f32, 30.0, 60.0] {
+            let frame = (0.2 * fps).round();
+            let elapsed_ms = frame / fps * 1000.0;
+            assert!(
+                (transition_progress_ms(elapsed_ms, 300.0) - at_200ms).abs() < 1e-4,
+                "fps {fps}"
+            );
+        }
+        assert_eq!(transition_progress_ms(0.0, 0.0), 1.0);
+        assert_eq!(transition_progress_ms(999.0, 300.0), 1.0);
+        // Monotonic over the whole transition.
+        let mut prev = 0.0;
+        for i in 0..=60 {
+            let p = transition_progress_ms(i as f32 * 5.0, 300.0);
+            assert!(p >= prev);
+            prev = p;
+        }
+    }
+
+    #[test]
+    fn ducking_noop_when_no_mic_and_gain_recovered() {
+        let cfg = ProAudio {
+            ducking_enabled: true,
+            noise_suppression: false,
+            ..Default::default()
+        };
+        let mut chain = ProChain::new(cfg);
+        let mut desktop = vec![0.8f32; 3200];
+        let before = desktop.clone();
+        chain.duck_desktop(&mut desktop, 0.0); // no mic at all
+        assert_eq!(desktop, before, "desktop must be bit-identical");
+        assert_eq!(chain.duck_gain_db(), 0.0);
     }
 
     #[test]

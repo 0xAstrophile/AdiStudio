@@ -55,8 +55,9 @@ pub struct EngineStats {
     pub encoded_frames: u64,
     pub fps_actual: f32,
     pub encoder_load_pct: f32,
-    /// 1.0.39 adaptive governor: 0 normal, 1/2 shedding video
-    /// frames to protect audio + responsiveness on low-spec CPUs.
+    /// Adaptive governor: 0 normal, 1 shedding non-LIVE work
+    /// (stage fps/transitions/vcam), 2/3 also shedding LIVE
+    /// video frames. Audio is never shed.
     pub perf_level: u8,
     pub governor_skipped: u64,
     pub last_error: Option<String>,
@@ -334,6 +335,10 @@ struct Output {
     /// speaking/gift-animating. Compose was running at full
     /// output fps even though the idle stage only changes ~8x/s.
     compose_cache: Option<(u64, Arc<Frame>)>,
+    /// 1.0.52: reused compose target (taken out during the tick,
+    /// put back after encode) -- no fresh multi-MB frame alloc
+    /// + zeroing at output fps.
+    compose_scratch: Frame,
     nv12_buf: Vec<u8>,
     /// Hardware-encoder input drops already counted into stats.
     hw_dropped_seen: u64,
@@ -449,6 +454,7 @@ impl Output {
             youtube_reconnect_rx: None,
             force_keyframe: false,
             compose_cache: None,
+            compose_scratch: Frame::default(),
             nv12_buf: Vec::new(),
             hw_dropped_seen: 0,
             audio_pts_samples: 0,
@@ -471,6 +477,7 @@ fn idle_compose_key(
     scene: &Scene,
     capture_frames: &HashMap<u64, Arc<Frame>>,
     program_scene: usize,
+    hud: &crate::cohost::HudState,
 ) -> Option<u64> {
     use crate::model::SourceKind;
     if !scene.sources.iter().filter(|s| s.visible).all(|s| {
@@ -481,7 +488,6 @@ fn idle_compose_key(
     }) {
         return None;
     }
-    let hud = crate::cohost::hud();
     if hud.speaking() || hud.gift_active() {
         return None;
     }
@@ -489,12 +495,20 @@ fn idle_compose_key(
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
     program_scene.hash(&mut h);
-    let mut ptrs: Vec<(u64, usize)> = capture_frames
-        .iter()
-        .map(|(id, f)| (*id, Arc::as_ptr(f) as usize))
-        .collect();
-    ptrs.sort_unstable();
-    ptrs.hash(&mut h);
+    // 1.0.52: order-independent capture-frame identity hash
+    // (wrapping sum of per-entry mixes) -- no Vec + sort alloc
+    // per output per tick. Same set of (id, frame) pairs always
+    // yields the same key regardless of HashMap iteration order.
+    let mut frames_mix: u64 = 0;
+    for (id, f) in capture_frames.iter() {
+        let mut x = id ^ (Arc::as_ptr(f) as u64).rotate_left(17);
+        // splitmix64 finalizer
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        frames_mix = frames_mix.wrapping_add(x ^ (x >> 31));
+    }
+    frames_mix.hash(&mut h);
+    capture_frames.len().hash(&mut h);
     hud.enabled.hash(&mut h);
     hud.name.hash(&mut h);
     hud.caption.hash(&mut h);
@@ -602,13 +616,133 @@ fn ensure_output(
     }
 }
 
-/// 1.0.39 adaptive performance governor. When the measured
-/// encode-path load stays saturated (Ryzen 3 laptop, software
-/// encode + three.js stage + UI all competing), shed video
-/// frames in steps instead of letting lag accumulate and audio
-/// stutter: level 1 encodes 2 of 3 frames, level 2 every other
-/// frame. Audio is never shed; keyframes are never shed;
-/// recovery needs sustained headroom (hysteresis, no flapping).
+/// 1.0.52 frame pacer: absolute-deadline scheduling instead of
+/// the old relative `sleep(frame_dur - elapsed)`. Relative sleep
+/// drifts: command handling before the tick and Windows sleep
+/// overshoot (~1-15 ms) were added to every period, so output
+/// ran below target fps with jittery frame times. Here slots
+/// sit on a fixed grid (t0 + n*frame_dur): an overshoot shortens
+/// the next sleep, and a spike that overruns a whole slot
+/// resyncs to now instead of bursting catch-up frames into the
+/// encoder. Pure logic over Durations, unit-tested; `now` is
+/// measured from any fixed epoch by the caller.
+#[derive(Default)]
+pub(crate) struct FramePacer {
+    /// Start time of the current slot, if anchored.
+    slot: Option<Duration>,
+    frame_dur: Duration,
+}
+
+impl FramePacer {
+    pub fn reset(&mut self) {
+        self.slot = None;
+    }
+
+    /// Anchor the grid at a tick start (first tick, or after a
+    /// reset / fps change). Later ticks keep the grid.
+    pub fn begin_tick(&mut self, now: Duration, frame_dur: Duration) {
+        if self.slot.is_none() || self.frame_dur != frame_dur {
+            self.slot = Some(now);
+            self.frame_dur = frame_dur;
+        }
+    }
+
+    /// Pace repeated events (browser screencast acks) at least
+    /// `interval` apart on an absolute grid: returns how long to
+    /// wait before firing. First event fires immediately; sleep
+    /// overshoot shortens the next wait; a long gap resyncs
+    /// instead of bursting. Interval may change between calls
+    /// (idle <-> speaking stage fps).
+    pub fn pace_from_last(&mut self, now: Duration, interval: Duration) -> Duration {
+        match self.slot {
+            None => {
+                self.slot = Some(now);
+                Duration::ZERO
+            }
+            Some(last) => {
+                let candidate = last + interval;
+                if now < candidate {
+                    self.slot = Some(candidate);
+                    candidate - now
+                } else if now < candidate + interval {
+                    self.slot = Some(candidate);
+                    Duration::ZERO
+                } else {
+                    self.slot = Some(now);
+                    Duration::ZERO
+                }
+            }
+        }
+    }
+
+    /// Call at the end of a tick. Returns (sleep, missed_slots):
+    /// how long to wait before the next tick, and how many whole
+    /// slots were overrun by a spike (dropped, never burst).
+    pub fn after_tick(&mut self, now: Duration, frame_dur: Duration) -> (Duration, u64) {
+        self.begin_tick(now, frame_dur);
+        let slot = self.slot.unwrap();
+        let next = slot + frame_dur;
+        if now < next {
+            self.slot = Some(next);
+            (next - now, 0)
+        } else if now < next + frame_dur {
+            // Late by less than one frame: next tick immediately,
+            // the following slot stays on grid so the interval
+            // after it shortens and cadence is recovered.
+            self.slot = Some(next);
+            (Duration::ZERO, 0)
+        } else {
+            // Spike: whole slots overrun. Resync the grid to now
+            // so recovery is one frame, not a catch-up burst.
+            let missed = ((now - next).as_micros() / frame_dur.as_micros().max(1)) as u64 + 1;
+            self.slot = Some(now);
+            (Duration::ZERO, missed)
+        }
+    }
+}
+
+/// Sleep until an absolute deadline, spinning only the final
+/// `spin` slice. Windows sleep granularity can overshoot by
+/// several ms; a <=1 ms spin at level 0 keeps frame times even
+/// without burning a core (the governor disables it when the
+/// CPU is already saturated).
+pub(crate) fn wait_until(deadline: Instant, spin: Duration) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let remaining = deadline - now;
+    if remaining > spin {
+        std::thread::sleep(remaining - spin);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// Current governor level, published for the browser stage
+/// thread (stage fps is shed before LIVE quality, see below).
+static PERF_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn perf_level() -> u8 {
+    PERF_LEVEL.load(Ordering::Relaxed)
+}
+
+fn publish_perf_level(level: u8) {
+    PERF_LEVEL.store(level, Ordering::Relaxed);
+}
+
+/// Adaptive performance governor (1.0.39, reordered 1.0.52).
+/// When measured tick load stays saturated (Ryzen 3 laptop:
+/// stage browser + UI + compose + encode competing), degrade
+/// in steps that protect the LIVE first:
+///   level 1: shed NON-LIVE work only -- stage fps (browser.rs
+///            reads perf_level()), scene-transition rendering,
+///            virtual-camera publish. LIVE frames untouched.
+///   level 2: additionally encode 2 of 3 LIVE frames.
+///   level 3: additionally encode every other LIVE frame.
+/// Audio is never shed; keyframes are never shed; recovery
+/// needs sustained headroom (hysteresis, no flapping).
 #[derive(Default)]
 pub struct PerfGovernor {
     pub level: u8,
@@ -633,7 +767,11 @@ impl PerfGovernor {
             self.hot_streak = 0;
             self.cool_streak = 0;
         }
-        if self.hot_streak >= 45 && self.level < 2 {
+        // Level 1 is harmless to the LIVE, so it may engage
+        // after ~1 s of saturation; deeper levels keep the
+        // slower 1.5 s step.
+        let hot_needed = if self.level == 0 { 30 } else { 45 };
+        if self.hot_streak >= hot_needed && self.level < 3 {
             self.level += 1;
             self.hot_streak = 0;
         } else if self.cool_streak >= 180 && self.level > 0 {
@@ -642,13 +780,18 @@ impl PerfGovernor {
         }
         self.level
     }
+    /// Non-LIVE work (stage fps, transitions, vcam) is shed
+    /// from level 1, before any LIVE frame is dropped.
+    pub fn shed_non_live(&self) -> bool {
+        self.level >= 1
+    }
     pub fn skip_video(&self, frame_index: u64, force_key: bool) -> bool {
         if force_key {
             return false;
         }
         match self.level {
-            1 => frame_index % 3 == 2,
-            2 => frame_index % 2 == 1,
+            2 => frame_index % 3 == 2,
+            3 => frame_index % 2 == 1,
             _ => false,
         }
     }
@@ -670,6 +813,20 @@ fn run_engine(
     let mut last_output_cfg: Option<(Orientation, bool, OutputPreset, EncoderPref)> = None;
     let mut governor = PerfGovernor::default();
     let mut governor_skipped: u64 = 0;
+    // 1.0.52 pacing + per-tick scratch state (capacity retained).
+    let mut pacer = FramePacer::default();
+    let engine_epoch = Instant::now();
+    let mut prev_tick_start: Option<Instant> = None;
+    let mut fps_ema: f32 = 0.0;
+    let mut capture_frames: HashMap<u64, Arc<Frame>> = HashMap::new();
+    let empty_scene = Scene {
+        name: String::new(),
+        sources: Vec::new(),
+    };
+    let mut pause_scenes: [Option<Scene>; 2] = [None, None];
+    let mut from_scratch = Frame::default();
+    let mut trans_scratch = Frame::default();
+    let empty_frames: HashMap<u64, Arc<Frame>> = HashMap::new();
     // Backoff for replay-only output creation: if creation fails
     // (e.g. Encoder = Hardware with no MF encoder), retrying every
     // 50 ms would spin and spam last_error. Retry at most every 5 s.
@@ -1087,6 +1244,12 @@ fn run_engine(
                 }
             }
             if outputs.is_empty() {
+                // No output: stage/preview get full rate again and
+                // the next start re-anchors pacing + governor.
+                governor = PerfGovernor::default();
+                publish_perf_level(0);
+                pacer.reset();
+                prev_tick_start = None;
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -1263,6 +1426,8 @@ fn run_engine(
                 ),
             );
             last_output_cfg = Some(output_cfg);
+            pacer.reset();
+            prev_tick_start = None;
             continue;
         }
         last_output_cfg = Some(output_cfg);
@@ -1272,6 +1437,18 @@ fn run_engine(
         // milliseconds is 16 ms, which would run the output at 62.5 FPS.
         let frame_dur = Duration::from_micros(1_000_000 / fps as u64);
         let tick_start = Instant::now();
+        pacer.begin_tick(tick_start.duration_since(engine_epoch), frame_dur);
+        // Measured output rate (EMA of tick-start periods), not
+        // the old 1/max(work, frame_dur) which always read <= fps
+        // even when pacing drifted below it.
+        if let Some(prev) = prev_tick_start {
+            let period = tick_start.duration_since(prev).as_secs_f32();
+            if period > 0.001 && period < 1.0 {
+                let inst = 1.0 / period;
+                fps_ema = if fps_ema == 0.0 { inst } else { fps_ema * 0.9 + inst * 0.1 };
+            }
+        }
+        prev_tick_start = Some(tick_start);
 
         if last_program_scene != Some(cfg.program_scene) {
             if let Some(prev) = last_program_scene {
@@ -1283,29 +1460,27 @@ fn run_engine(
             }
             last_program_scene = Some(cfg.program_scene);
         }
-        let transition_t = transition
-            .as_ref()
-            .map(|(_, started, dur)| started.elapsed().as_millis() as f32 / *dur as f32);
+        // 1.0.52: smoothstep easing, wall-clock delta-time (fps-independent).
+        let transition_t = transition.as_ref().map(|(_, started, dur)| {
+            crate::extras::transition_progress_ms(started.elapsed().as_millis() as f32, *dur as f32)
+        });
         if transition_t.map(|t| t >= 1.0).unwrap_or(false) {
             transition = None;
         }
 
-        let capture_frames: HashMap<u64, Arc<Frame>> = {
+        // Scratch map reused across ticks (capacity retained);
+        // only Arc clones of the latest provider frames.
+        capture_frames.clear();
+        {
             let map = poison_lock(&providers);
-            let mut frames = HashMap::new();
             for (id, state) in map.iter() {
                 if let Some(f) = &poison_lock(&state).frame {
-                    frames.insert(*id, f.clone());
+                    capture_frames.insert(*id, f.clone());
                 }
             }
-            frames
-        };
+        }
         // 1.0.41: empty-scene profile renders an empty scene
         // instead of panicking the engine thread on scenes[0].
-        let empty_scene = Scene {
-            name: String::new(),
-            sources: Vec::new(),
-        };
         let scene = program_scene_or_empty(
             &profile.scenes,
             cfg.program_scene,
@@ -1340,7 +1515,9 @@ fn run_engine(
                 &mut pro_chain,
             )
         };
-        let pcm = tracks[0].clone();
+        // Borrow the mix track; cloning it was a ~13 KB alloc +
+        // copy per tick for no reason (encode_audio takes a slice).
+        let pcm: &[f32] = &tracks[0];
 
         let encode_start = Instant::now();
         for out in outputs.iter_mut() {
@@ -1364,7 +1541,7 @@ fn run_engine(
             {
                 None
             } else {
-                idle_compose_key(scene, &capture_frames, cfg.program_scene)
+                idle_compose_key(scene, &capture_frames, cfg.program_scene, &crate::cohost::hud())
             };
             let cache_hit = cache_key.is_some()
                 && out
@@ -1372,22 +1549,37 @@ fn run_engine(
                     .as_ref()
                     .map(|(k, f)| *k == cache_key.unwrap() && f.width == out.width && f.height == out.height)
                     .unwrap_or(false);
-            let mut frame: Option<Arc<Frame>> = if gov_skip {
-                None
+            // 1.0.52: compose into the output's reused scratch
+            // frame; Arc frame only for idle-cache hits. The
+            // effective frame is exactly one of: cache Arc,
+            // scratch, or transition scratch.
+            let mut scratch = std::mem::take(&mut out.compose_scratch);
+            let mut frame: Option<Arc<Frame>> = None;
+            let mut have_scratch = false;
+            let mut have_trans = false;
+            if gov_skip {
+                // Governor level >= 2 only; audio still encodes.
             } else if cache_hit {
-                Some(out.compose_cache.as_ref().unwrap().1.clone())
+                frame = Some(out.compose_cache.as_ref().unwrap().1.clone());
             } else if cfg.pause_live {
-                Some(Arc::new(compose::render_scene_output(
-                    &pause_scene(out.orientation),
+                let idx = match out.orientation {
+                    Orientation::Landscape => 0,
+                    Orientation::Portrait => 1,
+                };
+                let pause = pause_scenes[idx].get_or_insert_with(|| pause_scene(out.orientation));
+                compose::render_scene_output_into(
+                    pause,
                     &[],
                     out.preset,
                     out.orientation,
-                    &HashMap::new(),
+                    &empty_frames,
                     &mut images,
                     profile.chatbox_message_limit,
-                )))
+                    &mut scratch,
+                );
+                have_scratch = true;
             } else {
-                Some(Arc::new(compose::render_scene_output(
+                compose::render_scene_output_into(
                     scene,
                     &profile.scenes,
                     out.preset,
@@ -1395,45 +1587,75 @@ fn run_engine(
                     &capture_frames,
                     &mut images,
                     profile.chatbox_message_limit,
-                )))
-            };
+                    &mut scratch,
+                );
+                have_scratch = true;
+            }
             if let Some(k) = cache_key {
-                if !cache_hit {
-                    if let Some(f) = &frame {
-                        out.compose_cache = Some((k, f.clone()));
-                    }
+                if !cache_hit && have_scratch {
+                    // Stored once per idle change; hits after that
+                    // reuse the Arc with no compose at all.
+                    out.compose_cache = Some((k, Arc::new(scratch.clone())));
                 }
             } else if !gov_skip {
                 out.compose_cache = None;
             }
-            if let (Some((from_scene, _, _)), Some(t)) = (&transition, transition_t) {
-                if t < 1.0 {
-                    let from_frame = compose::render_scene_output(
-                        from_scene,
-                        &profile.scenes,
-                        out.preset,
-                        out.orientation,
-                        &capture_frames,
-                        &mut images,
-                        profile.chatbox_message_limit,
-                    );
-                    if let Some(f) = &frame {
-                        frame = Some(Arc::new(compose::transition_frame(
+            // Transition rendering is an effect: at governor
+            // level >= 1 it is shed (cut to the new scene) before
+            // any LIVE frame is dropped.
+            if !governor.shed_non_live() {
+                if let (Some((from_scene, _, _)), Some(t)) = (&transition, transition_t) {
+                    if t < 1.0 && (have_scratch || frame.is_some()) {
+                        compose::render_scene_output_into(
+                            from_scene,
+                            &profile.scenes,
+                            out.preset,
+                            out.orientation,
+                            &capture_frames,
+                            &mut images,
+                            profile.chatbox_message_limit,
+                            &mut from_scratch,
+                        );
+                        let cur: &Frame = if have_scratch {
+                            &scratch
+                        } else {
+                            frame.as_deref().unwrap()
+                        };
+                        compose::transition_frame_into(
                             profile.transition,
-                            &from_frame,
-                            f,
+                            &from_scratch,
+                            cur,
                             t,
-                        )));
+                            &mut trans_scratch,
+                        );
+                        have_trans = true;
+                        have_scratch = false;
+                        frame = None;
                     }
                 }
             }
             if profile.alert_box && !cfg.alert_text.is_empty() && !cfg.pause_live {
-                if let Some(f) = &mut frame {
+                if have_trans {
+                    compose::draw_alert(&mut trans_scratch, &cfg.alert_text);
+                } else if have_scratch {
+                    compose::draw_alert(&mut scratch, &cfg.alert_text);
+                } else if let Some(f) = &mut frame {
                     compose::draw_alert(Arc::make_mut(f), &cfg.alert_text);
                 }
             }
-            if out.orientation == profile.orientation {
-                if let Some(f) = &frame {
+            // Virtual camera is a non-LIVE consumer: at governor
+            // level >= 1 publish every 3rd frame only.
+            if out.orientation == profile.orientation
+                && (!governor.shed_non_live() || out.frame_index % 3 == 0)
+            {
+                let f: Option<&Frame> = if have_trans {
+                    Some(&trans_scratch)
+                } else if have_scratch {
+                    Some(&scratch)
+                } else {
+                    frame.as_deref()
+                };
+                if let Some(f) = f {
                     crate::vcam::publish_frame(f);
                 }
             }
@@ -1444,7 +1666,13 @@ fn run_engine(
             // below is never skipped. Speaking/gift frames are
             // never cache hits, so mouth motion keeps full fps.
             let skip_encode = gov_skip || (cache_hit && !force_key && out.frame_index % 2 == 1);
-            let frame_ref = frame.as_deref();
+            let frame_ref: Option<&Frame> = if have_trans {
+                Some(&trans_scratch)
+            } else if have_scratch {
+                Some(&scratch)
+            } else {
+                frame.as_deref()
+            };
             let video_result = if skip_encode || frame_ref.is_none() {
                 Ok(Vec::new())
             } else if let Some(hw) = out.hw_encoder.as_mut() {
@@ -1626,7 +1854,9 @@ fn run_engine(
                         // cloned every encoded frame + held 30 s
                         // of samples in RAM for nothing.
                         if profile.replay_secs > 0 {
-                            out.replay_asc = out.encoders.asc().to_vec();
+                            if out.replay_asc.as_slice() != out.encoders.asc() {
+                                out.replay_asc = out.encoders.asc().to_vec();
+                            }
                             out.replay.push(crate::extras::ReplaySample {
                                 video_avcc: enc.avcc.clone(),
                                 sps: enc.sps.clone(),
@@ -1644,7 +1874,7 @@ fn run_engine(
                     poison_lock(&stats).dropped_frames += 1;
                 }
             }
-            match out.encoders.encode_audio(&pcm) {
+            match out.encoders.encode_audio(pcm) {
                 Ok(aus) => {
                     for au in aus {
                         let pts_ms = out.audio_pts_samples * 1000 / audio::SAMPLE_RATE as u64;
@@ -1713,6 +1943,7 @@ fn run_engine(
                     }
                 }
             }
+            out.compose_scratch = scratch;
             out.frame_index += 1;
         }
         if outputs.iter().any(|o| o.dead) {
@@ -1758,6 +1989,8 @@ fn run_engine(
             }
             drop(st);
             if outputs.is_empty() {
+                pacer.reset();
+                prev_tick_start = None;
                 continue;
             }
         }
@@ -1766,8 +1999,13 @@ fn run_engine(
             st.output_width = outputs[0].width;
             st.output_height = outputs[0].height;
             st.output_fps = outputs[0].fps;
-            st.encoder_name = outputs[0].encoder_name.clone();
-            st.encoder_fallback_reason = outputs[0].encoder_fallback_reason.clone();
+            if st.encoder_name != outputs[0].encoder_name {
+                st.encoder_name.clone_from(&outputs[0].encoder_name);
+            }
+            if st.encoder_fallback_reason != outputs[0].encoder_fallback_reason {
+                st.encoder_fallback_reason
+                    .clone_from(&outputs[0].encoder_fallback_reason);
+            }
             st.replay_buffered_secs = outputs[0].replay.buffered_secs();
             if st.recording {
                 st.record_secs = outputs[0].started.elapsed().as_secs();
@@ -1793,8 +2031,11 @@ fn run_engine(
                 st.tts_queued_secs = queued;
                 st.dual_streaming = outputs.iter().filter(|o| o.rtmp.is_some()).count() > 1;
             }
-            let elapsed = tick_start.elapsed();
-            st.fps_actual = 1.0 / elapsed.max(frame_dur).as_secs_f32();
+            st.fps_actual = if fps_ema > 0.0 {
+                fps_ema
+            } else {
+                fps as f32
+            };
             st.encoder_load_pct =
                 (encode_start.elapsed().as_secs_f32() / frame_dur.as_secs_f32() * 100.0).min(999.0);
             st.perf_level = governor.level;
@@ -1803,12 +2044,24 @@ fn run_engine(
         // Whole-tick load (compose+encode+audio+fanout), not
         // just encode: that is what saturates her CPU.
         governor.update(tick_start.elapsed().as_secs_f32() / frame_dur.as_secs_f32() * 100.0);
-        let elapsed = tick_start.elapsed();
-        if elapsed < frame_dur {
-            std::thread::sleep(frame_dur - elapsed);
-        } else {
-            poison_lock(&stats).dropped_frames +=
-                (elapsed.as_micros() as u64 / frame_dur.as_micros() as u64).saturating_sub(1);
+        publish_perf_level(governor.level);
+        // Absolute-deadline pacing (see FramePacer): sleep
+        // overshoot is absorbed by the next slot instead of
+        // drifting the output below target fps, and a spike
+        // resyncs instead of bursting. Spin only the last 1 ms
+        // and only while the CPU is not saturated.
+        let (sleep_for, missed) =
+            pacer.after_tick(Instant::now().duration_since(engine_epoch), frame_dur);
+        if missed > 0 {
+            poison_lock(&stats).dropped_frames += missed;
+        }
+        if sleep_for > Duration::ZERO {
+            let spin = if governor.level == 0 {
+                Duration::from_millis(1)
+            } else {
+                Duration::ZERO
+            };
+            wait_until(Instant::now() + sleep_for, spin);
         }
         outputs.retain(|o| {
             o.muxer.is_some()
@@ -1820,6 +2073,7 @@ fn run_engine(
                 || profile.replay_secs > 0
         });
     }
+    publish_perf_level(0);
     finish_outputs(&mut outputs, &stats);
 }
 
@@ -2008,19 +2262,165 @@ mod tests {
             assert_eq!(g.update(50.0), 0);
         }
         assert!(!g.skip_video(2, false));
-        // Saturated: steps up after sustained heat.
-        for _ in 0..200 {
+        assert!(!g.shed_non_live());
+        // Saturated: level 1 first (non-LIVE only, LIVE intact),
+        // only deeper saturation sheds LIVE frames.
+        let mut saw_level1_without_live_shed = false;
+        for _ in 0..400 {
             g.update(120.0);
+            if g.level == 1 {
+                assert!(g.shed_non_live());
+                assert!(!(0..6).any(|i| g.skip_video(i, false)));
+                saw_level1_without_live_shed = true;
+            }
         }
-        assert!(g.level >= 1);
-        assert!(g.skip_video(2, false) || g.skip_video(1, false));
-        // Keyframes never shed.
+        assert!(saw_level1_without_live_shed);
+        assert_eq!(g.level, 3);
+        assert!(g.skip_video(1, false));
+        // Keyframes never shed, at any level.
+        assert!(!g.skip_video(1, true));
         assert!(!g.skip_video(2, true));
-        // Recovery needs sustained headroom.
-        for _ in 0..600 {
+        // Recovery needs sustained headroom, steps back down.
+        for _ in 0..1200 {
             g.update(40.0);
         }
         assert_eq!(g.level, 0);
+        assert!(!g.shed_non_live());
+    }
+
+    #[test]
+    fn governor_level_patterns() {
+        let mut g = PerfGovernor::default();
+        g.level = 1;
+        assert!(!(0..9).any(|i| g.skip_video(i, false)), "L1 must not shed LIVE");
+        g.level = 2;
+        let kept: Vec<u64> = (0..6).filter(|i| !g.skip_video(*i, false)).collect();
+        assert_eq!(kept, vec![0, 1, 3, 4], "L2 encodes 2 of 3");
+        g.level = 3;
+        let kept: Vec<u64> = (0..6).filter(|i| !g.skip_video(*i, false)).collect();
+        assert_eq!(kept, vec![0, 2, 4], "L3 encodes every other");
+    }
+
+    #[test]
+    fn pacer_steady_30fps_and_overshoot_absorbed() {
+        let d = Duration::from_micros(33_333);
+        let mut p = FramePacer::default();
+        // Tick work 10 ms, sleep wakes exactly: period = d.
+        let mut t = Duration::ZERO;
+        for _ in 0..10 {
+            p.begin_tick(t, d);
+            let (sleep, missed) = p.after_tick(t + Duration::from_millis(10), d);
+            assert_eq!(missed, 0);
+            t += Duration::from_millis(10) + sleep;
+        }
+        assert_eq!(t, d * 10);
+        // Sleep overshoot 5 ms once: next sleep shortens by 5 ms,
+        // grid (and long-run fps) unchanged.
+        p.begin_tick(t, d);
+        let (sleep, _) = p.after_tick(t + Duration::from_millis(10), d);
+        t += Duration::from_millis(10) + sleep + Duration::from_millis(5);
+        p.begin_tick(t, d);
+        let (sleep2, missed) = p.after_tick(t + Duration::from_millis(10), d);
+        assert_eq!(missed, 0);
+        assert_eq!(sleep2, d - Duration::from_millis(15));
+    }
+
+    #[test]
+    fn pacer_spike_resyncs_without_burst() {
+        let d = Duration::from_micros(33_333);
+        let mut p = FramePacer::default();
+        p.begin_tick(Duration::ZERO, d);
+        // 100 ms spike: slots at 33/66/99 ms all missed, no
+        // catch-up burst (next tick immediate once, then full
+        // interval again).
+        let (sleep, missed) = p.after_tick(Duration::from_millis(100), d);
+        assert_eq!(sleep, Duration::ZERO);
+        assert_eq!(missed, 3);
+        let t = Duration::from_millis(100);
+        p.begin_tick(t, d);
+        let (sleep, missed) = p.after_tick(t + Duration::from_millis(10), d);
+        assert_eq!(missed, 0);
+        assert_eq!(sleep, d - Duration::from_millis(10));
+        // Late by less than one frame: immediate next tick, grid kept.
+        let mut p = FramePacer::default();
+        p.begin_tick(Duration::ZERO, d);
+        let (sleep, missed) = p.after_tick(d + Duration::from_millis(5), d);
+        assert_eq!((sleep, missed), (Duration::ZERO, 0));
+        let t = d + Duration::from_millis(5);
+        p.begin_tick(t, d);
+        let (sleep, _) = p.after_tick(t + Duration::from_millis(10), d);
+        assert_eq!(sleep, d - Duration::from_millis(15));
+        // fps change re-anchors.
+        let d60 = Duration::from_micros(16_666);
+        p.begin_tick(t, d60);
+        let (sleep, missed) = p.after_tick(t + Duration::from_millis(5), d60);
+        assert_eq!(missed, 0);
+        assert_eq!(sleep, d60 - Duration::from_millis(5));
+    }
+
+    #[test]
+    fn pacer_pace_from_last_ack_grid() {
+        let d = Duration::from_millis(33);
+        let mut p = FramePacer::default();
+        // First ack immediate, then grid-spaced.
+        assert_eq!(p.pace_from_last(Duration::ZERO, d), Duration::ZERO);
+        assert_eq!(
+            p.pace_from_last(Duration::from_millis(10), d),
+            Duration::from_millis(23)
+        );
+        // Overshoot: ack actually fired at 38 ms, next wait
+        // shortens so the grid (66 ms) is kept.
+        assert_eq!(
+            p.pace_from_last(Duration::from_millis(48), d),
+            Duration::from_millis(18)
+        );
+        // Long idle gap resyncs, no burst.
+        assert_eq!(
+            p.pace_from_last(Duration::from_millis(500), d),
+            Duration::ZERO
+        );
+        // Interval change idle(125) -> speaking(33): next ack is
+        // due 33 ms after the last, not 125.
+        let mut p = FramePacer::default();
+        assert_eq!(
+            p.pace_from_last(Duration::ZERO, Duration::from_millis(125)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            p.pace_from_last(Duration::from_millis(40), Duration::from_millis(33)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn idle_compose_key_order_independent() {
+        // Static scene (Color only) + no speech: key exists and
+        // does not depend on capture-map insertion order; a new
+        // capture frame identity changes it.
+        let mut profile = Profile::default();
+        profile.scenes[0].sources.retain(|s| {
+            matches!(s.kind, crate::model::SourceKind::Color)
+        });
+        if profile.scenes[0].sources.is_empty() {
+            return; // default profile shape changed; key logic covered elsewhere
+        }
+        let scene = &profile.scenes[0];
+        let f1 = Arc::new(Frame::solid(4, 4, [1, 2, 3, 255]));
+        let f2 = Arc::new(Frame::solid(4, 4, [4, 5, 6, 255]));
+        let mut a: HashMap<u64, Arc<Frame>> = HashMap::new();
+        a.insert(7, f1.clone());
+        a.insert(9, f2.clone());
+        let mut b: HashMap<u64, Arc<Frame>> = HashMap::new();
+        b.insert(9, f2.clone());
+        b.insert(7, f1.clone());
+        // Explicit default HUD: the global HUD is mutated by
+        // parallel cohost tests and must not flake this test.
+        let hud = crate::cohost::HudState::default();
+        let ka = idle_compose_key(scene, &a, 0, &hud);
+        assert!(ka.is_some());
+        assert_eq!(ka, idle_compose_key(scene, &b, 0, &hud));
+        b.insert(7, Arc::new(Frame::solid(4, 4, [1, 2, 3, 255])));
+        assert_ne!(ka, idle_compose_key(scene, &b, 0, &hud));
     }
 
     #[test]

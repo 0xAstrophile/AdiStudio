@@ -7,8 +7,6 @@
 //! `redact` strips anything that looks like one as a second line of
 //! defence.
 
-use std::time::Instant;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Pass,
@@ -259,23 +257,18 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
         },
         "Tools > Start Virtual Camera, then check AdiStudio Camera appears in Windows Camera/Chrome/Zoom".into(),
     ));
-    // 1080p60 software-encode benchmark: 30 frames, timed.
-    let bench = benchmark_1080p60();
-    out.push(check(
-        g,
-        "1080p60 encode benchmark (software path)",
-        if bench.1 >= 60.0 {
-            Status::Pass
-        } else if bench.1 >= 30.0 {
-            Status::Warn
-        } else {
-            Status::Fail
-        },
-        format!(
-            "{:.1} fps for 30 frames 1920x1080 ({} bytes). Hardware encoder, when present, is the realtime 1080p60 path; 720p30 stays the low-spec default.",
-            bench.1, bench.0
-        ),
-    ));
+    // RAM/CPU snapshot BEFORE the benchmarks: cpu_percent is
+    // measured between snapshots, so taking it afterwards would
+    // report the benchmark's own CPU burn as if it were the
+    // machine's idle/LIVE load.
+    let mem = crate::memguard::snapshot();
+    // Pipeline-stage benchmarks at the portrait LIVE size
+    // (720x1280): compose, YUV, software encode, JPEG decode,
+    // with frames pre-generated outside the timing. This replaces
+    // the old 1080p60 number, which mutated its frame inside the
+    // timed loop and measured a format this laptop never streams.
+    let bench = crate::perf::run_benchmarks();
+    out.extend(benchmark_checks(&bench));
     let (ram_mb, cpu_s) = self_usage();
     out.push(check(
         g,
@@ -298,9 +291,24 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
     out.push(check(
         g,
         "Memory Guard",
-        Status::Pass,
-        crate::memguard::describe(&crate::memguard::snapshot()),
+        // Unknown RAM is a Warn, not a fake Pass and not a Fail:
+        // the guard simply has nothing to act on.
+        if mem.ram_known() {
+            Status::Pass
+        } else {
+            Status::Warn
+        },
+        if mem.ram_known() {
+            crate::memguard::describe(&mem)
+        } else {
+            format!(
+                "system RAM could not be read on this platform; AdiStudio {:.0} MB, guard {} (process size only)",
+                mem.process_rss_mb(),
+                mem.level().label()
+            )
+        },
     ));
+    out.push(adaptive_snapshot_check(&mem));
     out.push(check(
         g,
         "Recording folder writable",
@@ -460,27 +468,95 @@ fn hw_encoder_checks(
     out
 }
 
-fn benchmark_1080p60() -> (usize, f64) {
-    let start = Instant::now();
-    let mut bytes = 0usize;
-    if let Ok(mut enc) = crate::encode::Encoders::new(1920, 1080, 60, 9000, 128) {
-        // Moving gradient so the encoder does real work.
-        let mut frame = crate::compose::Frame::solid(1920, 1080, [16, 20, 32, 255]);
-        for i in 0..30 {
-            for y in (0..1080).step_by(8) {
-                for x in (0..1920).step_by(8) {
-                    let idx = (y * 1920 + x) * 4;
-                    frame.rgba[idx] = ((x + i * 37) % 256) as u8;
-                    frame.rgba[idx + 1] = ((y + i * 17) % 256) as u8;
-                }
-            }
-            if let Ok(v) = enc.encode_video(&frame, (i as u64) * 1000 / 60, i == 0) {
-                bytes += v.iter().map(|e| e.avcc.len()).sum::<usize>();
-            }
-        }
+/// Benchmark Self-Test lines, split out for unit tests. Each
+/// stage is judged against its share of the 33.3 ms 30 fps frame
+/// budget; the summary line adds compose + software encode (YUV
+/// is already inside encode, never double-counted) so the report
+/// shows whether the software path alone can hold 30 fps on this
+/// laptop, and how much headroom the hardware encoder must add.
+fn benchmark_checks(results: &[crate::perf::BenchResult]) -> Vec<Check> {
+    let g = "Benchmark (720x1280 portrait)";
+    let mut out = Vec::new();
+    for r in results {
+        out.push(check(
+            g,
+            r.name,
+            match r.verdict() {
+                crate::perf::BenchVerdict::Pass => Status::Pass,
+                crate::perf::BenchVerdict::Warn => Status::Warn,
+                crate::perf::BenchVerdict::Fail => Status::Fail,
+            },
+            r.summary(),
+        ));
     }
-    let secs = start.elapsed().as_secs_f64().max(0.001);
-    (bytes, 30.0 / secs)
+    match crate::perf::software_frame_cost_ms(results) {
+        Some(cost) => out.push(check(
+            g,
+            "Benchmark software frame cost (compose + encode)",
+            if cost <= 1000.0 / 30.0 {
+                Status::Pass
+            } else if cost <= 1000.0 / 15.0 {
+                Status::Warn
+            } else {
+                Status::Fail
+            },
+            format!(
+                "{cost:.2} ms of the 33.3 ms 30 fps frame budget on CPU alone (excludes browser stage, UI and audio). Over budget means the hardware encoder is required for smooth 30 fps on this laptop; under budget leaves headroom for the stage."
+            ),
+        )),
+        None => out.push(check(
+            g,
+            "Benchmark software frame cost (compose + encode)",
+            Status::Fail,
+            "compose or software encode benchmark failed; see the stage lines above".into(),
+        )),
+    }
+    out
+}
+
+/// Adaptive recommendation from the RAM/CPU snapshot alone.
+/// Encoder/frame-time signals only exist while streaming, so
+/// those inputs are honestly absent here (never faked as 0);
+/// the live monitor assessment during a LIVE is the full input.
+/// CPU % needs two snapshots to measure, so a first snapshot
+/// reading of 0 is reported as unmeasured, not as idle.
+fn adaptive_snapshot_check(mem: &crate::memguard::MemSnapshot) -> Check {
+    let cpu = if mem.cpu_percent > 0.0 {
+        Some(mem.cpu_percent)
+    } else {
+        None
+    };
+    let decision = crate::perf::desired_level(&crate::perf::PerfInput {
+        cpu_pct: cpu,
+        memory: mem.level(),
+        ..Default::default()
+    });
+    let plan = crate::perf::plan_for_level(decision.level);
+    let reasons = decision.reasons.labels();
+    check(
+        "Hardware",
+        "Adaptive level (RAM/CPU snapshot)",
+        if decision.level >= 2 {
+            Status::Warn
+        } else {
+            Status::Pass
+        },
+        format!(
+            "bottleneck={} cpu={} RAM free {:.0}/{:.0} MB guard={} -> {} reasons=[{}]. Preview sheds first, then stage fps/effects; LIVE quality only at level 3. Encoder/frame-time signals are measured live during streaming, not in this snapshot.",
+            decision.bottleneck.label(),
+            cpu.map(|v| format!("{v:.0}%"))
+                .unwrap_or_else(|| "not measured yet".into()),
+            mem.available_mb(),
+            mem.total_mb(),
+            mem.level().label(),
+            plan.summary(),
+            if reasons.is_empty() {
+                "none".to_string()
+            } else {
+                reasons.join(", ")
+            },
+        ),
+    )
 }
 
 fn self_usage() -> (f64, f64) {
@@ -797,6 +873,69 @@ mod tests {
         );
         assert_eq!(checks[1].status, Status::Fail);
         assert!(checks[1].detail.contains("produced no output"), "{}", checks[1].detail);
+    }
+
+    #[test]
+    fn benchmark_checks_map_verdicts_and_frame_cost() {
+        let mk = |name: &'static str, ms: f32, budget: f32| crate::perf::BenchResult {
+            name,
+            width: crate::perf::BENCH_WIDTH,
+            height: crate::perf::BENCH_HEIGHT,
+            iterations: 30,
+            ms_per_frame: ms,
+            fps: 1000.0 / ms,
+            budget_ms: budget,
+            bytes_out: 0,
+            checksum: 0,
+            detail: "pre-generated".into(),
+        };
+        // Compose+encode = 40 ms: over the 33.3 ms budget, Warn.
+        let results = vec![
+            mk("Benchmark compose", 10.0, 12.0),
+            mk("Benchmark YUV420 conversion", 4.0, 6.0),
+            mk("Benchmark software encode", 30.0, 33.3),
+            mk("Benchmark JPEG decode", 40.0, 16.7),
+        ];
+        let checks = benchmark_checks(&results);
+        assert_eq!(checks.len(), 5);
+        assert!(checks.iter().all(|c| c.group == "Benchmark (720x1280 portrait)"));
+        assert_eq!(checks[0].status, Status::Pass);
+        assert_eq!(checks[3].status, Status::Fail, "JPEG 40ms > 2x budget");
+        assert!(checks[3].detail.contains("720x1280"), "{}", checks[3].detail);
+        assert_eq!(checks[4].status, Status::Warn);
+        assert!(checks[4].detail.contains("40.00 ms of the 33.3 ms"), "{}", checks[4].detail);
+        // A failed stage makes the frame-cost line Fail, not a
+        // silently smaller sum.
+        let mut failed = results.clone();
+        failed[2].ms_per_frame = f32::INFINITY;
+        let checks = benchmark_checks(&failed);
+        assert_eq!(checks[4].status, Status::Fail);
+    }
+
+    #[test]
+    fn adaptive_snapshot_check_is_honest_about_unmeasured_cpu() {
+        const MB: u64 = 1024 * 1024;
+        let calm = crate::memguard::MemSnapshot {
+            total_bytes: 8192 * MB,
+            available_bytes: 4096 * MB,
+            process_rss_bytes: 300 * MB,
+            cpu_percent: 0.0, // first snapshot: unmeasured
+        };
+        let c = adaptive_snapshot_check(&calm);
+        assert_eq!(c.status, Status::Pass);
+        assert!(c.detail.contains("cpu=not measured yet"), "{}", c.detail);
+        assert!(c.detail.contains("level 0"), "{}", c.detail);
+        let tight = crate::memguard::MemSnapshot {
+            total_bytes: 8192 * MB,
+            available_bytes: 256 * MB,
+            process_rss_bytes: 300 * MB,
+            cpu_percent: 75.0,
+        };
+        let c = adaptive_snapshot_check(&tight);
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.contains("bottleneck=RAM"), "{}", c.detail);
+        assert!(c.detail.contains("level 2"), "{}", c.detail);
+        assert!(c.detail.contains("LIVE preset steps down 0"), "{}", c.detail);
     }
 
     #[test]

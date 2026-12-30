@@ -3,6 +3,22 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.52
+- Master improvement list round (Ryzen 3 3200U / Vega 3):
+  absolute-deadline frame pacing for stable 30 fps output,
+  governor sheds preview/stage/effects before LIVE frames,
+  browser stage base64 no longer copied per frame, compose
+  buffer pool + scratch reuse, conversion threads capped on
+  4-thread laptops.
+- Smart adaptive monitor + Self-Test benchmarks (compose,
+  YUV, software encode, JPEG) with honest budgets; software
+  encode WARN/FAIL on low-spec is expected, AMF is the path.
+- Audio: silent mic treated as absent (no RNNoise), soft
+  limiter on the final mix bus, zero steady-state callback
+  allocation. RTMP adaptive send policy by queue latency
+  with hysteresis; audio/keyframes never shed.
+- Scene transitions smoothstep easing, wall-clock delta-time.
+
 ## 1.0.51
 - TikTok LIVE core engine stream path, AdiStudio native:
   the Setup now has a checked-by-default component

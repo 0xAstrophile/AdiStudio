@@ -13,20 +13,94 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-impl Frame {
-    pub fn new(width: u32, height: u32) -> Self {
+impl Default for Frame {
+    fn default() -> Self {
         Self {
-            width,
-            height,
-            rgba: vec![0; (width * height * 4) as usize],
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
         }
     }
-    pub fn solid(width: u32, height: u32, c: [u8; 4]) -> Self {
-        let mut f = Self::new(width, height);
-        for px in f.rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&c);
+}
+
+// 1.0.52 frame-buffer pool: dropping a large frame returns its
+// allocation to a small thread-local pool (max 2), and
+// resize_to reuses it. Preview compose (UI thread) and capture
+// frames otherwise allocate + free multi-MB buffers at frame
+// rate, competing with the LIVE on a 2-core laptop. Buffers
+// are fully repainted by every consumer (render fills the
+// background; Frame::new zeroes), so no stale pixels leak.
+thread_local! {
+    static FRAME_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if self.rgba.len() >= 256 * 1024 {
+            let buf = std::mem::take(&mut self.rgba);
+            let _ = FRAME_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 2 {
+                    pool.push(buf);
+                }
+            });
         }
+    }
+}
+
+impl Frame {
+    pub fn new(width: u32, height: u32) -> Self {
+        let mut f = Self::default();
+        f.resize_to(width, height);
+        f.rgba.fill(0);
         f
+    }
+    pub fn solid(width: u32, height: u32, c: [u8; 4]) -> Self {
+        let mut f = Self::default();
+        f.resize_to(width, height);
+        f.fill_solid(c);
+        f
+    }
+    /// Resize reusing the existing allocation when capacity allows
+    /// (1.0.52 scratch frames: the engine composes into the same
+    /// buffer every tick instead of allocating + zeroing a fresh
+    /// multi-MB frame at output fps). Contents are NOT preserved
+    /// semantically; callers repaint fully (render_scene_in_into
+    /// fills the background first).
+    pub fn resize_to(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        let needed = (width * height * 4) as usize;
+        if self.rgba.capacity() < needed {
+            // Take a pooled buffer that fits, if one is waiting.
+            let pooled = FRAME_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                pool.iter()
+                    .position(|b| b.capacity() >= needed)
+                    .map(|i| pool.swap_remove(i))
+            });
+            if let Ok(Some(buf)) = pooled {
+                self.rgba = buf;
+            }
+        }
+        self.rgba.resize(needed, 0);
+    }
+    /// Fill every pixel with one colour via exponential memcpy
+    /// (fill 1 px, copy 4->8->16... bytes) instead of a per-pixel
+    /// loop over the whole canvas every frame.
+    pub fn fill_solid(&mut self, c: [u8; 4]) {
+        let n = self.rgba.len() / 4 * 4;
+        if n == 0 {
+            return;
+        }
+        self.rgba[..4].copy_from_slice(&c);
+        let mut filled = 4;
+        while filled < n {
+            let take = filled.min(n - filled);
+            self.rgba.copy_within(0..take, filled);
+            filled += take;
+        }
     }
     /// Empty frame at an output preset's canvas size for one orientation.
     pub fn for_output(preset: OutputPreset, orientation: Orientation) -> Self {
@@ -276,14 +350,33 @@ fn apply_filters(px: &mut [f32; 4], src: &Source, lut: Option<&Lut>) {
 
 /// Draw `img` into `dst` rect (in dst pixels), honoring crop/flip/opacity/filters.
 fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) {
+    blit_cropped(
+        dst,
+        img,
+        rect,
+        src,
+        (src.crop_l, src.crop_r, src.crop_t, src.crop_b),
+    )
+}
+
+/// Blit with an explicit crop (l, r, t, b) instead of the source's
+/// own: the Adi AI stage zoom-crops her head frame this way
+/// without cloning the whole Source (strings + children) per frame.
+fn blit_cropped(
+    dst: &mut Frame,
+    img: &Frame,
+    rect: (f32, f32, f32, f32),
+    src: &Source,
+    crop: (f32, f32, f32, f32),
+) {
     let (dx, dy, dw, dh) = rect;
     if dw < 1.0 || dh < 1.0 || img.width == 0 || img.height == 0 {
         return;
     }
-    let crop_l = src.crop_l.clamp(0.0, 0.9);
-    let crop_r = src.crop_r.clamp(0.0, 0.9);
-    let crop_t = src.crop_t.clamp(0.0, 0.9);
-    let crop_b = src.crop_b.clamp(0.0, 0.9);
+    let crop_l = crop.0.clamp(0.0, 0.9);
+    let crop_r = crop.1.clamp(0.0, 0.9);
+    let crop_t = crop.2.clamp(0.0, 0.9);
+    let crop_b = crop.3.clamp(0.0, 0.9);
     let sx0 = crop_l * img.width as f32;
     let sx1 = (1.0 - crop_r) * img.width as f32;
     let sy0 = crop_t * img.height as f32;
@@ -314,14 +407,22 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
         && src.beauty_warmth == 0.0
         && src.beauty_smooth == 0.0;
     if plain {
-        let cols: Vec<usize> = (x_start..x_end)
-            .map(|xx| {
-                let mut u = (xx as f32 + 0.5 - dx) / dw;
-                if src.flip_h { u = 1.0 - u; }
-                let sx = (sx0 + u.clamp(0.0, 0.999_999) * (sx1 - sx0)) as u32;
-                sx.min(img.width - 1) as usize
-            })
-            .collect();
+        // 1.0.52: column map in a thread-local scratch buffer
+        // (capacity retained across frames) instead of a fresh
+        // Vec allocation per blit per frame. Plain blit never
+        // recurses while the map is in use, so take/return is safe.
+        thread_local! {
+            static BLIT_COLS: std::cell::RefCell<Vec<usize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut cols = BLIT_COLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        cols.clear();
+        cols.extend((x_start..x_end).map(|xx| {
+            let mut u = (xx as f32 + 0.5 - dx) / dw;
+            if src.flip_h { u = 1.0 - u; }
+            let sx = (sx0 + u.clamp(0.0, 0.999_999) * (sx1 - sx0)) as u32;
+            sx.min(img.width - 1) as usize
+        }));
         // 1.0.39: upscaling (stage 540x960 -> output 720x1280)
         // repeats source rows; copy the previous destination row
         // with one memcpy instead of re-mapping every pixel.
@@ -362,6 +463,7 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
                 }
             }
         }
+        BLIT_COLS.with(|c| *c.borrow_mut() = cols);
         return;
     }
     // Resolve LUT once per source/frame, not hash+lock per pixel.
@@ -559,6 +661,7 @@ pub fn render_scene(
 /// Source rects are normalized, so the same scene composes identically at
 /// 720p and 1080p; only the raster size changes. Dual output calls this
 /// once per orientation with the same preset.
+#[allow(dead_code)] // kept API; engine uses the _into scratch variant
 pub fn render_scene_output(
     scene: &Scene,
     all_scenes: &[Scene],
@@ -568,8 +671,36 @@ pub fn render_scene_output(
     images: &mut ImageCache,
     chatbox_message_limit: u32,
 ) -> Frame {
+    let mut dst = Frame::default();
+    render_scene_output_into(
+        scene,
+        all_scenes,
+        preset,
+        orientation,
+        capture_frames,
+        images,
+        chatbox_message_limit,
+        &mut dst,
+    );
+    dst
+}
+
+/// 1.0.52: render into a caller-owned scratch frame (engine hot
+/// path). Pixel-identical to render_scene_output; the buffer
+/// allocation is reused across ticks.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_output_into(
+    scene: &Scene,
+    all_scenes: &[Scene],
+    preset: OutputPreset,
+    orientation: Orientation,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+    chatbox_message_limit: u32,
+    dst: &mut Frame,
+) {
     let (width, height) = preset.canvas_size(orientation);
-    render_scene_in(
+    render_scene_in_into(
         scene,
         all_scenes,
         width,
@@ -577,6 +708,7 @@ pub fn render_scene_output(
         capture_frames,
         images,
         chatbox_message_limit,
+        dst,
     )
 }
 
@@ -590,17 +722,43 @@ pub fn render_scene_in(
     images: &mut ImageCache,
     chatbox_message_limit: u32,
 ) -> Frame {
-    let mut dst = Frame::solid(width, height, [8, 9, 14, 255]);
+    let mut dst = Frame::default();
+    render_scene_in_into(
+        scene,
+        all_scenes,
+        width,
+        height,
+        capture_frames,
+        images,
+        chatbox_message_limit,
+        &mut dst,
+    );
+    dst
+}
+
+/// Scratch-buffer variant of render_scene_in (see above).
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_in_into(
+    scene: &Scene,
+    all_scenes: &[Scene],
+    width: u32,
+    height: u32,
+    capture_frames: &HashMap<u64, Arc<Frame>>,
+    images: &mut ImageCache,
+    chatbox_message_limit: u32,
+    dst: &mut Frame,
+) {
+    dst.resize_to(width, height);
+    dst.fill_solid([8, 9, 14, 255]);
     render_sources(
         &scene.sources,
         all_scenes,
-        &mut dst,
+        dst,
         capture_frames,
         images,
         0,
         chatbox_message_limit,
     );
-    dst
 }
 
 fn render_sources(
@@ -1134,8 +1292,13 @@ fn draw_avatar_photo(dst: &mut Frame, cx: f32, cy: f32, r: f32, user: &str, url:
 /// card on top, giant wireframe head, karaoke caption, recent chat
 /// bottom-left, real gift prompts on the right while the comment
 /// reader is connected.
-fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), frame: Option<&Frame>) {
-    let hud = crate::cohost::hud();
+fn draw_cohost_head(
+    dst: &mut Frame,
+    src: &Source,
+    rect: (f32, f32, f32, f32),
+    frame: Option<&Frame>,
+    hud: &crate::cohost::HudState,
+) {
     let (dx, dy, dw, dh) = rect;
     if dw < 80.0 || dh < 80.0 {
         return;
@@ -1194,12 +1357,14 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
         // cropped (x 16.6%..88.6%, y 22.4%..94.4%) and placed in a
         // 0.828-scale sub-rect so the gift menu on the right has its
         // own column instead of overlapping the head.
-        let mut zoomed = src.clone();
-        zoomed.crop_l = src.crop_l + 0.166 * (1.0 - src.crop_l - src.crop_r);
-        zoomed.crop_r = src.crop_r + 0.114 * (1.0 - src.crop_l - src.crop_r);
-        zoomed.crop_t = src.crop_t + 0.224 * (1.0 - src.crop_t - src.crop_b);
-        zoomed.crop_b = src.crop_b + 0.056 * (1.0 - src.crop_t - src.crop_b);
-        blit(dst, img, (dx - dw * 0.030 + sway, dy + dh * 0.060, dw * 0.900, dh * 0.900), &zoomed);
+        // 1.0.52: explicit crop, no per-frame Source clone.
+        let zoom_crop = (
+            src.crop_l + 0.166 * (1.0 - src.crop_l - src.crop_r),
+            src.crop_r + 0.114 * (1.0 - src.crop_l - src.crop_r),
+            src.crop_t + 0.224 * (1.0 - src.crop_t - src.crop_b),
+            src.crop_b + 0.056 * (1.0 - src.crop_t - src.crop_b),
+        );
+        blit_cropped(dst, img, (dx - dw * 0.030 + sway, dy + dh * 0.060, dw * 0.900, dh * 0.900), src, zoom_crop);
         // Fade the sub-rect right/bottom edges into the stage
         // background so no vertical seam shows where her page ends.
         let edge_x = dx + dw * 0.870 + sway;
@@ -1612,18 +1777,25 @@ fn draw_cohost_head(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), f
 /// AI Co-host display dispatch: full-screen wireframe head host
 /// (default) or the small corner ring overlay.
 fn draw_cohost(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32), frame: Option<&Frame>) {
-    if crate::cohost::hud().style == "ring" {
-        draw_cohost_ring(dst, src, rect);
+    // 1.0.52: one hud() snapshot per compose (it clones ~20
+    // strings); previously dispatch + head/ring each cloned one.
+    let hud = crate::cohost::hud();
+    if hud.style == "ring" {
+        draw_cohost_ring(dst, src, rect, &hud);
     } else {
-        draw_cohost_head(dst, src, rect, frame);
+        draw_cohost_head(dst, src, rect, frame, &hud);
     }
 }
 
 /// AI Co-host HUD (ring style): code-drawn flat hologram ring face,
 /// mouth/level follows speech, caption + viewer, honest AI badge,
 /// gift burst.
-fn draw_cohost_ring(dst: &mut Frame, src: &Source, rect: (f32, f32, f32, f32)) {
-    let hud = crate::cohost::hud();
+fn draw_cohost_ring(
+    dst: &mut Frame,
+    src: &Source,
+    rect: (f32, f32, f32, f32),
+    hud: &crate::cohost::HudState,
+) {
     let (dx, dy, dw, dh) = rect;
     if dw < 40.0 || dh < 40.0 { return; }
     let put = |dst: &mut Frame, x: i32, y: i32, c: [u8; 4]| {
@@ -1807,60 +1979,120 @@ pub fn slideshow_current(folder: &str) -> Option<String> {
 }
 
 /// Cross-fade two frames (transition). t in 0..1.
+#[allow(dead_code)] // kept API; engine uses the _into scratch variant
 pub fn blend(a: &Frame, b: &Frame, t: f32) -> Frame {
-    assert_eq!(a.width, b.width);
-    assert_eq!(a.height, b.height);
-    let t = t.clamp(0.0, 1.0);
-    let mut out = Frame::new(a.width, a.height);
-    for i in 0..out.rgba.len() {
-        out.rgba[i] = (a.rgba[i] as f32 * (1.0 - t) + b.rgba[i] as f32 * t).round() as u8;
-    }
+    let mut out = Frame::default();
+    blend_into(a, b, t, &mut out);
     out
 }
 
+/// 1.0.52 scratch-buffer blend: identical math, reused allocation.
+pub fn blend_into(a: &Frame, b: &Frame, t: f32, out: &mut Frame) {
+    assert_eq!(a.width, b.width);
+    assert_eq!(a.height, b.height);
+    let t = t.clamp(0.0, 1.0);
+    out.resize_to(a.width, a.height);
+    // Integer weights (256 steps) instead of float per byte; the
+    // result differs from the float version by at most 1 LSB,
+    // invisible mid-transition and only while transitioning.
+    let wb = (t * 256.0).round() as u32;
+    let wa = 256 - wb;
+    for ((o, &av), &bv) in out.rgba.iter_mut().zip(&a.rgba).zip(&b.rgba) {
+        *o = ((av as u32 * wa + bv as u32 * wb + 128) >> 8) as u8;
+    }
+}
+
 /// Scene transition frame. t in 0..1: 0 = old scene, 1 = new scene.
+#[allow(dead_code)] // kept API; engine uses the _into scratch variant
 pub fn transition_frame(kind: crate::model::TransitionKind, a: &Frame, b: &Frame, t: f32) -> Frame {
+    let mut out = Frame::default();
+    transition_frame_into(kind, a, b, t, &mut out);
+    out
+}
+
+/// Scratch-buffer transition (engine hot path). Cut copies b;
+/// FadeToColor blends against a constant instead of allocating a
+/// full black frame; Swipe/Slide copy whole row spans.
+pub fn transition_frame_into(
+    kind: crate::model::TransitionKind,
+    a: &Frame,
+    b: &Frame,
+    t: f32,
+    out: &mut Frame,
+) {
     use crate::model::TransitionKind as K;
     let t = t.clamp(0.0, 1.0);
+    out.resize_to(a.width, a.height);
     match kind {
-        K::Cut => b.clone(),
-        K::Fade => blend(a, b, t),
+        K::Cut => out.rgba.copy_from_slice(&b.rgba),
+        K::Fade => blend_into(a, b, t, out),
         K::FadeToColor => {
-            let black = Frame::solid(a.width, a.height, [0, 0, 0, 255]);
-            if t < 0.5 {
-                blend(a, &black, t * 2.0)
-            } else {
-                blend(&black, b, (t - 0.5) * 2.0)
+            // Same curve as blending a<->black<->b, no black frame.
+            let (src, k) = if t < 0.5 { (a, 1.0 - t * 2.0) } else { (b, (t - 0.5) * 2.0) };
+            let w = (k * 256.0).round() as u32;
+            for (o, &sv) in out.rgba.iter_mut().zip(&src.rgba) {
+                *o = ((sv as u32 * w + 128) >> 8) as u8;
+            }
+            // Alpha channel: black frame alpha was 255 and both
+            // scenes are opaque, so alpha stays 255.
+            for px in out.rgba.chunks_exact_mut(4) {
+                px[3] = 255;
             }
         }
         K::Swipe => {
-            let mut out = a.clone();
-            let cut = (a.width as f32 * t) as u32;
-            for y in 0..a.height {
-                for x in 0..cut.min(a.width) {
-                    let i = ((y * a.width + x) * 4) as usize;
-                    out.rgba[i..i + 4].copy_from_slice(&b.rgba[i..i + 4]);
-                }
+            out.rgba.copy_from_slice(&a.rgba);
+            let cut = ((a.width as f32 * t) as usize).min(a.width as usize);
+            let stride = a.width as usize * 4;
+            for y in 0..a.height as usize {
+                let row = y * stride;
+                out.rgba[row..row + cut * 4].copy_from_slice(&b.rgba[row..row + cut * 4]);
             }
-            out
         }
         K::Slide => {
             // New scene slides in from the right over the old one.
-            let mut out = a.clone();
+            out.rgba.copy_from_slice(&a.rgba);
             let shift = ((1.0 - t) * a.width as f32) as i64;
-            for y in 0..a.height {
-                for x in 0..a.width {
-                    let sx = x as i64 - shift;
-                    if sx >= 0 && sx < a.width as i64 {
-                        let di = ((y * a.width + x) * 4) as usize;
-                        let si = ((y * a.width + sx as u32) * 4) as usize;
-                        out.rgba[di..di + 4].copy_from_slice(&b.rgba[si..si + 4]);
-                    }
+            let stride = a.width as usize * 4;
+            if shift < a.width as i64 {
+                let dst_x = shift.max(0) as usize;
+                let src_x = (-shift).max(0) as usize;
+                let span = (a.width as usize - dst_x).min(a.width as usize - src_x);
+                for y in 0..a.height as usize {
+                    let row = y * stride;
+                    out.rgba[row + dst_x * 4..row + (dst_x + span) * 4]
+                        .copy_from_slice(&b.rgba[row + src_x * 4..row + (src_x + span) * 4]);
                 }
             }
-            out
         }
     }
+}
+
+/// 1.0.52: how many threads a colour conversion may use. The
+/// target laptop is 2 cores / 4 threads already running the
+/// browser stage, UI, audio and encoder; spawning 3 extra
+/// conversion threads every frame oversubscribes it and turns
+/// into frame-time spikes. Cap at 2 there, scale up only on
+/// genuinely wider machines. Pure, unit-tested.
+pub(crate) fn conversion_threads(available: usize, pixels: usize, row_pairs: usize) -> usize {
+    if pixels < 540 * 960 || row_pairs < 64 {
+        return 1;
+    }
+    match available {
+        0 | 1 => 1,
+        2..=4 => 2,
+        5..=7 => 3,
+        _ => 4,
+    }
+}
+
+fn conversion_threads_now(w: usize, h: usize) -> usize {
+    conversion_threads(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        w * h,
+        h / 2,
+    )
 }
 
 /// RGBA -> YUV420 planar (BT.601 limited range), for H.264 encoders.
@@ -1883,31 +2115,22 @@ pub fn rgba_to_yuv420_into(frame: &Frame, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &
     v.resize((w / 2) * (h / 2), 0);
     // 1.0.39: split row-pair bands across cores. YUV was ~2.9 ms
     // of the ~6-8 ms encode path at 720x1280 single-threaded;
-    // a Ryzen 3 has 4 cores and the bands are independent.
+    // bands are independent (thread cap: conversion_threads).
     let pairs = h / 2;
-    let threads = if w * h >= 540 * 960 && pairs >= 64 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4)
-    } else {
-        1
-    };
+    let threads = conversion_threads_now(w, h);
     if threads <= 1 {
         yuv420_band(&frame.rgba, y, u, v, w);
         return;
     }
     let band = pairs.div_ceil(threads);
-    let px_bands: Vec<&[u8]> = frame.rgba.chunks(band * 2 * w * 4).collect();
-    let y_bands: Vec<&mut [u8]> = y.chunks_mut(band * 2 * w).collect();
-    let u_bands: Vec<&mut [u8]> = u.chunks_mut(band * (w / 2)).collect();
-    let v_bands: Vec<&mut [u8]> = v.chunks_mut(band * (w / 2)).collect();
+    // Band iterators zipped directly: no Vec collects per frame.
     std::thread::scope(|scope| {
-        for (((px, yb), ub), vb) in px_bands
-            .into_iter()
-            .zip(y_bands)
-            .zip(u_bands)
-            .zip(v_bands)
+        for (((px, yb), ub), vb) in frame
+            .rgba
+            .chunks(band * 2 * w * 4)
+            .zip(y.chunks_mut(band * 2 * w))
+            .zip(u.chunks_mut(band * (w / 2)))
+            .zip(v.chunks_mut(band * (w / 2)))
         {
             scope.spawn(move || yuv420_band(px, yb, ub, vb, w));
         }
@@ -2307,24 +2530,19 @@ pub fn rgba_to_nv12_into(frame: &Frame, out: &mut Vec<u8>) {
     // including odd sizes, where the last row/column and the
     // spare UV bytes stay untouched exactly as before.
     let pairs = h / 2;
-    let threads = if w * h >= 540 * 960 && pairs >= 64 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4)
-    } else {
-        1
-    };
+    let threads = conversion_threads_now(w, h);
     if threads <= 1 {
         nv12_band(&frame.rgba, y, uv, w);
         return;
     }
     let band = pairs.div_ceil(threads);
-    let px_bands: Vec<&[u8]> = frame.rgba.chunks(band * 2 * w * 4).collect();
-    let y_bands: Vec<&mut [u8]> = y.chunks_mut(band * 2 * w).collect();
-    let uv_bands: Vec<&mut [u8]> = uv.chunks_mut(band * w).collect();
     std::thread::scope(|scope| {
-        for ((px, yb), uvb) in px_bands.into_iter().zip(y_bands).zip(uv_bands) {
+        for ((px, yb), uvb) in frame
+            .rgba
+            .chunks(band * 2 * w * 4)
+            .zip(y.chunks_mut(band * 2 * w))
+            .zip(uv.chunks_mut(band * w))
+        {
             scope.spawn(move || nv12_band(px, yb, uvb, w));
         }
     });
@@ -2599,6 +2817,115 @@ mod perf_1041_tests {
             let (y, uv) = want.split_at_mut(wu * hu);
             nv12_band(&f.rgba, y, uv, wu);
             assert_eq!(got, want, "nv12 {w}x{h} differs from serial");
+        }
+    }
+
+    #[test]
+    fn conversion_threads_capped_on_2c4t() {
+        // Her laptop: 4 logical threads already shared with
+        // browser/UI/audio/encoder -> at most 2 for conversion.
+        assert_eq!(conversion_threads(4, 720 * 1280, 640), 2);
+        assert_eq!(conversion_threads(2, 720 * 1280, 640), 2);
+        assert_eq!(conversion_threads(1, 720 * 1280, 640), 1);
+        assert_eq!(conversion_threads(8, 720 * 1280, 640), 4);
+        // Small frames never spawn.
+        assert_eq!(conversion_threads(8, 320 * 240, 120), 1);
+        assert_eq!(conversion_threads(8, 720 * 1280, 32), 1);
+    }
+
+    #[test]
+    fn fill_solid_and_scratch_render_pixel_identical() {
+        for (w, h) in [(1u32, 1u32), (3, 2), (64, 48), (721, 127)] {
+            let f = Frame::solid(w, h, [9, 80, 200, 255]);
+            assert!(f.rgba.chunks_exact(4).all(|px| px == [9, 80, 200, 255]));
+        }
+        // Scratch render reuses capacity and matches fresh render,
+        // including after a size change down and back up.
+        let p = crate::model::Profile::default();
+        let mut cache = ImageCache::new();
+        let want = render_scene(&p.scenes[0], 320, 240, &HashMap::new(), &mut cache, 30);
+        let mut scratch = Frame::default();
+        render_scene_in_into(
+            &p.scenes[0],
+            std::slice::from_ref(&p.scenes[0]),
+            320,
+            240,
+            &HashMap::new(),
+            &mut cache,
+            30,
+            &mut scratch,
+        );
+        assert_eq!(scratch.rgba, want.rgba);
+        let cap = scratch.rgba.capacity();
+        render_scene_in_into(
+            &p.scenes[0],
+            std::slice::from_ref(&p.scenes[0]),
+            160,
+            120,
+            &HashMap::new(),
+            &mut cache,
+            30,
+            &mut scratch,
+        );
+        assert_eq!(scratch.rgba.len(), 160 * 120 * 4);
+        render_scene_in_into(
+            &p.scenes[0],
+            std::slice::from_ref(&p.scenes[0]),
+            320,
+            240,
+            &HashMap::new(),
+            &mut cache,
+            30,
+            &mut scratch,
+        );
+        assert_eq!(scratch.rgba, want.rgba);
+        assert_eq!(scratch.rgba.capacity(), cap, "buffer must be reused");
+    }
+
+    #[test]
+    fn frame_pool_reuses_dropped_buffer() {
+        let ptr = {
+            let f = Frame::solid(720, 1280, [1, 2, 3, 255]);
+            f.rgba.as_ptr()
+        }; // dropped -> pooled
+        let mut g = Frame::default();
+        g.resize_to(720, 1280);
+        assert_eq!(g.rgba.as_ptr(), ptr, "pooled buffer must be reused");
+        g.fill_solid([7, 7, 7, 255]);
+        assert!(g.rgba.chunks_exact(4).all(|px| px == [7, 7, 7, 255]));
+        // Frame::new still zeroes even on a pooled buffer.
+        drop(g);
+        let z = Frame::new(720, 1280);
+        assert!(z.rgba.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn transition_into_matches_kinds_and_reuses() {
+        use crate::model::TransitionKind as K;
+        let mut a = patterned(64, 48);
+        for px in a.rgba.chunks_exact_mut(4) {
+            px[3] = 255; // composed scenes are opaque
+        }
+        let b = Frame::solid(64, 48, [200, 30, 90, 255]);
+        let mut out = Frame::default();
+        for kind in [K::Cut, K::Fade, K::FadeToColor, K::Swipe, K::Slide] {
+            for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                transition_frame_into(kind, &a, &b, t, &mut out);
+                assert_eq!((out.width, out.height), (64, 48));
+                assert!(out.rgba.chunks_exact(4).all(|px| px[3] == 255), "{kind:?} t={t}");
+                if t == 1.0 && kind != K::FadeToColor {
+                    assert_eq!(out.rgba, b.rgba, "{kind:?} at t=1 must be b");
+                }
+                if t == 0.0 && kind != K::Cut && kind != K::FadeToColor {
+                    assert_eq!(out.rgba, a.rgba, "{kind:?} at t=0 must be a");
+                }
+            }
+        }
+        // Fade midpoint is the average within 1 LSB.
+        transition_frame_into(K::Fade, &a, &b, 0.5, &mut out);
+        for i in 0..out.rgba.len() {
+            let avg = (a.rgba[i] as i32 + b.rgba[i] as i32) / 2;
+            assert!((out.rgba[i] as i32 - avg).abs() <= 1);
         }
     }
 }

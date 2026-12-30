@@ -27,6 +27,7 @@ mod mfenc;
 mod model;
 mod mp4;
 mod mux;
+mod perf;
 mod platform;
 mod probe;
 mod rtmp;
@@ -3357,7 +3358,14 @@ impl eframe::App for AdiStudio {
             // the OUTPUT keep full priority (browser stage 30 fps
             // while speaking); only the local preview eases.
             let base = if self.preview_compose_ms > 26.0 { 200 } else { 100 }; // 1.0.38: ~10fps preview while LIVE
-            base.max(guard_cap_ms)
+            // 1.0.52: governor sheds preview first, LIVE quality last.
+            let perf_cap = match self.engine.stats.lock().unwrap().perf_level {
+                0 => 0,
+                1 => 200,
+                2 => 333,
+                _ => 500,
+            };
+            base.max(guard_cap_ms).max(perf_cap)
         } else if preview_dynamic {
             let base = if self.preview_compose_ms > 26.0 { 66 } else { 50 }; // 1.0.38
             base.max(guard_cap_ms)
@@ -3931,8 +3939,8 @@ impl eframe::App for AdiStudio {
                         if stats.perf_level > 0 {
                             ui.label(
                                 egui::RichText::new(self.tr2(
-                                    "CPU saver ON (video eased, audio full)",
-                                    "Hemat CPU aktif (video diringankan, audio tetap penuh)",
+                                    "CPU saver ON (preview/effects eased first, audio full)",
+                                    "Hemat CPU aktif (preview/efek diringankan dulu, audio tetap penuh)",
                                 ))
                                 .color(AMBER)
                                 .size(11.5),

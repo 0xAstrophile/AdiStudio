@@ -27,7 +27,27 @@ impl MemSnapshot {
         }
         self.available_bytes as f32 / self.total_bytes as f32
     }
+    pub fn available_mb(&self) -> f64 {
+        self.available_bytes as f64 / (1024.0 * 1024.0)
+    }
+    pub fn total_mb(&self) -> f64 {
+        self.total_bytes as f64 / (1024.0 * 1024.0)
+    }
+    pub fn process_rss_mb(&self) -> f64 {
+        self.process_rss_bytes as f64 / (1024.0 * 1024.0)
+    }
+    /// True when the platform actually reported system RAM. An
+    /// unread snapshot (total = 0) is "unknown", never "critical":
+    /// degrading the preview because a probe failed would punish
+    /// the user for our measurement gap.
+    pub fn ram_known(&self) -> bool {
+        self.total_bytes > 0
+    }
     pub fn level(&self) -> GuardLevel {
+        if !self.ram_known() {
+            // Only the process-size criteria can still apply.
+            return level_for(u64::MAX, 1.0, self.process_rss_bytes);
+        }
         level_for(
             self.available_bytes,
             self.available_ratio(),
@@ -121,6 +141,16 @@ impl GuardState {
 }
 
 impl GuardLevel {
+    /// Inverse of `severity`, for monitors that store the level
+    /// numerically (see `perf::PerfMonitor`). Out-of-range values
+    /// clamp to Eco: an unknown severity must not read as Normal.
+    pub fn from_severity(severity: u8) -> GuardLevel {
+        match severity {
+            0 => GuardLevel::Normal,
+            1 => GuardLevel::Reduced,
+            _ => GuardLevel::Eco,
+        }
+    }
     /// Ordering for hysteresis: higher = more degraded.
     pub fn severity(self) -> u8 {
         match self {
@@ -423,6 +453,27 @@ mod tests {
         let (t, a) = parse_meminfo("MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\n");
         assert_eq!(t, 16384000 * 1024);
         assert_eq!(a, 8192000 * 1024);
+    }
+    #[test]
+    fn unknown_ram_is_not_critical_but_huge_process_still_is() {
+        // Probe failure (total = 0) must not read as Eco.
+        let unknown = MemSnapshot::default();
+        assert!(!unknown.ram_known());
+        assert_eq!(unknown.level(), GuardLevel::Normal);
+        // A genuinely huge process still trips the guard even when
+        // system RAM could not be read.
+        let huge = MemSnapshot {
+            process_rss_bytes: 2000 * MB,
+            ..Default::default()
+        };
+        assert_eq!(huge.level(), GuardLevel::Eco);
+        assert_eq!(GuardLevel::from_severity(0), GuardLevel::Normal);
+        assert_eq!(GuardLevel::from_severity(1), GuardLevel::Reduced);
+        assert_eq!(GuardLevel::from_severity(2), GuardLevel::Eco);
+        assert_eq!(GuardLevel::from_severity(9), GuardLevel::Eco);
+        for level in [GuardLevel::Normal, GuardLevel::Reduced, GuardLevel::Eco] {
+            assert_eq!(GuardLevel::from_severity(level.severity()), level);
+        }
     }
     #[test]
     fn live_snapshot_sane() {
