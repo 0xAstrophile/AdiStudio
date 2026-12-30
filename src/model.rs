@@ -790,6 +790,10 @@ pub struct Profile {
     pub cohost_template_fallback: bool,
     #[serde(default = "default_cohost_volume")]
     pub cohost_volume: f32,
+    /// Hear Adi AI on this PC's speaker (monitor). Default ON so
+    /// test voice / manual test is audible without LIVE (1.0.55).
+    #[serde(default = "default_cohost_monitor")]
+    pub cohost_monitor: bool,
     /// Wireframe head colour: orange (default) / blue / green / purple.
     #[serde(default = "default_cohost_color")]
     pub cohost_color: String,
@@ -813,6 +817,7 @@ pub fn default_cohost_persona_text() -> String {
 }
 pub fn default_cohost_cooldown() -> u32 { 2 }
 pub fn default_cohost_volume() -> f32 { 1.0 }
+pub fn default_cohost_monitor() -> bool { true }
 pub fn default_cohost_color() -> String { "orange".into() }
 pub fn default_cohost_style() -> String { "head".into() }
 pub fn default_cohost_voice() -> String { "ardi".into() }
@@ -922,6 +927,7 @@ impl Default for Profile {
             cohost_muted: false,
             cohost_template_fallback: false,
             cohost_volume: 1.0,
+            cohost_monitor: true,
             cohost_color: default_cohost_color(),
             cohost_style: default_cohost_style(),
             cohost_voice: default_cohost_voice(),

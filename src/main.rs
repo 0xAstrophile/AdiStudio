@@ -32,12 +32,12 @@ mod platform;
 mod probe;
 mod rtmp;
 mod ui;
+mod ui_panels;
 mod update;
 mod vcam;
 mod webremote;
 
 use capture::Providers;
-use compose::ImageCache;
 use engine::{Engine, EngineCmd};
 use model::{Orientation, OutputPreset, Profile, Source, SourceKind, TransitionKind};
 use std::path::PathBuf;
@@ -192,7 +192,8 @@ struct AdiStudio {
     audio_state: audio::SharedAudio,
     audio_capture: Option<audio::AudioCapture>,
     engine: Engine,
-    images: ImageCache,
+    /// 1.0.54: preview compose worker (owns ImageCache, off UI thread).
+    preview_worker: ui_panels::PreviewWorker,
     selected_source: Option<u64>,
     preview_texture: Option<egui::TextureHandle>,
     program_texture: Option<egui::TextureHandle>,
@@ -356,6 +357,21 @@ struct AdiStudio {
     preview_fps: f32,
     preview_last_upload: Option<Instant>,
     preview_compose_ms: f32,
+    /// 1.0.54: texture-upload time EMA (ms), status bar.
+    preview_upload_ms: f32,
+    /// Per-slot worker request sequence / last applied sequence.
+    preview_seq: [u64; 3],
+    preview_applied_seq: [u64; 3],
+    /// Per-slot last sent full key / scene-only key.
+    preview_sent_key: [Option<u64>; 3],
+    preview_scene_key: [Option<u64>; 3],
+    preview_last_request: [Option<Instant>; 3],
+    /// Which (scene, orientation) each slot currently shows, so
+    /// slots mirroring the preview share its texture/compose.
+    preview_slot_scene: [Option<(usize, Orientation)>; 3],
+    /// 1.0.54: last engine output seq shown in preview + scratch.
+    engine_preview_seq: u64,
+    engine_preview_scratch: compose::Frame,
     show_cohost: bool,
     cohost_queue: cohost::Queue,
     cohost_brain: Option<cohost::Brain>,
@@ -427,7 +443,7 @@ impl AdiStudio {
             audio_state,
             audio_capture,
             engine,
-            images: ImageCache::new(),
+            preview_worker: ui_panels::PreviewWorker::spawn(),
             selected_source: None,
             preview_texture: None,
             program_texture: None,
@@ -588,6 +604,15 @@ impl AdiStudio {
             preview_fps: 0.0,
             preview_last_upload: None,
             preview_compose_ms: 0.0,
+            preview_upload_ms: 0.0,
+            engine_preview_seq: 0,
+            engine_preview_scratch: compose::Frame::default(),
+            preview_seq: [0; 3],
+            preview_applied_seq: [0; 3],
+            preview_sent_key: [None; 3],
+            preview_scene_key: [None; 3],
+            preview_last_request: [None; 3],
+            preview_slot_scene: [None; 3],
             show_cohost: false,
             cohost_queue: cohost::Queue::new(),
             cohost_brain: None,
@@ -754,14 +779,15 @@ impl AdiStudio {
     }
     fn cohost_refresh_brain(&mut self) {
         // Settings edits must not wipe the bounded chat context.
-        let (history, variation) = match self.cohost_brain.as_mut() {
-            Some(b) => (b.take_history(), b.take_variation_state()),
-            None => (Default::default(), Default::default()),
+        let (history, variation, memory) = match self.cohost_brain.as_mut() {
+            Some(b) => (b.take_history(), b.take_variation_state(), Some(b.take_memory_state())),
+            None => (Default::default(), Default::default(), None),
         };
         self.cohost_brain = None;
         let brain = self.cohost_brain();
         brain.restore_history(history);
         brain.restore_variation_state(variation);
+        if let Some(memory) = memory { brain.restore_memory_state(memory); }
     }
     fn cohost_ensure_hud(&mut self) {
         // Head style = the AI is the show: full-screen portrait host
@@ -888,6 +914,7 @@ impl AdiStudio {
         let Some(tts) = &self.tts else { return 0 };
         *tts.volume.lock().unwrap() = self.profile.cohost_volume;
         *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
+        tts.monitor.store(self.profile.cohost_monitor, std::sync::atomic::Ordering::Relaxed);
         let id = tts.speak(text);
         if id != 0 {
             self.cohost_tts_pending.insert(id, (role, Instant::now()));
@@ -1812,9 +1839,15 @@ impl AdiStudio {
                         if self.tts.is_none() {
                             self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
                         }
+                        // Test voice MUST be audible on this PC:
+                        // unmute + monitor ON, volume never zero.
+                        self.profile.cohost_muted = false;
+                        self.profile.cohost_monitor = true;
+                        if self.profile.cohost_volume < 0.5 { self.profile.cohost_volume = 1.0; }
                         if let Some(tts) = &self.tts {
                             *tts.volume.lock().unwrap() = self.profile.cohost_volume;
                             *tts.voice.lock().unwrap() = self.profile.cohost_voice.clone();
+                            tts.monitor.store(true, std::sync::atomic::Ordering::Relaxed);
                             tts.speak("Halo, aku Adi AI. Suaraku harusnya terdengar sekarang.");
                         }
                     }
@@ -1824,6 +1857,33 @@ impl AdiStudio {
                             .text(lbl_vol),
                     );
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let lbl_mon = self.tr2("Hear on this PC speaker", "Dengar di speaker PC ini");
+                    if ui.checkbox(&mut self.profile.cohost_monitor, lbl_mon).changed() {
+                        if let Some(tts) = &self.tts {
+                            tts.monitor.store(self.profile.cohost_monitor, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    if ui.button(self.tr2("Fix speaker", "Perbaiki speaker")).clicked() {
+                        self.profile.cohost_muted = false;
+                        self.profile.cohost_monitor = true;
+                        if self.profile.cohost_volume < 0.5 { self.profile.cohost_volume = 1.0; }
+                        if self.tts.is_none() {
+                            self.tts = Some(extras::TtsQueue::start(self.audio_state.clone()));
+                        }
+                        if let Some(tts) = &self.tts {
+                            tts.monitor.store(true, std::sync::atomic::Ordering::Relaxed);
+                            tts.monitor_out.reopen();
+                        }
+                        self.cohost_status = self.tr2(
+                            "Speaker reopened. Press Test voice - it must sound on this PC.",
+                            "Speaker dibuka ulang. Tekan Tes suara - harus bunyi di PC ini.",
+                        ).into();
+                    }
+                });
+                if let Some(tts) = &self.tts {
+                    ui.label(egui::RichText::new(tts.monitor_out.status()).color(DIM).size(11.5));
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(self.tr2("Gift goal (coins, 0 = hide)", "Target gift goal (koin, 0 = sembunyikan)"));
                     ui.add(egui::DragValue::new(&mut self.profile.cohost_gift_goal).range(0..=1_000_000));
@@ -1969,6 +2029,10 @@ impl AdiStudio {
                     ui.text_edit_singleline(&mut self.cohost_test_text);
                 });
                 if ui.button(self.tr2("Send test comment", "Kirim komentar tes")).clicked() {
+                    // Manual test must be heard locally (Rina test).
+                    self.profile.cohost_muted = false;
+                    self.profile.cohost_monitor = true;
+                    if self.profile.cohost_volume < 0.5 { self.profile.cohost_volume = 1.0; }
                     if !self.profile.cohost_enabled {
                         self.cohost_set_enabled(true);
                     }
@@ -2653,34 +2717,169 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, active: bool) -> eg
 }
 
 impl AdiStudio {
+    /// Upload finished worker frames (UI thread: texture upload
+    /// only, never compose). Stale results (a newer request for the
+    /// slot is already out) are dropped so a drag never flashes
+    /// back to an old position.
+    fn poll_preview_results(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.preview_worker.rx.try_recv() {
+            let slot_idx = (result.slot as usize).min(2);
+            // Results arrive in seq order (single worker); accept
+            // any newer than the last applied. Requiring seq ==
+            // latest sent would freeze the preview during a fast
+            // drag (a newer request is always already out).
+            if result.seq <= self.preview_applied_seq[slot_idx] {
+                continue;
+            }
+            self.preview_applied_seq[slot_idx] = result.seq;
+            self.preview_cache[slot_idx] = Some(result.key);
+            self.preview_compose_ms = ui_panels::ema_ms(self.preview_compose_ms, result.compose_ms);
+            let (w, h) = (result.frame.width, result.frame.height);
+            if w == 0 || h == 0 || result.frame.rgba.len() < (w * h * 4) as usize {
+                continue;
+            }
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                &result.frame.rgba,
+            );
+            let handle_slot = match result.slot {
+                0 => &mut self.preview_texture,
+                1 => &mut self.program_texture,
+                _ => &mut self.detached_texture,
+            };
+            // Upload timing = the texture set/load itself (EMA,
+            // shown next to compose ms in the status bar).
+            let upload_t0 = Instant::now();
+            match handle_slot {
+                Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    *handle_slot = Some(ctx.load_texture(
+                        format!("canvas{}", result.slot),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            let upload_ms = upload_t0.elapsed().as_secs_f32() * 1000.0;
+            self.preview_upload_ms = ui_panels::ema_ms(self.preview_upload_ms, upload_ms);
+            perf::record_upload_ms(upload_ms);
+            if result.slot == 0 {
+                let now = Instant::now();
+                if let Some(prev) = self.preview_last_upload {
+                    let dt = now.duration_since(prev).as_secs_f32();
+                    if dt > 0.001 && dt < 2.0 {
+                        let fps = 1.0 / dt;
+                        self.preview_fps = if self.preview_fps == 0.0 {
+                            fps
+                        } else {
+                            self.preview_fps * 0.8 + fps * 0.2
+                        };
+                    }
+                }
+                self.preview_last_upload = Some(now);
+            }
+        }
+    }
+
+    /// Preview/program/detached texture for a scene. NEVER composes
+    /// on the UI thread (1.0.54): it queues the newest request to
+    /// the preview worker and returns the last uploaded texture
+    /// (a placeholder for the very first frame), so drag/click
+    /// interaction never waits for compose.
     fn render_texture(
         &mut self,
         ctx: &egui::Context,
         scene_idx: usize,
         slot: u8,
         orient: Orientation,
+        panel_long_px: f32,
     ) -> egui::TextureId {
-        let (cw, ch) = orient.canvas_size();
-        // Memory Guard really lowers preview detail under RAM
-        // pressure (output is never degraded).
+        self.poll_preview_results(ctx);
+        let slot_idx = (slot as usize).min(2);
+        let scene_idx = scene_idx.min(self.profile.scenes.len().saturating_sub(1));
+        // Slots showing the same scene+orientation share ONE texture
+        // and ONE compose (detached window mirroring the preview,
+        // studio program == preview): while LIVE this is what stops
+        // main.rs composing the output scene a second time for a
+        // monitor. (The engine does not expose its composed output
+        // frame to main.rs yet; see ui_panels.rs limit note.)
+        if slot != 0
+            && self.preview_slot_scene[0] == Some((scene_idx, orient))
+            && self.preview_texture.is_some()
+        {
+            self.preview_slot_scene[slot_idx] = Some((scene_idx, orient));
+            return self.preview_texture.as_ref().unwrap().id();
+        }
+        self.preview_slot_scene[slot_idx] = Some((scene_idx, orient));
+
+        let (streaming, recording, perf_level) = {
+            let st = self.engine.stats.lock().unwrap();
+            (st.streaming, st.recording, st.perf_level)
+        };
+        let live = streaming || recording;
         let guard_scale = if self.profile.memory_guard_enabled {
             self.guard_state.preview_scale()
         } else {
             1.0
         };
-        // 1.0.37: preview long side 480 (was 640): compose+texture
-        // upload pixels -44% on the low-spec laptop; LIVE output
-        // resolution is untouched.
-        let preview_w = if self.preview_compose_ms > 26.0 { 320.0 } else { 360.0 }; // 1.0.38
-        let scale = preview_w * guard_scale / cw.max(ch) as f32;
-        let w = ((cw as f32 * scale) as u32).max(16);
-        let h = ((ch as f32 * scale) as u32).max(16);
-        let frames = self.providers.frames();
-        let scene = self.profile.scenes[scene_idx].clone();
-        // Dirty-check: static scene + same capture frames = reuse the
-        // uploaded texture instead of compose+upload every repaint.
-        // Animated source kinds bypass the cache.
-        let dynamic = scene.sources.iter().any(|src| {
+        let guard_cap_ms = if self.profile.memory_guard_enabled {
+            match self.guard_state.level() {
+                memguard::GuardLevel::Eco => 200,
+                memguard::GuardLevel::Reduced => 66,
+                memguard::GuardLevel::Normal => 0,
+            }
+        } else {
+            0
+        };
+        let (cw, ch) = orient.canvas_size();
+        let long_side = ui_panels::preview_long_side(
+            panel_long_px,
+            self.preview_compose_ms,
+            guard_scale,
+            live,
+            perf_level,
+        );
+        let scale = long_side / cw.max(ch) as f32;
+        let w = (((cw as f32 * scale) as u32).max(16) / 2) * 2;
+        let h = (((ch as f32 * scale) as u32).max(16) / 2) * 2;
+
+        // 1.0.54: LIVE/record preview = engine output frame
+        // downscaled, scene is NOT composed a second time.
+        if live && scene_idx == self.profile.active_scene {
+            if let Some(out) = self.engine.latest_output_frame() {
+                if out.orientation == orient {
+                    if out.seq != self.engine_preview_seq {
+                        self.engine_preview_seq = out.seq;
+                        compose::downscale_bilinear(&out.frame, w, h, &mut self.engine_preview_scratch);
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize], &self.engine_preview_scratch.rgba);
+                        let t0 = Instant::now();
+                        let handle_slot = match slot {
+                            0 => &mut self.preview_texture,
+                            1 => &mut self.program_texture,
+                            _ => &mut self.detached_texture,
+                        };
+                        match handle_slot {
+                            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+                            None => { *handle_slot = Some(ctx.load_texture(format!("canvas{slot}"), image, egui::TextureOptions::LINEAR)); }
+                        }
+                        let upload_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                        self.preview_upload_ms = ui_panels::ema_ms(self.preview_upload_ms, upload_ms);
+                        perf::record_upload_ms(upload_ms);
+                    }
+                    let handle_slot = match slot {
+                        0 => &self.preview_texture,
+                        1 => &self.program_texture,
+                        _ => &self.detached_texture,
+                    };
+                    if let Some(handle) = handle_slot { return handle.id(); }
+                }
+            }
+        }
+        let scene = &self.profile.scenes[scene_idx];
+        // Time-animated kinds must re-compose on the interval even
+        // when nothing in the scene changed (mouth, counter, chat).
+        let periodic = scene.sources.iter().any(|src| {
             src.visible
                 && matches!(
                     src.kind,
@@ -2695,23 +2894,38 @@ impl AdiStudio {
                         | SourceKind::AiCohost
                 )
         });
-        let cache_key = {
+        let needs_all = ui_panels::scene_needs_all_scenes(&scene.sources, 0);
+        // Scene key: every visual field of every source (recursive),
+        // size, chatbox limit, nested scenes. Frame identity is
+        // folded in separately so an edit (scene key change) can
+        // bypass the video throttle while capture frames cannot.
+        let scene_key = {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
             let mut hasher = DefaultHasher::new();
             scene_idx.hash(&mut hasher);
             (w, h).hash(&mut hasher);
-// Cheap scene signature (was format!("{:?}") of the whole
-            // scene every repaint).
+            self.profile.chatbox_message_limit.hash(&mut hasher);
+            scene.name.hash(&mut hasher);
             for src in &scene.sources {
-                src.id.hash(&mut hasher);
-                src.visible.hash(&mut hasher);
-                ((src.x * 1000.0) as i32).hash(&mut hasher);
-                ((src.y * 1000.0) as i32).hash(&mut hasher);
-                ((src.w * 1000.0) as i32).hash(&mut hasher);
-                ((src.h * 1000.0) as i32).hash(&mut hasher);
-                src.text.hash(&mut hasher);
+                ui_panels::hash_source_visual(src, &mut hasher, 0);
             }
+            if needs_all {
+                for other in &self.profile.scenes {
+                    other.name.hash(&mut hasher);
+                    for src in &other.sources {
+                        ui_panels::hash_source_visual(src, &mut hasher, 0);
+                    }
+                }
+            }
+            hasher.finish()
+        };
+        let frames = self.providers.frames();
+        let key = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            scene_key.hash(&mut hasher);
             let mut ptrs: Vec<(u64, usize)> = frames
                 .iter()
                 .map(|(id, f)| (*id, Arc::as_ptr(f) as usize))
@@ -2720,62 +2934,63 @@ impl AdiStudio {
             ptrs.hash(&mut hasher);
             hasher.finish()
         };
-        let slot_idx = (slot as usize).min(2);
-        let has_texture = match slot {
-            0 => self.preview_texture.is_some(),
-            1 => self.program_texture.is_some(),
-            _ => self.detached_texture.is_some(),
-        };
-        if !dynamic && has_texture && self.preview_cache[slot_idx] == Some(cache_key) {
-            return match slot {
-                0 => self.preview_texture.as_ref().unwrap().id(),
-                1 => self.program_texture.as_ref().unwrap().id(),
-                _ => self.detached_texture.as_ref().unwrap().id(),
-            };
+
+        let scene_changed = self.preview_scene_key[slot_idx] != Some(scene_key);
+        let key_changed = self.preview_sent_key[slot_idx] != Some(key);
+        let live_secondary = live && slot != 0;
+        let interval = Duration::from_millis(ui_panels::preview_interval_ms(
+            self.preview_compose_ms,
+            guard_cap_ms,
+            perf_level,
+            live_secondary,
+        ));
+        let interval_elapsed = self.preview_last_request[slot_idx]
+            .map(|t| t.elapsed() >= interval)
+            .unwrap_or(true);
+        // Request policy: an edit/drag (scene key change) goes out
+        // immediately; new capture frames and periodic animation
+        // are throttled to the adaptive video interval. A request
+        // already in flight for this exact key is never duplicated.
+        let want = scene_changed
+            || (key_changed && interval_elapsed)
+            || (periodic && interval_elapsed);
+        if want && (scene_changed || key_changed || periodic) {
+            self.preview_seq[slot_idx] += 1;
+            let seq = self.preview_seq[slot_idx];
+            self.preview_scene_key[slot_idx] = Some(scene_key);
+            self.preview_sent_key[slot_idx] = Some(key);
+            self.preview_last_request[slot_idx] = Some(Instant::now());
+            self.preview_worker.request(ui_panels::PreviewJob {
+                slot,
+                seq,
+                key,
+                scene: scene.clone(),
+                all_scenes: if needs_all {
+                    self.profile.scenes.clone()
+                } else {
+                    Vec::new()
+                },
+                width: w,
+                height: h,
+                frames,
+                chatbox_message_limit: self.profile.chatbox_message_limit,
+            });
         }
-        self.preview_cache[slot_idx] = Some(cache_key);
-        let compose_t0 = Instant::now();
-        let frame = compose::render_scene(
-            &scene,
-            w,
-            h,
-            &frames,
-            &mut self.images,
-            self.profile.chatbox_message_limit,
-        );
-        if slot == 0 {
-            let ms = compose_t0.elapsed().as_secs_f32() * 1000.0;
-            self.preview_compose_ms = if self.preview_compose_ms == 0.0 {
-                ms
-            } else {
-                self.preview_compose_ms * 0.8 + ms * 0.2
-            };
-            let now = Instant::now();
-            if let Some(prev) = self.preview_last_upload {
-                let dt = now.duration_since(prev).as_secs_f32();
-                if dt > 0.001 && dt < 2.0 {
-                    let fps = 1.0 / dt;
-                    self.preview_fps = if self.preview_fps == 0.0 {
-                        fps
-                    } else {
-                        self.preview_fps * 0.8 + fps * 0.2
-                    };
-                }
-            }
-            self.preview_last_upload = Some(now);
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &frame.rgba);
+
         let handle_slot = match slot {
             0 => &mut self.preview_texture,
             1 => &mut self.program_texture,
             _ => &mut self.detached_texture,
         };
         match handle_slot {
-            Some(handle) => {
-                handle.set(image, egui::TextureOptions::LINEAR);
-                handle.id()
-            }
+            Some(handle) => handle.id(),
             None => {
+                // First frame still composing on the worker: dark
+                // placeholder, replaced on arrival (worker wakes UI).
+                let image = egui::ColorImage::filled(
+                    [16, 16],
+                    egui::Color32::from_rgb(8, 9, 14),
+                );
                 let handle =
                     ctx.load_texture(format!("canvas{slot}"), image, egui::TextureOptions::LINEAR);
                 let id = handle.id();
@@ -2784,6 +2999,7 @@ impl AdiStudio {
             }
         }
     }
+
 
     /// Draw canvas for a scene inside `rect`. Interactive when editing.
     fn canvas(
@@ -2809,7 +3025,8 @@ impl AdiStudio {
         let canvas_rect = egui::Rect::from_center_size(rect.center(), size);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(5, 6, 10));
-        let tex = self.render_texture(ui.ctx(), scene_idx, slot, orient);
+        let panel_long_px = rect.width().max(rect.height()) * ui.ctx().pixels_per_point();
+        let tex = self.render_texture(ui.ctx(), scene_idx, slot, orient, panel_long_px);
         painter.image(
             tex,
             canvas_rect,
@@ -2938,6 +3155,7 @@ impl AdiStudio {
             )
         };
         if response.drag_started() {
+            ui.ctx().request_repaint();
             if let Some(pos) = response.interact_pointer_pos() {
                 let n = to_norm(pos);
                 // resize handle of selected first
@@ -2972,6 +3190,7 @@ impl AdiStudio {
             }
         }
         if response.dragged() {
+            ui.ctx().request_repaint();
             if let (Some(pos), Some((id, mode, offset))) =
                 (response.interact_pointer_pos(), self.drag)
             {
@@ -3019,6 +3238,7 @@ impl AdiStudio {
             self.snap_guides = (None, None);
         }
         if response.clicked() {
+            ui.ctx().request_repaint();
             if let Some(pos) = response.interact_pointer_pos() {
                 let n = to_norm(pos);
                 let scene = self.active_scene().clone();
@@ -3103,165 +3323,6 @@ impl AdiStudio {
         }
     }
 
-    fn vu_meter(&self, ui: &mut egui::Ui, peak: f32, muted: bool) {
-        let width = ui.available_width().max(60.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        let segments = 28;
-        let db = if peak > 0.0001 {
-            20.0 * peak.log10()
-        } else {
-            -60.0
-        };
-        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        for i in 0..segments {
-            let t = i as f32 / segments as f32;
-            let x = rect.min.x + t * rect.width();
-            let seg = egui::Rect::from_min_size(
-                egui::pos2(x, rect.min.y),
-                egui::vec2(rect.width() / segments as f32 - 1.5, rect.height()),
-            );
-            let lit = !muted && t <= level;
-            let color = if t > 0.88 {
-                RED
-            } else if t > 0.72 {
-                AMBER
-            } else {
-                GREEN
-            };
-            painter.rect_filled(
-                seg,
-                1.0,
-                if lit {
-                    color
-                } else {
-                    egui::Color32::from_rgb(38, 45, 60)
-                },
-            );
-        }
-    }
-
-    fn mixer_channel(&mut self, ui: &mut egui::Ui, title: &str, is_mic: bool) {
-        let (peak_raw, peak_age, device_name, error, running, no_signal) = {
-            let st = self.audio_state.lock().unwrap();
-            let ch = if is_mic { &st.mic } else { &st.desktop };
-            let no_signal = crate::audio::no_signal_hint(
-                ch.running,
-                ch.error.is_some(),
-                ch.started.map(|t| t.elapsed().as_secs_f32()),
-                ch.last_signal.map(|t| t.elapsed().as_secs_f32()),
-            );
-            (
-                ch.peak,
-                ch.peak_at
-                    .map(|t| t.elapsed().as_secs_f32())
-                    .unwrap_or(f32::MAX),
-                ch.device_name.clone(),
-                ch.error.clone(),
-                ch.running,
-                no_signal,
-            )
-        };
-        let (gain, muted) = if is_mic {
-            (self.profile.mic_volume, self.profile.mic_muted)
-        } else {
-            (self.profile.desktop_volume, self.profile.desktop_muted)
-        };
-        // Decay by peak age: a silent desktop (no WASAPI
-        // buffers) or dead stream must fall to zero, and the
-        // meter can never contradict the no-signal hint.
-        let peak = crate::audio::display_peak(peak_raw, peak_age, gain);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).size(12.0).color(TEXT).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let db = if gain > 0.001 {
-                    format!("{:.1} dB", 20.0 * gain.log10())
-                } else {
-                    "-inf dB".into()
-                };
-                ui.label(egui::RichText::new(db).size(11.0).color(DIM));
-            });
-        });
-        if let Some(err) = error {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(self.human_audio_error(&err, is_mic))
-                        .size(11.5)
-                        .color(AMBER),
-                );
-                if is_mic
-                    && ui
-                        .small_button(self.tr2("Pick mic", "Pilih mic"))
-                        .clicked()
-                {
-                    self.settings_tab = SettingsTab::Audio;
-                    self.show_settings = true;
-                }
-            });
-        } else if running && !device_name.is_empty() {
-            ui.label(egui::RichText::new(device_name).size(10.5).color(DIM));
-        }
-        if no_signal {
-            // One short line in the dock; the full checklist lives in
-            // Settings > Audio where the device picker is.
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(self.tr2(
-                        if is_mic { "No mic signal yet." } else { "No desktop sound yet." },
-                        if is_mic { "Mic belum ada sinyal." } else { "Suara komputer belum ada." },
-                    ))
-                    .size(11.0)
-                    .color(AMBER),
-                );
-                if ui
-                    .small_button(self.tr2("Check", "Cek"))
-                    .on_hover_text(self.tr2(
-                        "Open Settings > Audio: device, mute, Windows mic permission",
-                        "Buka Pengaturan > Audio: device, mute, izin mic Windows",
-                    ))
-                    .clicked()
-                {
-                    self.settings_tab = SettingsTab::Audio;
-                    self.show_settings = true;
-                }
-            });
-        }
-        self.vu_meter(ui, peak, muted);
-        ui.horizontal(|ui| {
-            let mut g = gain;
-            let slider = egui::Slider::new(&mut g, 0.0..=2.0)
-                .show_value(false)
-                .trailing_fill(true);
-            if ui
-                .add_sized([ui.available_width() - 64.0, 18.0], slider)
-                .changed()
-            {
-                if is_mic {
-                    self.profile.mic_volume = g;
-                } else {
-                    self.profile.desktop_volume = g;
-                }
-            }
-            let label = if muted {
-                self.tr2("Muted", "Senyap")
-            } else {
-                self.tr2("Mute", "Bisukan")
-            };
-            let btn = egui::Button::new(
-                egui::RichText::new(label)
-                    .size(11.0)
-                    .color(if muted { egui::Color32::WHITE } else { TEXT }),
-            )
-            .fill(if muted { RED } else { PANEL2 });
-            if ui.add(btn).clicked() {
-                if is_mic {
-                    self.profile.mic_muted = !self.profile.mic_muted;
-                } else {
-                    self.profile.desktop_muted = !self.profile.desktop_muted;
-                }
-            }
-        });
-    }
 }
 
 impl eframe::App for AdiStudio {
@@ -3306,17 +3367,24 @@ impl eframe::App for AdiStudio {
                 self.update_rx = None;
             }
         }
-        // Adaptive repaint: 15fps while active, 2fps idle, 1fps eco.
-        // Memory Guard caps preview repaint under RAM pressure.
-        // Was unconditional 66ms even minimized/static.
+        // Adaptive repaint (1.0.54): the UI is NOT forced down to
+        // ~10 fps while LIVE any more. Video texture updates are
+        // throttled separately in render_texture (~30 fps target,
+        // adaptive down); input events repaint immediately, and
+        // the worker wakes the UI when a compose finishes. This
+        // timer is only the idle cadence for meters/chat/clocks:
+        // 33 ms while LIVE or a dynamic source is visible, 500 ms
+        // static, 1 s eco. Memory Guard / perf governor still cap.
+        self.preview_worker.set_wake_context(ctx);
+        self.poll_preview_results(ctx);
         let active = {
             let st = self.engine.stats.lock().unwrap();
             st.streaming || st.recording
         } || self.live.state.lock().unwrap().connected;
         let guard_cap_ms = if self.profile.memory_guard_enabled {
             match self.guard_state.level() {
-                memguard::GuardLevel::Eco => 500,
-                memguard::GuardLevel::Reduced => 100,
+                memguard::GuardLevel::Eco => 200,
+                memguard::GuardLevel::Reduced => 66,
                 memguard::GuardLevel::Normal => 0,
             }
         } else {
@@ -3351,27 +3419,16 @@ impl eframe::App for AdiStudio {
                 })
             })
             .unwrap_or(false);
+        let perf_cap_ms = match self.engine.stats.lock().unwrap().perf_level {
+            0 => 0,
+            1 => 66,
+            2 => 100,
+            _ => 200,
+        };
         let repaint_ms = if self.eco_mode && !active {
             1000
-        } else if active {
-            // 1.0.37: while LIVE/recording the engine already
-            // composes the real output at full fps; the preview
-            // pane + whole egui UI repaint at ~15 fps instead of
-            // 30, halving UI/compose/upload load. Mouth frames in
-            // the OUTPUT keep full priority (browser stage 30 fps
-            // while speaking); only the local preview eases.
-            let base = if self.preview_compose_ms > 26.0 { 200 } else { 100 }; // 1.0.38: ~10fps preview while LIVE
-            // 1.0.52: governor sheds preview first, LIVE quality last.
-            let perf_cap = match self.engine.stats.lock().unwrap().perf_level {
-                0 => 0,
-                1 => 200,
-                2 => 333,
-                _ => 500,
-            };
-            base.max(guard_cap_ms).max(perf_cap)
-        } else if preview_dynamic {
-            let base = if self.preview_compose_ms > 26.0 { 66 } else { 50 }; // 1.0.38
-            base.max(guard_cap_ms)
+        } else if active || preview_dynamic {
+            33u64.max(guard_cap_ms).max(perf_cap_ms)
         } else {
             500
         };
@@ -3842,12 +3899,6 @@ impl eframe::App for AdiStudio {
                     if ui.button(self.tr2("Extras & Remote", "Tambahan & Remote")).clicked() {
                         self.show_extras = true;
                     }
-                    if ui.button(self.tr("extension_hub")).clicked() {
-                        self.show_extension_hub = true;
-                    }
-                    if ui.button(self.tr("tutorial")).clicked() {
-                        self.show_tutorial = true;
-                    }
                     if ui.button(self.tr2("Docs", "Panduan")).clicked() {
                         open_url("https://github.com/0xAstrophile/AdiStudio#readme");
                     }
@@ -3911,9 +3962,11 @@ impl eframe::App for AdiStudio {
                         }
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} {:.0} fps",
+                                "{} {:.0} fps · compose {:.1} ms · upload {:.1} ms",
                                 self.tr2("Preview", "Pratinjau"),
-                                self.preview_fps
+                                self.preview_fps,
+                                self.preview_compose_ms,
+                                self.preview_upload_ms
                             ))
                             .color(DIM)
                             .size(12.5),
@@ -4036,8 +4089,8 @@ impl eframe::App for AdiStudio {
                     .fill(BG)
                     .inner_margin(egui::Margin::same(4)),
             )
-            .default_size(220.0)
-            .size_range(180.0..=300.0)
+            .default_size(205.0)
+            .size_range(150.0..=380.0)
             .resizable(true)
             .show(root_ui, |ui| {
                 let area = ui.available_rect_before_wrap();
@@ -4095,7 +4148,7 @@ impl eframe::App for AdiStudio {
             )
             .show(root_ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                let toolbar_h = if self.selected_source.is_some() { 56.0 } else { 30.0 };
+                let toolbar_h = if self.selected_source.is_some() { 52.0 } else { 28.0 };
                 let main_rect = egui::Rect::from_min_size(
                     avail.min,
                     egui::vec2(avail.width(), avail.height() - toolbar_h),
@@ -4369,7 +4422,7 @@ impl AdiStudio {
         let names: Vec<String> = self.profile.scenes.iter().map(|s| s.name.clone()).collect();
         egui::ScrollArea::vertical()
             .id_salt("scenes")
-            .max_height(64.0)
+            .max_height((ui.available_height() - 92.0).clamp(48.0, 180.0))
             .show(ui, |ui| {
                 for (i, name) in names.iter().enumerate() {
                     let is_preview = i == self.profile.active_scene;
@@ -4548,7 +4601,7 @@ impl AdiStudio {
             .collect();
         egui::ScrollArea::vertical()
             .id_salt("sources")
-            .max_height(104.0)
+            .max_height((ui.available_height() - 76.0).clamp(56.0, 240.0))
             .show(ui, |ui| {
                 for src in sources.iter().rev() {
                     ui.horizontal(|ui| {
@@ -4640,284 +4693,6 @@ impl AdiStudio {
                 scene.sources.swap(pos, new as usize);
             }
         }
-    }
-
-    fn dock_mixer(&mut self, ui: &mut egui::Ui) {
-        dock_header(ui, self.tr("audio_mixer"));
-        self.mixer_channel(ui, self.tr2("Desktop Audio", "Suara Komputer"), false);
-        ui.add_space(4.0);
-        self.mixer_channel(ui, self.tr2("Microphone", "Mikrofon"), true);
-    }
-
-    fn dock_transitions(&mut self, ui: &mut egui::Ui) {
-        dock_header(ui, self.tr("scene_transitions"));
-        egui::ComboBox::from_id_salt("transition")
-            .selected_text(self.profile.transition.label())
-            .show_ui(ui, |ui| {
-                for t in TransitionKind::all() {
-                    ui.selectable_value(&mut self.profile.transition, t, t.label());
-                }
-            });
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(self.tr2("Duration", "Durasi")).size(11.5).color(DIM));
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.profile.transition_ms)
-                    .range(0..=2000)
-                    .speed(10),
-            );
-            ui.label(egui::RichText::new("ms").size(11.5).color(DIM));
-        });
-        ui.add_space(6.0);
-        hint_text(
-            ui,
-            self.tr2(
-                "Felt in Studio Mode and on the LIVE output when switching scenes.",
-                "Terasa di Mode Studio dan output LIVE saat ganti scene.",
-            ),
-        );
-    }
-
-    fn dock_controls(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
-        dock_header(ui, self.tr("controls"));
-        let stream_label = if stats.stream_reconnecting {
-            // Honest status, click still stops (streaming stays true).
-            if stats.stream_stage.is_empty() {
-                self.tr2("Reconnecting... (click to stop)", "Menyambung ulang... (klik untuk berhenti)").into()
-            } else {
-                stats.stream_stage.clone()
-            }
-        } else if stats.stream_connecting {
-            if stats.stream_stage.is_empty() {
-                self.tr2("Connecting...", "Menghubungkan...").into()
-            } else {
-                stats.stream_stage.clone()
-            }
-        } else if stats.streaming {
-            format!(
-                "{} {}",
-                self.tr2("Stop Streaming", "Akhiri LIVE"),
-                fmt_duration(stats.stream_secs)
-            )
-        } else {
-            self.tr2("Start Streaming", "Mulai LIVE").into()
-        };
-        if ui
-            .add_sized(
-                [ui.available_width(), 38.0],
-                egui::Button::new(
-                    egui::RichText::new(stream_label)
-                        .color(egui::Color32::WHITE)
-                        .strong(),
-                )
-                .fill(RED),
-            )
-            .clicked()
-        {
-            self.toggle_stream();
-        }
-        if !stats.streaming {
-            // One calm line, clickable: who you will go LIVE as.
-            let (chip, go_signin) = match &self.session {
-                Some(sess) if sess.is_logged_in() => (
-                    format!(
-                        "{}: @{}",
-                        self.tr2("LIVE as", "LIVE sebagai"),
-                        sess.username
-                    ),
-                    false,
-                ),
-                _ => (
-                    self.tr2("Not signed in - click to sign in", "Belum login - klik untuk masuk")
-                        .into(),
-                    true,
-                ),
-            };
-            if ui
-                .add(
-                    egui::Label::new(egui::RichText::new(chip).size(11.5).color(BLUE_TEXT))
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_text(self.tr2(
-                    "Title/category are set in Manage Broadcast; no manual stream key needed.",
-                    "Judul/kategori diatur di Atur Siaran; tidak perlu stream key manual.",
-                ))
-                .clicked()
-            {
-                if go_signin {
-                    self.show_signin = true;
-                } else {
-                    self.show_manage_broadcast = true;
-                }
-            }
-        }
-        if self.room_ready && !stats.streaming {
-            ui.label(
-                egui::RichText::new(self.tr2(
-                    "✓ Room ready — press Go LIVE",
-                    "✓ Room siap — tekan Mulai LIVE",
-                ))
-                .color(GREEN)
-                .strong()
-                .size(12.0),
-            );
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .add_sized(
-                    [ui.available_width() * 0.58, 22.0],
-                    egui::Button::new(self.tr2("Manage Broadcast", "Atur Siaran")),
-                )
-                .clicked()
-            {
-                self.show_manage_broadcast = true;
-            }
-            let pause_label = if self.pause_live {
-                self.tr2("Resume", "Lanjutkan")
-            } else {
-                self.tr2("Pause Screen", "Jeda Tampilan")
-            };
-            let btn = egui::Button::new(
-                egui::RichText::new(pause_label).color(if self.pause_live {
-                    ON_AMBER
-                } else {
-                    TEXT
-                }),
-            )
-            .fill(if self.pause_live { AMBER } else { PANEL2 });
-            let resp = ui.add_enabled_ui(stats.streaming, |ui| {
-                ui.add_sized([ui.available_width(), 22.0], btn)
-            });
-            if resp
-                .inner
-                .on_hover_text(self.tr2(
-                    "Viewers see a pause screen; the LIVE itself keeps running. Only while LIVE.",
-                    "Penonton lihat layar jeda; LIVE-nya tetap jalan. Hanya saat LIVE.",
-                ))
-                .clicked()
-            {
-                self.pause_live = !self.pause_live;
-            }
-        });
-        let rec_label = if stats.recording {
-            format!(
-                "{} {}",
-                self.tr2("Stop Recording", "Stop Rekaman"),
-                fmt_duration(stats.record_secs)
-            )
-        } else {
-            self.tr2("Start Recording", "Mulai Rekaman").into()
-        };
-        if ui
-            .add_sized(
-                [ui.available_width(), 32.0],
-                egui::Button::new(egui::RichText::new(rec_label).strong().size(13.5)),
-            )
-            .clicked()
-        {
-            self.toggle_record();
-        }
-        ui.horizontal(|ui| {
-            let studio_btn = egui::Button::new(
-                egui::RichText::new(self.tr2("Studio Mode", "Mode Studio")).color(
-                    if self.studio_mode {
-                        egui::Color32::WHITE
-                    } else {
-                        TEXT
-                    },
-                ),
-            )
-            .fill(if self.studio_mode { SELECT_TINT } else { PANEL2 });
-            if ui
-                .add_sized([ui.available_width() * 0.52, 22.0], studio_btn)
-                .clicked()
-            {
-                self.studio_mode = !self.studio_mode;
-                if !self.studio_mode {
-                    self.program_scene = self.profile.active_scene;
-                }
-            }
-            if ui
-                .add_sized([ui.available_width(), 22.0], egui::Button::new(self.tr("settings")))
-                .clicked()
-            {
-                self.show_settings = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            let account_label = match &self.session {
-                Some(sess) if sess.is_logged_in() => {
-                    if sess.username.is_empty() {
-                        "Account".into()
-                    } else {
-                        format!("@{}", sess.username)
-                    }
-                }
-                _ => self.tr2("Sign In", "Masuk").into(),
-            };
-            if ui
-                .add_sized(
-                    [ui.available_width() * 0.52, 22.0],
-                    egui::Button::new(account_label),
-                )
-                .clicked()
-            {
-                if self
-                    .session
-                    .as_ref()
-                    .map(|s| s.is_logged_in())
-                    .unwrap_or(false)
-                {
-                    self.show_account = true;
-                } else {
-                    self.show_signin = true;
-                }
-            }
-            if ui
-                .add_sized([ui.available_width(), 22.0], egui::Button::new(self.tr2("Boost (Promote)", "Boost (Promosi)")))
-                .clicked()
-            {
-                self.show_boost = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            let vcam_label = if vcam::is_enabled() {
-                self.tr2("Virtual Cam: Off", "Kamera Virtual: Matikan")
-            } else {
-                self.tr2("Virtual Cam: On", "Kamera Virtual: Nyalakan")
-            };
-            if ui
-                .add_sized(
-                    [ui.available_width() * 0.62, 22.0],
-                    egui::Button::new(vcam_label),
-                )
-                .clicked()
-            {
-                if vcam::is_enabled() {
-                    vcam::stop();
-                    self.profile.virtual_camera = false;
-                    self.notice = Some("Virtual camera stopped.".into());
-                } else {
-                    match vcam::start() {
-                        Ok(msg) => {
-                            self.profile.virtual_camera = true;
-                            self.notice = Some(msg);
-                        }
-                        Err(e) => self.notice = Some(e),
-                    }
-                }
-            }
-            if ui
-                .add_sized(
-                    [ui.available_width(), 22.0],
-                    egui::Button::new(self.tr2("Refresh", "Segarkan")),
-                )
-                .on_hover_text(self.tr2("Refresh devices", "Segarkan perangkat"))
-                .clicked()
-            {
-                self.refresh_devices();
-            }
-        });
     }
 
     fn live_feed(&mut self, ui: &mut egui::Ui, stats: &engine::EngineStats) {
@@ -5524,7 +5299,7 @@ impl AdiStudio {
             .min(self.profile.scenes.len().saturating_sub(1));
             let orient = self.profile.orientation;
             let (cw, ch) = orient.canvas_size();
-            let tex = self.render_texture(ctx, scene_idx, 2, orient);
+            let tex = self.render_texture(ctx, scene_idx, 2, orient, 960.0);
             let title = if self.detached_program {
                 self.tr2("AdiStudio - Studio Preview (Program)", "AdiStudio - Pratinjau Studio (Program)")
             } else {
@@ -8054,8 +7829,8 @@ impl AdiStudio {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(self.tr2(
-                        "Method 1 (automatic, stays): title/category below, Create LIVE Room, Go LIVE. If the platform grants no stream key, Method 2 below goes LIVE through official TikTok LIVE Studio with the AdiStudio virtual camera - no stream key needed.",
-                        "Metode 1 (otomatis, tetap ada): judul/kategori di bawah, Buat Room LIVE, Go LIVE. Kalau platform tidak memberi stream key, Metode 2 di bawah LIVE lewat TikTok LIVE Studio resmi pakai kamera virtual AdiStudio - tanpa stream key.",
+                        "Method 1 (automatic, stays): title/category below, Create LIVE Room, Go LIVE. If the platform grants no stream key, Method 2/3 below: official light path is TikTok LIVE Center in a browser (livecenter.tiktok.com, Go LIVE, copy official Server URL + Stream Key when eligible) into manual RTMP - no heavy LIVE Studio install.",
+                        "Metode 1 (otomatis, tetap ada): judul/kategori di bawah, Buat Room LIVE, Go LIVE. Kalau platform tidak memberi stream key, Metode 2/3 di bawah: jalur resmi ringan lewat TikTok LIVE Center di browser (livecenter.tiktok.com, Go LIVE, salin Server URL + Stream Key resmi kalau eligible) ke RTMP manual - tanpa install LIVE Studio yang berat.",
                     ))
                     .size(11.5)
                     .color(TEXT),
@@ -9138,7 +8913,9 @@ impl AdiStudio {
                             .color(DIM),
                         );
                         if ui.text_edit_singleline(&mut path).changed() {
-                            self.images.invalidate(&src.image_path);
+                            self.preview_worker.invalidate_image(&src.image_path);
+                            self.preview_sent_key = [None; 3];
+                            self.preview_scene_key = [None; 3];
                             if let Some(s) = self.selected_mut() {
                                 s.image_path = path;
                             }
@@ -10691,7 +10468,7 @@ fn apply_theme(ctx: &egui::Context) {
     // Subtle modern motion: egui hover/press/selection transitions.
     // Short and purposeful; no continuous repaint (adaptive repaint
     // in update() stays in charge on low-spec laptops).
-    style.animation_time = 0.12;
+    style.animation_time = 0.15;
     ctx.set_style_of(egui::Theme::Dark, style);
     ctx.set_theme(egui::Theme::Dark);
 }
@@ -11306,8 +11083,9 @@ fn main() -> eframe::Result {
     let demo_detached = args.iter().any(|a| a == "--demo-detached");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1024.0, 640.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_maximized(true)
             .with_title("AdiStudio"),
         ..Default::default()
     };

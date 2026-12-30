@@ -103,7 +103,14 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
     let pad_x = (tw - nw) / 2;
     let pad_y = (th - nh) / 2;
     // BGR f32 NCHW, pad 114, bilinear nearest-sample resize.
-    let mut data = vec![114f32; 3 * tw * th];
+    // 1.0.54: input buffer reused across detections (was a fresh
+    // ~1.2 MB alloc + fill per call on the compose thread).
+    thread_local! {
+        static INPUT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut data = INPUT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    data.clear();
+    data.resize(3 * tw * th, 114f32);
     for y in 0..nh {
         let sy = ((y as f32 + 0.5) / scale) as usize;
         let sy = sy.min(frame.height as usize - 1);
@@ -127,10 +134,23 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
             const { std::cell::RefCell::new(None) };
         static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+    #[derive(Clone)]
+    struct Det {
+        score: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        kps: [(f32, f32); 5],
+    }
     if FAILED.with(|f| f.get()) {
+        INPUT.with(|c| *c.borrow_mut() = data);
         return None;
     }
-    let outputs = RUNNABLE.with(|cell| -> Option<Vec<(Vec<usize>, Vec<f32>)>> {
+    // Decode detections straight from the output tensor slices
+    // (1.0.54: the old code to_vec-copied all 12 output tensors
+    // per detection for no reason).
+    let dets_opt: Option<Vec<Det>> = RUNNABLE.with(|cell| -> Option<Vec<Det>> {
         let mut slot = cell.borrow_mut();
         let need = match &*slot {
             Some((w, h, _)) => *w != tw || *h != th,
@@ -154,66 +174,58 @@ fn detect_face_ml(frame: &Frame) -> Option<FaceBox> {
         let (_, _, runnable) = slot.as_ref()?;
         let tensor = Tensor::from_slice(&[1, 3, th, tw], &data).ok()?;
         let outs = runnable.run(vec![tensor]).ok()?;
-        let mut result = Vec::new();
-        for o in outs.iter() {
-            let (shape, slice) = o.as_shape_and_slice::<f32>().ok()?;
-            result.push((shape.to_vec(), slice.to_vec()));
-        }
-        Some(result)
-    })?;
-    if outputs.len() != 12 {
-        return None;
-    }
-    #[derive(Clone)]
-    struct Det {
-        score: f32,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        kps: [(f32, f32); 5],
-    }
-    let mut dets: Vec<Det> = Vec::new();
-    for (si, stride) in [8usize, 16, 32].iter().enumerate() {
-        let s = *stride as f32;
-        let fw = tw / stride;
-        let cls = &outputs[si].1;
-        let obj = &outputs[3 + si].1;
-        let bbox = &outputs[6 + si].1;
-        let kps = &outputs[9 + si].1;
-        // Validate tensor lengths once: unexpected model shape must
-        // return None, never panic the render thread.
-        if obj.len() < cls.len() || bbox.len() < cls.len() * 4 || kps.len() < cls.len() * 10 {
+        if outs.len() != 12 {
             return None;
         }
-        for idx in 0..cls.len() {
-            let score = (cls[idx].max(0.0) * obj[idx].max(0.0)).sqrt();
-            if score < 0.85 {
-                continue;
-            }
-            let gx = (idx % fw) as f32;
-            let gy = (idx / fw) as f32;
-            let cx = (bbox[idx * 4] + gx) * s;
-            let cy = (bbox[idx * 4 + 1] + gy) * s;
-            let w = bbox[idx * 4 + 2].exp() * s;
-            let h = bbox[idx * 4 + 3].exp() * s;
-            let mut pts = [(0f32, 0f32); 5];
-            for k in 0..5 {
-                pts[k] = (
-                    (kps[idx * 10 + k * 2] + gx) * s,
-                    (kps[idx * 10 + k * 2 + 1] + gy) * s,
-                );
-            }
-            dets.push(Det {
-                score,
-                x: cx - w / 2.0,
-                y: cy - h / 2.0,
-                w,
-                h,
-                kps: pts,
-            });
+        let mut slices: Vec<&[f32]> = Vec::with_capacity(12);
+        for o in outs.iter() {
+            slices.push(o.as_shape_and_slice::<f32>().ok()?.1);
         }
-    }
+        let mut dets: Vec<Det> = Vec::new();
+        for (si, stride) in [8usize, 16, 32].iter().enumerate() {
+            let s = *stride as f32;
+            let fw = tw / stride;
+            let cls = slices[si];
+            let obj = slices[3 + si];
+            let bbox = slices[6 + si];
+            let kps = slices[9 + si];
+            // Validate tensor lengths once: unexpected model shape
+            // must return None, never panic the detector thread.
+            if obj.len() < cls.len() || bbox.len() < cls.len() * 4 || kps.len() < cls.len() * 10 {
+                return None;
+            }
+            for idx in 0..cls.len() {
+                let score = (cls[idx].max(0.0) * obj[idx].max(0.0)).sqrt();
+                if score < 0.85 {
+                    continue;
+                }
+                let gx = (idx % fw) as f32;
+                let gy = (idx / fw) as f32;
+                let cx = (bbox[idx * 4] + gx) * s;
+                let cy = (bbox[idx * 4 + 1] + gy) * s;
+                let w = bbox[idx * 4 + 2].exp() * s;
+                let h = bbox[idx * 4 + 3].exp() * s;
+                let mut pts = [(0f32, 0f32); 5];
+                for k in 0..5 {
+                    pts[k] = (
+                        (kps[idx * 10 + k * 2] + gx) * s,
+                        (kps[idx * 10 + k * 2 + 1] + gy) * s,
+                    );
+                }
+                dets.push(Det {
+                    score,
+                    x: cx - w / 2.0,
+                    y: cy - h / 2.0,
+                    w,
+                    h,
+                    kps: pts,
+                });
+            }
+        }
+        Some(dets)
+    });
+    INPUT.with(|c| *c.borrow_mut() = data);
+    let mut dets = dets_opt?;
     dets.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -456,51 +468,306 @@ impl FaceArStyle {
     }
 }
 
-/// Apply Face AR onto a source frame in place. Returns the face found.
-pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
-    if style == FaceArStyle::Off {
+// ---------------------------------------------------------------------
+// Face AR detection worker (1.0.54)
+//
+// Before: `apply_face_ar` ran YuNet/classical detection inline on
+// the compose thread, and compose cloned the whole capture frame
+// to draw on it. On the Ryzen 3 that put ML inference + a multi-MB
+// clone + full-frame effect scans (Sticker alone measured ~27 ms
+// at 720x1280 on the build server) inside the LIVE frame budget.
+//
+// Now: the render path only (a) nearest-samples the frame down to
+// <=256 px on the long side (~0.06 ms, ~150 KB), at most every
+// 120 ms and only when the sampled content changed, and hands it
+// to a dedicated worker thread; (b) reads the latest smoothed
+// FaceBox (normalized coords, so the small frame maps straight
+// back); (c) draws the effect clipped to the face/rect bbox.
+// The very first detection (no result yet) runs synchronously on
+// the downscaled frame so AR appears on the first frame instead
+// of popping in; after that detection never blocks compose. If
+// the worker ever dies, sends fail disconnected and detection
+// falls back to throttled synchronous-on-downscale, never a crash.
+// One shared detector/tracker for all sources, same as the old
+// thread-local tracker: two simultaneous Face AR sources share
+// the latest box (known limitation, unchanged behaviour).
+// ---------------------------------------------------------------------
+
+/// Long-side cap for the frame handed to the detector. YuNet
+/// letterboxes to 320 internally and the classical detector
+/// downsamples to 160 wide, so 256 keeps detection quality while
+/// the copy stays ~50x smaller than a 1080p clone.
+const FACE_DETECT_MAX_LONG: u32 = 256;
+/// Submit cadence: ~8 detections/s is plenty with tracker
+/// smoothing, and bounds worker CPU on a 2-core laptop.
+const FACE_DETECT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Nearest-sample `frame` down to at most `max_long` on the long
+/// side. Never upscales. Coordinates in the result are the same
+/// normalized space as the source.
+fn downscale_for_detect(frame: &Frame, max_long: u32) -> Frame {
+    let (w, h) = (frame.width.max(1), frame.height.max(1));
+    let long = w.max(h);
+    if long <= max_long {
+        return frame.clone();
+    }
+    let tw = ((w as u64 * max_long as u64) / long as u64).max(1) as u32;
+    let th = ((h as u64 * max_long as u64) / long as u64).max(1) as u32;
+    let mut rgba = vec![0u8; (tw * th * 4) as usize];
+    for y in 0..th {
+        let sy = (y as u64 * h as u64 / th as u64) as u32;
+        let src_row = (sy * w * 4) as usize;
+        let dst_row = (y * tw * 4) as usize;
+        for x in 0..tw {
+            let sx = (x as u64 * w as u64 / tw as u64) as u32;
+            let si = src_row + (sx * 4) as usize;
+            let di = dst_row + (x * 4) as usize;
+            if si + 4 <= frame.rgba.len() {
+                rgba[di..di + 4].copy_from_slice(&frame.rgba[si..si + 4]);
+            }
+        }
+    }
+    Frame {
+        width: tw,
+        height: th,
+        rgba,
+    }
+}
+
+/// Cheap sampled content hash of a (small) detection frame, so a
+/// static scene does not re-submit identical work every 120 ms.
+fn detect_frame_hash(frame: &Frame) -> u64 {
+    let mut hash: u64 = (frame.width as u64) << 32 | frame.height as u64;
+    let step = (frame.rgba.len() / 256).max(4) & !3;
+    let mut i = 0;
+    while i + 3 < frame.rgba.len() {
+        hash = hash.wrapping_mul(1099511628211)
+            ^ ((frame.rgba[i] as u64) << 16
+                | (frame.rgba[i + 1] as u64) << 8
+                | frame.rgba[i + 2] as u64);
+        i += step;
+    }
+    hash
+}
+
+#[derive(Default)]
+struct FaceDetectState {
+    /// (seq, result, when the worker produced it)
+    latest: Option<(u64, Option<FaceBox>, std::time::Instant)>,
+    next_seq: u64,
+    last_submit: Option<std::time::Instant>,
+    last_hash: u64,
+}
+
+fn face_detect_state() -> &'static Mutex<FaceDetectState> {
+    static STATE: std::sync::OnceLock<Mutex<FaceDetectState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(FaceDetectState::default()))
+}
+
+fn face_detect_tx() -> &'static std::sync::mpsc::SyncSender<(u64, Frame)> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u64, Frame)>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        // Capacity 1: if the worker is busy, the newest pending
+        // frame is enough; older submissions are dropped, never
+        // queued up behind stale detections.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Frame)>(1);
+        let spawned = std::thread::Builder::new()
+            .name("face-detect".into())
+            .spawn(move || {
+                while let Ok((seq, frame)) = rx.recv() {
+                    let found = detect_face(&frame);
+                    let mut st = face_detect_state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // Only publish if still the newest submission.
+                    if seq + 1 >= st.next_seq {
+                        st.latest = Some((seq, found, std::time::Instant::now()));
+                    }
+                }
+            });
+        // On spawn failure the closure (and rx) is dropped, so
+        // face_ar_box sees disconnected sends and falls back to
+        // throttled synchronous detection.
+        let _ = spawned;
+        tx
+    })
+}
+
+/// Latest smoothed face for `frame`, detecting on the worker
+/// thread from a downscaled copy (see module note above). This
+/// is the API compose should use: blit the capture frame first,
+/// then `draw_face_ar_rect` on the destination -- no whole-frame
+/// clone anywhere. Returns None for Off / no face / tiny frame.
+pub fn face_ar_box(frame: &Frame, style: FaceArStyle) -> Option<FaceBox> {
+    if style == FaceArStyle::Off || frame.width < 40 || frame.height < 40 {
         return None;
     }
-    thread_local! {
-        static TRACKER: std::cell::RefCell<FaceTracker> =
-            std::cell::RefCell::new(FaceTracker::default());
+    let now = std::time::Instant::now();
+    // Decide under the lock; do the downscale outside it.
+    let (have_latest, due) = {
+        let st = face_detect_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            st.latest.is_some(),
+            st.last_submit
+                .map(|t| now.duration_since(t) >= FACE_DETECT_INTERVAL)
+                .unwrap_or(true),
+        )
+    };
+    if due {
+        let small = downscale_for_detect(frame, FACE_DETECT_MAX_LONG);
+        let hash = detect_frame_hash(&small);
+        let seq = {
+            let mut st = face_detect_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.latest.is_some() && hash == st.last_hash {
+                None // static scene: latest result still describes it
+            } else {
+                st.last_submit = Some(now);
+                st.last_hash = hash;
+                let seq = st.next_seq;
+                st.next_seq += 1;
+                Some(seq)
+            }
+        };
+        if let Some(seq) = seq {
+            if !have_latest {
+                // First ever detection: synchronous on the small
+                // frame so AR is present from the first frame.
+                let found = detect_face(&small);
+                let mut st = face_detect_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.latest = Some((seq, found, std::time::Instant::now()));
+            } else {
+                match face_detect_tx().try_send((seq, small)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                        // Worker busy; next interval resubmits the
+                        // then-current frame. Clear the hash so an
+                        // unchanged scene still retries once.
+                        face_detect_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_hash = 0;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Disconnected(small)) => {
+                        // Worker died: throttled sync fallback on
+                        // the downscaled frame (still no clone of
+                        // the full frame, still at most ~8 Hz).
+                        let found = detect_face(&small.1);
+                        let mut st = face_detect_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        st.latest = Some((seq, found, std::time::Instant::now()));
+                    }
+                }
+            }
+        }
     }
-    let face = TRACKER.with(|t| t.borrow_mut().update(detect_face(frame)))?;
-    let (w, h) = (frame.width as f32, frame.height as f32);
-    let (fx, fy, fw, fh) = (face.x * w, face.y * h, face.w * w, face.h * h);
+    let latest = {
+        let st = face_detect_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.latest
+    }?;
+    // Smooth each new detection result exactly once; between
+    // results the held box is returned as-is.
+    thread_local! {
+        static TRACKER: std::cell::RefCell<(u64, FaceTracker, Option<FaceBox>)> =
+            const { std::cell::RefCell::new((u64::MAX, FaceTracker { last: None, missed: 0 }, None)) };
+    }
+    TRACKER.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.0 != latest.0 {
+            t.2 = t.1.update(latest.1);
+            t.0 = latest.0;
+        }
+        t.2
+    })
+}
+
+/// Clip a float range to `[0, limit)`, returning pixel bounds.
+fn clip_range(lo: f32, hi: f32, limit: u32) -> (u32, u32) {
+    let a = lo.floor().clamp(0.0, limit as f32) as u32;
+    let b = hi.ceil().clamp(0.0, limit as f32) as u32;
+    (a, b.max(a))
+}
+
+/// Draw a Face AR effect for an already-detected `face` into
+/// `dst`, where the source image occupies `rect` (x, y, w, h in
+/// dst pixels; face coords are normalized within that rect).
+/// Drawing is clipped to the rect and to the effect's bbox --
+/// never a full-frame scan. Caveat for compose integration: if
+/// the blit flips/crops the source, the box does not follow the
+/// flip/crop (the old clone-then-blit path did); unflipped,
+/// uncropped sources (the normal camera case) match exactly.
+pub fn draw_face_ar_rect(
+    dst: &mut Frame,
+    rect: (f32, f32, f32, f32),
+    style: FaceArStyle,
+    face: FaceBox,
+) {
+    if style == FaceArStyle::Off || dst.width == 0 || dst.height == 0 {
+        return;
+    }
+    let (rx, ry, rw, rh) = rect;
+    let (fx, fy, fw, fh) = (
+        rx + face.x * rw,
+        ry + face.y * rh,
+        face.w * rw,
+        face.h * rh,
+    );
+    // Effect drawing stays inside the source rect, like the old
+    // draw-on-clone-then-blit path did.
+    let (clip_x0, clip_x1) = clip_range(rx, rx + rw, dst.width);
+    let (clip_y0, clip_y1) = clip_range(ry, ry + rh, dst.height);
     match style {
         FaceArStyle::Off => {}
         FaceArStyle::Glow => {
-            // radial warm glow centered on the face
+            // Radial warm glow centered on the face, bbox only.
             let (cx, cy) = (fx + fw / 2.0, fy + fh / 2.0);
             let radius = fw.max(fh) * 0.9;
-            for y in 0..frame.height {
-                for x in 0..frame.width {
-                    let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-                    if d < radius {
-                        let t = (1.0 - d / radius) * 0.35;
-                        let i = ((y * frame.width + x) * 4) as usize;
-                        frame.rgba[i] =
-                            (frame.rgba[i] as f32 + (255.0 - frame.rgba[i] as f32) * t) as u8;
-                        frame.rgba[i + 1] = (frame.rgba[i + 1] as f32
-                            + (220.0 - frame.rgba[i + 1] as f32) * t)
+            if radius <= 0.0 {
+                return;
+            }
+            let (x0, x1) = clip_range(cx - radius, cx + radius, dst.width);
+            let (y0, y1) = clip_range(cy - radius, cy + radius, dst.height);
+            let (x0, x1) = (x0.max(clip_x0), x1.min(clip_x1));
+            let (y0, y1) = (y0.max(clip_y0), y1.min(clip_y1));
+            let r2 = radius * radius;
+            for y in y0..y1 {
+                let dy = y as f32 - cy;
+                for x in x0..x1 {
+                    let dx = x as f32 - cx;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < r2 {
+                        let t = (1.0 - d2.sqrt() / radius) * 0.35;
+                        let i = ((y * dst.width + x) * 4) as usize;
+                        dst.rgba[i] =
+                            (dst.rgba[i] as f32 + (255.0 - dst.rgba[i] as f32) * t) as u8;
+                        dst.rgba[i + 1] = (dst.rgba[i + 1] as f32
+                            + (220.0 - dst.rgba[i + 1] as f32) * t)
                             as u8;
-                        frame.rgba[i + 2] = (frame.rgba[i + 2] as f32
-                            + (180.0 - frame.rgba[i + 2] as f32) * t * 0.6)
+                        dst.rgba[i + 2] = (dst.rgba[i + 2] as f32
+                            + (180.0 - dst.rgba[i + 2] as f32) * t * 0.6)
                             as u8;
                     }
                 }
             }
         }
         FaceArStyle::Glasses => {
-            let eye_y = face.landmarks[0].1 * h;
+            let eye_y = ry + face.landmarks[0].1 * rh;
             let lens_w = fw * 0.34;
             let lens_h = fh * 0.20;
             let thick = (fw * 0.03).max(2.0);
             for side in 0..2 {
                 let lx = fx + fw * 0.10 + side as f32 * fw * 0.46;
                 draw_rect_outline(
-                    frame,
+                    dst,
                     lx,
                     eye_y - lens_h / 2.0,
                     lens_w,
@@ -511,7 +778,7 @@ pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
             }
             // bridge
             draw_rect_outline(
-                frame,
+                dst,
                 fx + fw * 0.44,
                 eye_y - thick / 2.0,
                 fw * 0.12,
@@ -521,55 +788,95 @@ pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
             );
         }
         FaceArStyle::Sticker => {
-            // star sticker above the forehead, drawn procedurally
+            // Star sticker above the forehead, bbox only (the old
+            // full-frame atan2 scan cost ~27 ms at 720x1280).
             let (cx, cy) = (fx + fw / 2.0, fy - fh * 0.05);
             let r = fw * 0.16;
-            for y in 0..frame.height {
-                for x in 0..frame.width {
+            if r <= 0.0 {
+                return;
+            }
+            let (x0, x1) = clip_range(cx - r, cx + r, dst.width);
+            let (y0, y1) = clip_range(cy - r, cy + r, dst.height);
+            let (x0, x1) = (x0.max(clip_x0), x1.min(clip_x1));
+            let (y0, y1) = (y0.max(clip_y0), y1.min(clip_y1));
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let (dx, dy) = (x as f32 - cx, y as f32 - cy);
                     let d = (dx * dx + dy * dy).sqrt();
+                    if d >= r {
+                        continue;
+                    }
                     let ang = dy.atan2(dx);
                     let star_r = r * (0.62 + 0.38 * (5.0 * ang).cos().abs());
                     if d < star_r {
-                        let i = ((y * frame.width + x) * 4) as usize;
-                        frame.rgba[i] = 250;
-                        frame.rgba[i + 1] = 204;
-                        frame.rgba[i + 2] = 21;
-                        frame.rgba[i + 3] = 255;
+                        let i = ((y * dst.width + x) * 4) as usize;
+                        dst.rgba[i] = 250;
+                        dst.rgba[i + 1] = 204;
+                        dst.rgba[i + 2] = 21;
+                        dst.rgba[i + 3] = 255;
                     }
                 }
             }
         }
         FaceArStyle::Elongate => {
-            // vertical warp inside the face box: sample stretched
-            let orig = frame.rgba.clone();
-            let x0 = fx.max(0.0) as u32;
-            let x1 = ((fx + fw) as u32).min(frame.width);
-            let y0 = fy.max(0.0) as u32;
-            let y1 = ((fy + fh) as u32).min(frame.height);
-            for y in y0..y1 {
-                let t = (y as f32 - fy) / fh.max(1.0);
-                let src_t = (t / 1.18).clamp(0.0, 1.0);
-                let sy = ((fy + src_t * fh) as u32).min(frame.height - 1);
-                for x in x0..x1 {
-                    let di = ((y * frame.width + x) * 4) as usize;
-                    let si = ((sy * frame.width + x) * 4) as usize;
-                    frame.rgba[di..di + 4].copy_from_slice(&orig[si..si + 4]);
-                }
+            // Vertical warp inside the face box: sample stretched.
+            // Only the face-box segment is copied (into a reused
+            // thread-local buffer), not the whole frame.
+            let (x0, x1) = clip_range(fx, fx + fw, dst.width);
+            let (y0, y1) = clip_range(fy, fy + fh, dst.height);
+            let (x0, x1) = (x0.max(clip_x0), x1.min(clip_x1));
+            let (y0, y1) = (y0.max(clip_y0), y1.min(clip_y1));
+            if x1 <= x0 || y1 <= y0 {
+                return;
             }
+            thread_local! {
+                static SEGMENT: std::cell::RefCell<Vec<u8>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            SEGMENT.with(|cell| {
+                let mut seg = cell.borrow_mut();
+                let seg_w = (x1 - x0) as usize;
+                seg.clear();
+                seg.reserve(seg_w * (y1 - y0) as usize * 4);
+                for y in y0..y1 {
+                    let row = ((y * dst.width + x0) * 4) as usize;
+                    seg.extend_from_slice(&dst.rgba[row..row + seg_w * 4]);
+                }
+                for y in y0..y1 {
+                    let t = (y as f32 - fy) / fh.max(1.0);
+                    let src_t = (t / 1.18).clamp(0.0, 1.0);
+                    let sy = ((fy + src_t * fh) as u32).clamp(y0, y1 - 1);
+                    let src_row = (sy - y0) as usize * seg_w * 4;
+                    let dst_row = ((y * dst.width + x0) * 4) as usize;
+                    dst.rgba[dst_row..dst_row + seg_w * 4]
+                        .copy_from_slice(&seg[src_row..src_row + seg_w * 4]);
+                }
+            });
         }
     }
+}
+
+/// Apply Face AR onto a source frame in place. Returns the face
+/// found. Detection runs on the worker thread from a downscaled
+/// copy (see `face_ar_box`); this wrapper remains for callers
+/// that already own a mutable frame.
+pub fn apply_face_ar(frame: &mut Frame, style: FaceArStyle) -> Option<FaceBox> {
+    let face = face_ar_box(frame, style)?;
+    let rect = (0.0, 0.0, frame.width as f32, frame.height as f32);
+    draw_face_ar_rect(frame, rect, style, face);
     Some(face)
 }
 
 fn draw_rect_outline(f: &mut Frame, x: f32, y: f32, w: f32, h: f32, thick: f32, c: [u8; 4]) {
-    for yy in 0..f.height {
-        for xx in 0..f.width {
+    // Bbox only; the old version scanned the whole frame per lens.
+    let (x0, x1) = clip_range(x, x + w, f.width);
+    let (y0, y1) = clip_range(y, y + h, f.height);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
             let (px, py) = (xx as f32, yy as f32);
-            let inside = px >= x && px < x + w && py >= y && py < y + h;
             let inner =
                 px >= x + thick && px < x + w - thick && py >= y + thick && py < y + h - thick;
-            if inside && !inner {
+            if !inner {
                 let i = ((yy * f.width + xx) * 4) as usize;
                 f.rgba[i..i + 4].copy_from_slice(&c);
             }
@@ -1745,6 +2052,7 @@ pub struct TtsQueue {
     /// Exact last voice result for the UI: never fail silently.
     pub status: Arc<Mutex<String>>,
     pub monitor: Arc<std::sync::atomic::AtomicBool>,
+    pub monitor_out: Arc<MonitorOut>,
     pub volume: Arc<Mutex<f32>>,
     /// "ardi" | "gadis" natural neural voice choice. Captured at
     /// enqueue time, so queued sentences never change voice midway.
@@ -1895,6 +2203,7 @@ impl TtsQueue {
         let spoken = Arc::new(Mutex::new(0u64));
         let status = Arc::new(Mutex::new("Suara Adi AI siap (Ardi, terkunci).".to_string()));
         let monitor = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let monitor_out = MonitorOut::new();
         let volume = Arc::new(Mutex::new(1.0f32));
         let voice = Arc::new(Mutex::new("ardi".to_string()));
         let cache: VoiceCache = Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -1904,6 +2213,7 @@ impl TtsQueue {
             let spoken = spoken.clone();
             let status = status.clone();
             let monitor = monitor.clone();
+            let monitor_out = monitor_out.clone();
             let volume = volume.clone();
             let event_tx = event_tx.clone();
             let generation = generation.clone();
@@ -1934,18 +2244,24 @@ impl TtsQueue {
                             // never block or chop the digital mix:
                             // the LIVE voice is TTS -> mixer -> RTMP,
                             // no mic/speaker/loopback involved.
-                            if monitor.load(std::sync::atomic::Ordering::Relaxed) {
+                            let monitor_on = monitor.load(std::sync::atomic::Ordering::Relaxed);
+                            if monitor_on && !monitor_out.is_alive() {
+                                // No cpal device: unique-file PlaySound
+                                // fallback, error shown honestly.
                                 let wav_mon = wav.clone();
                                 let status_mon = status.clone();
                                 std::thread::spawn(move || {
                                     if let Err(e) = play_wav_local(&wav_mon) {
                                         *status_mon.lock().unwrap() = format!(
-                                            "Suara Adi AI masuk mix LIVE digital, tapi monitor speaker gagal: {e}"
+                                            "Suara masuk mix LIVE, tapi speaker PC gagal: {e}. Cek output Windows, tekan Perbaiki."
                                         );
                                     }
                                 });
+                            }
+                            if monitor_on {
                                 *status.lock().unwrap() = format!(
-                                    "Suara Adi AI {label} terkunci: masuk mix LIVE digital + monitor speaker."
+                                    "Suara Adi AI {label}: mix LIVE digital + speaker PC. {}",
+                                    monitor_out.status()
                                 );
                             } else {
                                 *status.lock().unwrap() =
@@ -1965,6 +2281,9 @@ impl TtsQueue {
                                     break;
                                 }
                                 crate::audio::push_tts_audio(&audio, part);
+                                if monitor_on && monitor_out.is_alive() {
+                                    monitor_out.push(part);
+                                }
                                 fed += part.len() / 2;
                                 let due = std::time::Duration::from_secs_f64(
                                     fed as f64 / crate::audio::SAMPLE_RATE as f64,
@@ -2057,6 +2376,7 @@ impl TtsQueue {
             spoken,
             status,
             monitor,
+            monitor_out,
             volume,
             voice,
         }
@@ -2091,6 +2411,7 @@ impl TtsQueue {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         crate::audio::clear_tts_audio(&self.audio);
+        self.monitor_out.clear();
         stop_wav_local();
     }
     /// Drain pending playback lifecycle events (non-blocking).
@@ -2104,6 +2425,128 @@ impl TtsQueue {
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
     }
+}
+
+// ================= Speaker monitor (1.0.55) =================
+// Root cause of "test AI Rina silent on this PC": the monitor used
+// PlaySoundW on ONE shared temp file per process; back-to-back
+// utterances (question then answer) overwrote/deleted each other's
+// file, and the panel claimed "+ monitor speaker" before anything
+// had actually played. Now: a persistent cpal stream on the
+// DEFAULT output device fed the same volume-scaled samples as the
+// LIVE mix, honest device/error status, PlaySound unique-file
+// fallback only if no output device opens.
+
+pub struct MonitorOut {
+    ring: Arc<Mutex<VecDeque<f32>>>, // stereo interleaved 48 kHz
+    pub status: Arc<Mutex<String>>,
+    alive: Arc<AtomicBool>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MonitorOut {
+    pub fn new() -> Arc<Self> {
+        let m = Arc::new(Self {
+            ring: Arc::new(Mutex::new(VecDeque::new())),
+            status: Arc::new(Mutex::new("Speaker PC: belum dibuka.".into())),
+            alive: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        m.reopen();
+        m
+    }
+    /// (Re)open the default output device. Perbaiki button calls
+    /// this after the user fixes Windows sound output.
+    pub fn reopen(&self) {
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.alive.store(false, Ordering::SeqCst);
+        let ring = self.ring.clone();
+        let status = self.status.clone();
+        let alive = self.alive.clone();
+        let generation = self.generation.clone();
+        std::thread::spawn(move || {
+            use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+            let host = cpal::default_host();
+            let Some(device) = host.default_output_device() else {
+                *status.lock().unwrap() =
+                    "Speaker PC tidak ketemu. Cek output suara Windows, lalu tekan Perbaiki.".into();
+                return;
+            };
+            let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "speaker".into());
+            let cfg = match device.default_output_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    *status.lock().unwrap() = format!("Speaker PC ({name}) gagal dibuka: {e}. Tekan Perbaiki.");
+                    return;
+                }
+            };
+            let rate = cfg.sample_rate();
+            let channels = cfg.channels() as usize;
+            let step = 48_000.0f64 / rate as f64;
+            let mut pos = 0.0f64;
+            let mut last = [0.0f32; 2];
+            let ring_cb = ring.clone();
+            let err_status = status.clone();
+            let stream = device.build_output_stream(
+                cfg.config(),
+                move |data: &mut [f32], _| {
+                    let mut ring = ring_cb.lock().unwrap();
+                    for frame in data.chunks_mut(channels.max(1)) {
+                        // Linear resample 48k -> device rate.
+                        while pos >= 1.0 {
+                            if ring.len() >= 2 {
+                                last = [ring.pop_front().unwrap(), ring.pop_front().unwrap()];
+                            } else { last = [0.0, 0.0]; }
+                            pos -= 1.0;
+                        }
+                        let next = if ring.len() >= 2 { [ring[0], ring[1]] } else { [0.0, 0.0] };
+                        let f = pos as f32;
+                        for (i, s) in frame.iter_mut().enumerate() {
+                            let c = i.min(1);
+                            *s = last[c] + (next[c] - last[c]) * f;
+                        }
+                        pos += step;
+                    }
+                },
+                move |e| {
+                    *err_status.lock().unwrap() =
+                        format!("Speaker PC error: {e}. Cek output Windows, tekan Perbaiki.");
+                },
+                None,
+            );
+            match stream {
+                Ok(stream) => {
+                    if stream.play().is_err() {
+                        *status.lock().unwrap() = format!("Speaker PC ({name}) tidak mau bunyi. Tekan Perbaiki.");
+                        return;
+                    }
+                    alive.store(true, Ordering::SeqCst);
+                    *status.lock().unwrap() = format!("Speaker PC: {name} ({rate} Hz) siap, monitor nyala.");
+                    while generation.load(Ordering::SeqCst) == gen {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    alive.store(false, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    *status.lock().unwrap() = format!("Speaker PC ({name}) gagal: {e}. Tekan Perbaiki.");
+                }
+            }
+        });
+    }
+    pub fn push(&self, samples: &[f32]) {
+        let mut ring = self.ring.lock().unwrap();
+        // Cap 30 s: monitor can never grow unbounded / leak.
+        let cap = 48_000 * 2 * 30;
+        if ring.len() + samples.len() > cap {
+            let drop = ring.len() + samples.len() - cap;
+            let d = drop.min(ring.len()); ring.drain(..d);
+        }
+        let keep = samples.len().min(cap);
+        ring.extend(samples[samples.len()-keep..].iter().copied());
+    }
+    pub fn clear(&self) { self.ring.lock().unwrap().clear(); }
+    pub fn is_alive(&self) -> bool { self.alive.load(Ordering::SeqCst) }
+    pub fn status(&self) -> String { self.status.lock().unwrap().clone() }
 }
 
 /// Stop speaker-monitor playback immediately (Windows PlaySound
@@ -2123,9 +2566,11 @@ pub fn stop_wav_local() {
 /// Play WAV bytes on the local speaker (monitor). Windows: winmm
 /// PlaySoundW synchronous in the TTS thread. Linux: aplay/paplay.
 pub fn play_wav_local(wav: &[u8]) -> Result<(), String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "adistudio-tts-monitor-{}.wav",
-        std::process::id()
+        "adistudio-tts-monitor-{}-{}.wav",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&path, wav).map_err(|e| e.to_string())?;
     #[cfg(windows)]
@@ -4129,6 +4574,18 @@ pub fn open_studio_panel(panel: StudioPanel) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn monitor_ring_caps_and_clears() {
+        let m = MonitorOut { ring: Arc::new(Mutex::new(VecDeque::new())),
+            status: Arc::new(Mutex::new(String::new())),
+            alive: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)) };
+        m.push(&vec![0.5f32; 48_000 * 2 * 40]);
+        assert!(m.ring.lock().unwrap().len() <= 48_000 * 2 * 30);
+        m.clear();
+        assert!(m.ring.lock().unwrap().is_empty());
+        assert!(crate::model::default_cohost_monitor());
+    }
+    #[test]
     fn prosody_varies_by_sentence_kind() {
         let gift = ssml_prosody("Wah, makasih banyak Rina buat gift mawar!");
         let idle = ssml_prosody("Sepi-sepi begini enaknya ngobrol, kalian dari kota mana?");
@@ -4214,6 +4671,55 @@ mod tests {
         }
         let blank = Frame::solid(320, 240, [16, 18, 28, 255]);
         assert!(detect_face(&blank).is_none());
+    }
+
+    #[test]
+    fn face_detect_downscale_caps_long_side() {
+        let big = Frame::solid(1920, 1080, [200, 160, 130, 255]);
+        let small = downscale_for_detect(&big, FACE_DETECT_MAX_LONG);
+        assert_eq!((small.width, small.height), (256, 144));
+        assert_eq!(small.rgba.len(), 256 * 144 * 4);
+        // Portrait LIVE size and already-small frames.
+        let portrait = Frame::solid(720, 1280, [200, 160, 130, 255]);
+        let small = downscale_for_detect(&portrait, FACE_DETECT_MAX_LONG);
+        assert_eq!((small.width, small.height), (144, 256));
+        let tiny = Frame::solid(160, 120, [1, 2, 3, 255]);
+        let same = downscale_for_detect(&tiny, FACE_DETECT_MAX_LONG);
+        assert_eq!((same.width, same.height), (160, 120));
+        // Hash is stable for identical content, differs otherwise.
+        assert_eq!(detect_frame_hash(&small), detect_frame_hash(&small.clone()));
+    }
+
+    #[test]
+    fn face_ar_draw_rect_clips_to_rect() {
+        // Sticker drawn into a sub-rect must not touch pixels
+        // outside it (compose blits first, then draws AR on dst).
+        let mut dst = Frame::solid(400, 400, [10, 10, 10, 255]);
+        let face = FaceBox {
+            x: 0.3,
+            y: 0.2,
+            w: 0.4,
+            h: 0.5,
+            eye_y: 0.38,
+            confidence: 0.9,
+            landmarks: [(0.42, 0.39), (0.58, 0.39), (0.5, 0.5), (0.5, 0.62)],
+        };
+        draw_face_ar_rect(&mut dst, (100.0, 50.0, 200.0, 200.0), FaceArStyle::Sticker, face);
+        let px = |x: usize, y: usize| dst.rgba[(y * 400 + x) * 4];
+        assert_eq!(px(0, 0), 10, "outside rect untouched");
+        assert_eq!(px(399, 399), 10, "outside rect untouched");
+        assert!(
+            dst.rgba.chunks_exact(4).any(|p| p[0] == 250 && p[1] == 204),
+            "sticker drawn inside rect"
+        );
+        // Elongate + Glow + Glasses on a full-frame rect change
+        // pixels without panicking at the edges.
+        for style in [FaceArStyle::Glow, FaceArStyle::Glasses, FaceArStyle::Elongate] {
+            let mut f = face_frame();
+            let before = f.rgba.clone();
+            draw_face_ar_rect(&mut f, (0.0, 0.0, 320.0, 240.0), style, face);
+            assert_ne!(before, f.rgba, "{style:?}");
+        }
     }
 
     #[test]
