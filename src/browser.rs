@@ -911,7 +911,7 @@ fn session_inner(
         // shared by the eval cadence and the ack interval below.
         let stage_active = if stage_adaptive {
             let hud_now = crate::cohost::hud();
-            hud_now.speaking() || hud_now.gift_active()
+            hud_now.speaking() || hud_now.gift_active() || hud_now.stage_active_at(Instant::now())
         } else {
             false
         };

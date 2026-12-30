@@ -3,6 +3,18 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.53
+- Pak Guru AI camera traverse fixed (Ximena: kamera stuck di
+  siswa): question frames the student, answer glides to Pak
+  Guru, finished returns to the opening framing. The bridge
+  now renders the scene on phase change / traverse (headless
+  rAF can starve, freezing the canvas while the bubble
+  flipped), the stage stays at speaking cadence through the
+  whole card + traverse back, WebGL context loss reloads the
+  stage once instead of streaming a stuck shot, and the
+  invalid comment reaction key that threw in the bridge on
+  every comment is gone. Her scene file is untouched.
+
 ## 1.0.52
 - Master improvement list round (Ryzen 3 3200U / Vega 3):
   absolute-deadline frame pacing for stable 30 fps output,

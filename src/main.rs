@@ -1106,7 +1106,10 @@ impl AdiStudio {
                     _ => "1",
                 }
                 .to_string(),
-                cohost::Priority::Comment => "t".to_string(),
+                // Her REAKSI keys are q/w/e/r/1..6; there is
+                // no "t" pose, and mulaiAksi('t') threw in
+                // the bridge on every comment (1.0.53).
+                cohost::Priority::Comment => String::new(),
                 cohost::Priority::NewViewer => "q".to_string(),
                 _ => String::new(),
             },

@@ -1956,6 +1956,26 @@ impl HudState {
     pub fn gift_active(&self) -> bool {
         self.gift_until.map(|t| t > Instant::now()).unwrap_or(false)
     }
+    /// Stage browser must stay at speaking cadence while the
+    /// Pak Guru card is up (question -> student, answer ->
+    /// teacher) and for the camera traverse back to the opening
+    /// framing after the answer hold expires (1.0.53, Ximena:
+    /// kamera stuck di siswa). Speaking/gift alone went idle
+    /// between sentences, so eval + screencast ack slowed to
+    /// idle rates mid-traverse and the shot never arrived.
+    pub fn stage_active_at(&self, now: Instant) -> bool {
+        // Pure card/traverse part; the caller ORs speaking/gift.
+        if self.persona != "guru" {
+            return false;
+        }
+        if self.board_stage_phase_at(now) != "idle" {
+            return true;
+        }
+        // Traverse back: keep full cadence ~2 s past the hold.
+        self.board_hold_until
+            .map(|t| now < t + Duration::from_secs(2))
+            .unwrap_or(false)
+    }
     /// Speech progress 0..1 for the karaoke caption.
     pub fn speak_progress(&self) -> f32 {
         match self.speak_started {
@@ -3222,7 +3242,7 @@ mod tests {
         assert!(page.contains("#panel{display:none!important}"),
             "control panel hidden from stream");
         // Ryzen 3 performance bridge, visual unchanged.
-        assert!(page.contains("now-lastRender<40"), "render capped at capture fps");
+        assert!(page.contains("(minGap||40)"), "render capped at capture fps");
         assert!(page.contains("L.shadow.mapSize.set(1024,1024)"));
         assert!(page.contains("matrixAutoUpdate=false"));
         // Other personas keep her Adi AI head page.
@@ -3299,13 +3319,51 @@ mod tests {
         // failsafe to idle, so the camera cannot stick on the
         // student after the card leaves.
         assert!(bridge.contains("__adiLastSet"));
-        assert!(bridge.contains(">1500"));
+        assert!(bridge.contains(">4000"));
         assert!(bridge.contains("window.__adiPhase='idle'"));
         assert!(bridge.contains("target=phase==='question'?-1:(phase==='answer'?1:0)"));
         assert!(bridge.contains("1-Math.exp(-dt/320)"));
         assert!(bridge.contains("window.__adiFokus=cur"));
         assert!(bridge.contains("adiEnforceCamera();"));
         assert!(bridge.contains("cam.position.set(x,3.2,15)"));
+        // 1.0.53: bridge renders on eval (rAF can starve
+        // headless, canvas froze on the student while the
+        // bubble flipped to the answer), shared 24 fps cap,
+        // context-lost reload guard.
+        assert!(bridge.contains("window.__adiRenderNow=function(minGap)"));
+        assert!(bridge.contains("window.__adiRenderNow(100)"));
+        assert!(bridge.contains("r.render=function(a,b){window.__adiRenderNow();}"));
+        assert!(bridge.contains("webglcontextlost"));
+    }
+
+    #[test]
+    fn guru_stage_active_through_card_and_traverse_back() {
+        // 1.0.53 sequence: idle quiet, question active,
+        // answer active even between sentences, traverse
+        // back active ~2 s past hold, then quiet again.
+        let t0 = Instant::now();
+        let mut hud = HudState::default();
+        hud.persona = "guru".into();
+        assert!(!hud.stage_active_at(t0));
+        hud.board_begin_question(7, "Kenapa langit biru?", t0);
+        assert!(hud.stage_active_at(t0));
+        assert!(hud.board_set_answer(7, "Karena hamburan cahaya.", t0));
+        assert!(hud.board_answer_started(7));
+        assert!(hud.stage_active_at(t0 + Duration::from_secs(5)));
+        assert!(hud.board_answer_finished(7, t0 + Duration::from_secs(9)));
+        // Hold + traverse back to opening framing.
+        assert!(hud.stage_active_at(t0 + Duration::from_secs(9) + BOARD_HOLD));
+        assert!(hud.stage_active_at(
+            t0 + Duration::from_secs(9) + BOARD_HOLD + Duration::from_millis(1500)
+        ));
+        assert!(!hud.stage_active_at(
+            t0 + Duration::from_secs(9) + BOARD_HOLD + Duration::from_secs(3)
+        ));
+        // Non-guru persona: card state never forces cadence.
+        let mut hud = HudState::default();
+        hud.persona = "adi-ai".into();
+        hud.board_begin_question(7, "Halo?", t0);
+        assert!(!hud.stage_active_at(t0));
     }
 
     #[test]
@@ -4283,7 +4341,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
   function adiEnforceCamera(){
     try{
       var nowMs=performance.now();
-      if(nowMs-(window.__adiLastSet||0)>1500){
+      if(nowMs-(window.__adiLastSet||0)>4000){
         window.__adiPhase='idle'; window.__adiSpeaking=false;
         window.__adiLevel=0;
       }
@@ -4353,12 +4411,25 @@ pub const GURU_BRIDGE_JS: &str = r#"
     scene.traverse(function(o){
       if(!animated.has(o)&&o!==scene){o.updateMatrix(); o.matrixAutoUpdate=false;}
     });
-    var origRender=r.render.bind(r), lastRender=0;
+    var origRender=r.render.bind(r);
     var frames=0, fpsAt=performance.now(), ratio=1;
-    r.render=function(a,b){
+    // 1.0.53 (Ximena: kamera stuck di siswa, bubble berubah
+    // tapi shot tidak geser ke Pak Guru): in the headless
+    // stage browser the page rAF loop can starve to ~1-2 fps
+    // (measured via CDP screencast: frames only arrived on
+    // DOM bubble changes, canvas frozen at the student
+    // framing while fokus/cam already pointed at the
+    // teacher). So the bridge renders the scene itself on
+    // every AdiStudio eval (33-50 ms while the card is up),
+    // sharing one 24 fps cap with the page loop: total
+    // renders never exceed the capture rate, but a fresh
+    // canvas frame with the current camera/mouth is
+    // guaranteed even if rAF never fires.
+    window.__adiLastRender=0;
+    window.__adiRenderNow=function(minGap){
       var now=performance.now();
-      if(now-lastRender<40) return; // 24 fps, capture rate
-      lastRender=now; frames++;
+      if(now-(window.__adiLastRender||0)<(minGap||40)) return;
+      window.__adiLastRender=now; frames++;
       if(now-fpsAt>=2000){
         var fps=frames*1000/(now-fpsAt); frames=0; fpsAt=now;
         var next=ratio;
@@ -4393,8 +4464,25 @@ pub const GURU_BRIDGE_JS: &str = r#"
         }
       }catch(e){}
       adiEnforceCamera();
-      origRender(a,b);
+      origRender(scene,cam);
     };
+    r.render=function(a,b){window.__adiRenderNow();};
+    // Frozen canvas with live DOM is also the WebGL
+    // context-lost signature on the Vega iGPU: reload the
+    // stage page once (her file + bridge, same framing
+    // state re-sent by eval) instead of streaming a stuck
+    // shot forever. window.name survives the reload and
+    // rate-limits it to once per 30 s.
+    try{
+      r.domElement.addEventListener('webglcontextlost',function(e){
+        e.preventDefault();
+        var last=parseInt(window.name||'0',10)||0;
+        if(Date.now()-last>30000){
+          window.name=String(Date.now());
+          setTimeout(function(){location.reload();},400);
+        }
+      });
+    }catch(e){}
   }catch(e){}
   try{
     tahan=false; ngomong=false; kalimat='';
@@ -4460,6 +4548,19 @@ pub const GURU_BRIDGE_JS: &str = r#"
         window.__adiSeq=seq;
         mulaiAksi(reaction,viewer,avatar);
       }
+    }catch(e){}
+    // Fresh canvas frame when the shot must move (see
+    // __adiRenderNow): phase change or traverse still in
+    // flight, throttled to ~10 fps so screencast readback
+    // never blocks the eval thread; steady framing keeps
+    // the page loop's own renders. Question -> student,
+    // answer -> teacher, idle -> opening framing.
+    try{
+      var tgt=window.__adiPhase==='question'?-1:(window.__adiPhase==='answer'?1:0);
+      if(window.__adiRenderNow&&(window.__adiPhase!==window.__adiLastPhase
+          ||Math.abs(tgt-(window.__adiFokus||0))>0.02))
+        window.__adiRenderNow(100);
+      window.__adiLastPhase=window.__adiPhase;
     }catch(e){}
   };
 })();
