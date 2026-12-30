@@ -3,6 +3,61 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.56
+- Source completeness (Ximena: zip would not build -- missing
+  src/ui_panels.rs, compose::downscale_bilinear,
+  Engine::latest_output_frame): those files/functions existed
+  locally since 1.0.54 but the 1.0.54 source push never landed
+  on GitHub main, so a zip of main could not build. This round
+  pushes the complete source and verifies a clean
+  `cargo build --release` from a fresh copy with no target/.
+- Output scaling is bilinear (compose blit, fixed-point
+  premultiplied, exact 1:1 fast path) -- text/faces no longer
+  nearest-neighbour jagged on viewer phones. Face-detect
+  downscale is bilinear too.
+- Filter/chroma/rounded-corner path: row-parallel bands, and
+  filtered sources earn the second thread at a quarter of the
+  plain pixel count (360x640 filtered camera on 2c/4t);
+  rounded corners skip distance math outside corner squares.
+- Images decode in background (ImageCache, slideshow next
+  slide prefetched); now LUT .cube load+parse and slideshow
+  folder listing also run on side threads, never compose.
+- GPU compositing still not in: CPU parallel + bilinear
+  first, judged by the perf monitor numbers on her laptop.
+
+## 1.0.55
+- Test voice audible on this PC (Ximena: Rina test silent
+  locally): persistent speaker monitor on the default Windows
+  output device fed the same samples as the LIVE mix (the old
+  PlaySound monitor shared one temp file, back-to-back
+  utterances overwrote each other), "Dengar di speaker PC ini"
+  toggle default ON, Tes suara / manual test force monitor ON
+  + unmute, "Perbaiki speaker" reopens the output device.
+  Digital LIVE voice untouched.
+
+## 1.0.54
+- Preview compose off the UI thread (own worker, latest-only),
+  LIVE/recording preview is the engine output frame downscaled
+  bilinear (scene not composed twice), UI responsive while
+  LIVE (only video texture throttled ~30 fps adaptive),
+  preview panel-sized 640-720px, bilinear blits row-parallel
+  capped 2 threads on 4-thread laptops, capture/media buffers
+  reused, Face AR detection on a worker, images/slideshow
+  decode in background with prefetch, compose/upload/encode
+  timing EMA in status bar + Self-Test.
+- Bottom dock resizable + scrolls (no clipped panels), window
+  maximized fitting 1366x768, toolbar deduped, short audio
+  errors with working "Perbaiki", cache_key covers every
+  visual source field, main.rs split started (ui_panels.rs).
+- Pak Guru AI is Muslim (Assalamualaikum opening, answers
+  Islam, religion material per Islam in easy student
+  language) with memory: per-viewer thread + rolling summary
+  + session topics, follow-ups stay connected.
+- Punished (status_code 10018) explained plainly, no retry
+  hammering, no bypass; light official path via
+  livecenter.tiktok.com Server URL + Stream Key into manual
+  RTMP, no heavy LIVE Studio.
+
 ## 1.0.53
 - Pak Guru AI camera traverse fixed (Ximena: kamera stuck di
   siswa): question frames the student, answer glides to Pak

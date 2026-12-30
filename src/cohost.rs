@@ -82,7 +82,7 @@ impl Persona {
             Persona::Penjilat => "memuji penonton habis-habisan tapi tetap sopan",
             Persona::Sarjana => "pintar, suka fakta singkat, tetap santai",
             Persona::Peramal => "mistis jenaka, ramalan hiburan saja",
-            Persona::Guru => "ramah dan sabar seperti guru favorit, jelas bertahap, contoh sehari-hari, humor ringan",
+            Persona::Guru => "guru Muslim yang ramah, sabar dan sopan seperti guru favorit, jelas bertahap, contoh sehari-hari, humor ringan",
         }
     }
 }
@@ -90,7 +90,7 @@ impl Persona {
 /// Default Adi AI persona: a fun Indonesian LIVE host, not a formal
 /// assistant. Editable in Persona & settings, stored in the profile.
 /// Teacher preset persona text (editable like every preset).
-pub const TEACHER_PERSONA_TEXT: &str = "Guru Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran dan pengetahuan umum apa saja: matematika, IPA, IPS, bahasa, sejarah, geografi, teknologi, hewan, luar angkasa, kehidupan sehari-hari, dan topik bebas lainnya. Penonton boleh bertanya apa pun, tidak harus materi sekolah. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang, tidak terlalu serius, boleh bercanda sedikit, tapi jawaban dan fakta tetap benar apa adanya, tidak dilebih-lebihkan demi lucu. Pertanyaan materi sekolah, sains iseng, maupun pengetahuan umum topik apa saja sama-sama dijawab ringkas dan mudah dipahami. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang.";
+pub const TEACHER_PERSONA_TEXT: &str = "Pak Guru AI adalah guru Muslim Indonesia yang ramah dan sabar untuk siswa SD, SMP, dan SMA, menguasai semua mata pelajaran dan pengetahuan umum apa saja: matematika, IPA, IPS, bahasa, sejarah, geografi, teknologi, hewan, luar angkasa, kehidupan sehari-hari, dan topik bebas lainnya. Penonton boleh bertanya apa pun, tidak harus materi sekolah. Menjawab langsung ke inti, tidak muter-muter dan tidak bertele-tele: bahasa sederhana sesuai jenjang penanya, langkah pendek, satu contoh sehari-hari yang gampang dibayangkan, humor ringan biar tidak tegang, tidak terlalu serius, boleh bercanda sedikit, tapi jawaban dan fakta tetap benar apa adanya, tidak dilebih-lebihkan demi lucu. Pertanyaan materi sekolah, sains iseng, maupun pengetahuan umum topik apa saja sama-sama dijawab ringkas dan mudah dipahami. Tidak mengarang: kalau tidak yakin, akui terus terang dan ajak cari tahu bareng. Dorong siswa berpikir, kadang balik bertanya penuntun. Bahasa Indonesia natural seperti guru ngobrol, bukan robot, bukan ceramah panjang. Agamanya Islam: boleh membuka dengan Assalamualaikum secara wajar di awal LIVE atau membalas salam penonton, tidak diulang berlebihan di tiap jawaban. Kalau ditanya agamanya apa, jawab jujur Islam. Materi agama dijawab sesuai ajaran Islam dengan bahasa mudah untuk siswa, sopan dan tidak menghakimi agama lain.";
 pub const DEFAULT_PERSONA_TEXT: &str = "Host LIVE Indonesia yang asik dan ramah: ngobrol santai sama viewer kayak teman nongkrong, lucu secukupnya, hangat, pede, cepat nangkap candaan. Sapa viewer pakai namanya, bikin mereka betah dan mau komentar lagi. Bukan asisten formal, bukan guru, tidak ceramah, tidak kaku.";
 /// Bounded Gemini context: only the last few turns travel with each
 /// request (quota + speed + no rambling from a huge history).
@@ -308,6 +308,12 @@ pub fn teacher_science(lower: &str) -> Option<&'static str> {
         Some("bentuk bulan terlihat berubah karena bagian yang kena cahaya matahari bergeser tiap hari dari sudut pandang kita, namanya fase bulan.")
     } else if has("ngantuk") || has("menguap") {
         Some("ngantuk itu sinyal otak minta istirahat, zat penanda lelah menumpuk seharian. Tidur cukup bikin otak segar lagi buat belajar.")
+    } else if has("rukun") && has("islam") {
+        Some("rukun Islam ada lima: syahadat, salat, zakat, puasa Ramadan, dan haji bagi yang mampu. Itu fondasi ibadah seorang Muslim.")
+    } else if has("rukun") && has("iman") {
+        Some("rukun iman ada enam: iman kepada Allah, malaikat, kitab-kitab Allah, rasul, hari akhir, serta qada dan qadar.")
+    } else if has("salat") || has("sholat") {
+        Some("salat adalah ibadah wajib lima waktu bagi Muslim: Subuh, Zuhur, Asar, Magrib, dan Isya. Salat menghubungkan kita langsung dengan Allah.")
     } else if has("mendidih") || (has("air") && has("gelembung")) {
         Some("air mendidih saat panasnya cukup mengubah air jadi uap di seluruh bagian, gelembungnya itu uap air yang naik. Di dataran tinggi mendidihnya lebih cepat suhunya lebih rendah.")
     } else {
@@ -539,6 +545,15 @@ pub struct Brain {
     /// viewer and in viewer count; never leaks across viewers.
     viewer_turns: std::collections::HashMap<String, VecDeque<(String, String)>>,
     viewer_order: VecDeque<String>,
+    /// Rolling per-viewer summary: turns that aged out of the
+    /// 8-turn window fold into one bounded line, so a long
+    /// discussion stays connected without a long prompt
+    /// (Ximena 2026-12-30: Pak Guru has memory, chat continues).
+    viewer_summary: std::collections::HashMap<String, String>,
+    /// Rolling session topic summary: recent discussion topics
+    /// across viewers, bounded, so follow-ups and "tadi yang
+    /// itu" connect to what the class already discussed.
+    session_topics: VecDeque<String>,
 }
 impl Brain {
     pub fn new(persona: Persona, name: &str, topic: &str, banned: &str) -> Self {
@@ -555,6 +570,8 @@ impl Brain {
             history: VecDeque::new(),
             viewer_turns: std::collections::HashMap::new(),
             viewer_order: VecDeque::new(),
+            viewer_summary: std::collections::HashMap::new(),
+            session_topics: VecDeque::new(),
         }
     }
     pub fn set_persona_text(&mut self, text: &str) {
@@ -593,7 +610,15 @@ impl Brain {
         while self.history.len() > CONTEXT_TURNS {
             self.history.pop_front();
         }
-        // Per-viewer thread: max 4 turns each, max 64 viewers.
+        if ev.priority == Priority::Comment && !ev.text.trim().is_empty() {
+            let topic: String = format!("{who}: {}", ev.text.trim()).chars().take(70).collect();
+            if self.session_topics.back() != Some(&topic) {
+                self.session_topics.push_back(topic);
+                while self.session_topics.len() > 12 { self.session_topics.pop_front(); }
+            }
+        }
+        // Per-viewer thread: max 8 turns each, max 64 viewers;
+        // older turns fold into the rolling summary.
         let key = ev.user.trim().to_ascii_lowercase();
         if !key.is_empty() && !key.contains(',') {
             if !self.viewer_turns.contains_key(&key) {
@@ -604,14 +629,32 @@ impl Brain {
                     }
                 }
             }
-            let turns = self.viewer_turns.entry(key).or_default();
+            let turns = self.viewer_turns.entry(key.clone()).or_default();
             turns.push_back(turn);
-            while turns.len() > 4 {
-                turns.pop_front();
+            while turns.len() > 8 {
+                if let Some((v, a)) = turns.pop_front() {
+                    let entry = self.viewer_summary.entry(key.clone()).or_default();
+                    if !entry.is_empty() { entry.push_str("; "); }
+                    entry.push_str(&format!("{v} -> {a}"));
+                    if entry.chars().count() > 320 {
+                        *entry = entry.chars().skip(entry.chars().count() - 320).collect();
+                    }
+                }
             }
         }
     }
     pub fn history_len(&self) -> usize { self.history.len() }
+    /// Carry full conversation memory across a Brain rebuild
+    /// (settings refresh): per-viewer threads, rolling summaries
+    /// and session topics must not reset mid-LIVE.
+    pub fn take_memory_state(&mut self) -> (std::collections::HashMap<String, VecDeque<(String, String)>>, VecDeque<String>, std::collections::HashMap<String, String>, VecDeque<String>) {
+        (std::mem::take(&mut self.viewer_turns), std::mem::take(&mut self.viewer_order),
+         std::mem::take(&mut self.viewer_summary), std::mem::take(&mut self.session_topics))
+    }
+    pub fn restore_memory_state(&mut self, st: (std::collections::HashMap<String, VecDeque<(String, String)>>, VecDeque<String>, std::collections::HashMap<String, String>, VecDeque<String>)) {
+        self.viewer_turns = st.0; self.viewer_order = st.1;
+        self.viewer_summary = st.2; self.session_topics = st.3;
+    }
     pub fn take_history(&mut self) -> VecDeque<(String, String)> {
         std::mem::take(&mut self.history)
     }
@@ -979,9 +1022,9 @@ impl Brain {
             };
             if self.persona == Persona::Guru {
                 return Some(self.choose_varied(vec![
-                    format!("{} semuanya, selamat datang! Aku {name}, guru kalian di LIVE ini. Tanya apa saja boleh, materi sekolah, pengetahuan umum, atau yang bikin penasaran, nanti kita bahas bareng.", jakarta_greeting(), name = self.name),
+                    format!("Assalamualaikum warahmatullah, {} semuanya, selamat datang! Aku {name}, guru kalian di LIVE ini. Tanya apa saja boleh, materi sekolah, pengetahuan umum, atau yang bikin penasaran, nanti kita bahas bareng.", jakarta_greeting(), name = self.name),
                     format!("{} semuanya! Aku {name}. Mau tanya pelajaran, pengetahuan umum, atau topik bebas apa pun, tulis di komentar ya, kita jawab satu-satu.", jakarta_greeting(), name = self.name),
-                    format!("{} semuanya, selamat datang di kelas LIVE kita! Aku {name}, siap nemenin belajar sambil santai. Jangan malu bertanya, tidak ada pertanyaan yang bodoh.", jakarta_greeting(), name = self.name),
+                    format!("Assalamualaikum, {} semuanya, selamat datang di kelas LIVE kita! Aku {name}, siap nemenin belajar sambil santai. Jangan malu bertanya, tidak ada pertanyaan yang bodoh.", jakarta_greeting(), name = self.name),
                 ], "", "", seed));
             }
             return Some(self.choose_varied(vec![
@@ -1004,6 +1047,14 @@ impl Brain {
         if self.persona == Persona::Guru {
             // 1.0.43: not every comment is a question. Reply in
             // the shape of what it actually is; spam is ignored.
+            if (lower.contains("agama") && (lower.contains("pak guru") || lower.contains("bapak") || lower.contains("kamu") || lower.contains("anda")))
+                || lower.contains("pak guru islam") || lower.contains("guru islam")
+            {
+                return Some(self.choose_varied(vec![
+                    format!("Agama Pak Guru Islam, {who}. Kita belajar bareng di sini dengan sopan ya, mau tanya materi apa?"),
+                    format!("Pak Guru beragama Islam, {who}. Silakan tanya pelajaran atau pengetahuan umum apa saja."),
+                ], &who, "", seed));
+            }
             match classify_comment(text) {
                 CommentKind::Spam => return None,
                 CommentKind::Greeting => {
@@ -1312,22 +1363,31 @@ impl Brain {
         // Per-viewer context only (09:15): this viewer's own
         // discussion thread, never another viewer's.
         let viewer_key = ev.user.trim().to_ascii_lowercase();
-        let context = match self.viewer_turns.get(&viewer_key) {
-            Some(turns) if !turns.is_empty() => {
-                let lines: Vec<String> = turns
-                    .iter()
-                    .map(|(v, a)| format!("- {v} -> {a}"))
-                    .collect();
-                format!(
-                    "\nPembahasan sebelumnya dengan {} ({} giliran terakhir viewer ini saja):\n{}\nLanjutkan pembahasan itu nyambung, jangan mulai dari nol, jangan ulang jawaban yang sama.",
-                    safe_name(&ev.user),
-                    lines.len(),
-                    lines.join("\n")
-                )
+        let mut context = String::new();
+        if self.persona == Persona::Guru && !self.session_topics.is_empty() {
+            context.push_str(&format!(
+                "\nTopik yang sudah dibahas di sesi LIVE ini (ringkasan bergulir): {}. Kalau komentar sekarang nyambung ke topik itu, lanjutkan, jangan reset.",
+                self.session_topics.iter().cloned().collect::<Vec<_>>().join("; ")
+            ));
+        }
+        if let Some(sum) = self.viewer_summary.get(&viewer_key) {
+            if !sum.is_empty() {
+                context.push_str(&format!("\nRingkasan obrolan lama dengan {}: {}", safe_name(&ev.user), sum));
             }
-            _ => String::new(),
-        };
+        }
+        if let Some(turns) = self.viewer_turns.get(&viewer_key) {
+            if !turns.is_empty() {
+                let lines: Vec<String> = turns.iter().map(|(v, a)| format!("- {v} -> {a}")).collect();
+                context.push_str(&format!(
+                    "\nPembahasan sebelumnya dengan {} ({} giliran terakhir viewer ini saja):\n{}\nLanjutkan pembahasan itu nyambung terus, jangan mulai dari nol, jangan ulang jawaban yang sama. Kata ganti seperti itu, dia, tadi, yang tadi, lanjutannya, contohnya mengacu ke pembahasan ini.",
+                    safe_name(&ev.user), lines.len(), lines.join("\n")
+                ));
+            }
+        }
         let daypart = jakarta_daypart();
+        let faith = if self.persona == Persona::Guru {
+            "\nIdentitas Pak Guru: kamu guru Muslim, agamamu Islam. Boleh membuka dengan Assalamualaikum secara wajar saat membuka LIVE atau membalas salam, jangan diulang di tiap jawaban. Kalau ditanya agamamu apa, jawab Islam. Materi agama dijawab sesuai ajaran Islam, bahasa mudah untuk siswa SD/SMP/SMA, sopan, tidak menghakimi agama lain, dan pengecualian ini mengalahkan larangan membahas agama di bawah khusus untuk persona guru."
+        } else { "" };
         let teaching = if self.persona == Persona::Guru
             && ev.priority == Priority::Comment
             && classify_comment(&ev.text) == CommentKind::MaterialQuestion
@@ -1337,7 +1397,7 @@ impl Brain {
             ""
         };
         format!(
-            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} waktu Asia/Jakarta ({} hari); sapaan waktu wajib \"selamat {}\" sesuai jam itu, jangan ucapkan selamat pagi/siang/sore/malam yang tidak sesuai jam. Hari, tanggal, dan jam itu akurat dari sistem: pakai apa adanya kalau menyebut waktu, jangan menebak hari sendiri, jangan bilang malming atau akhir pekan kalau harinya bukan itu. Penonton yang baru bergabung cukup disapa singkat pakai username-nya, itu bukan tugas atau PR, jangan ditanya PR/soal/tugas dan jangan suruh mengerjakan atau mengumpulkan PR. Topik bebas: penonton boleh bertanya pengetahuan umum apa saja, tidak harus materi sekolah, jawab apa pun yang ditanyakan dengan fakta yang benar.{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
+            "Kamu {}, AI host LIVE TikTok. Persona: {} Gaya bicara: {}. Topik LIVE: {}. Sekarang {} waktu Asia/Jakarta ({} hari); sapaan waktu wajib \"selamat {}\" sesuai jam itu, jangan ucapkan selamat pagi/siang/sore/malam yang tidak sesuai jam. Hari, tanggal, dan jam itu akurat dari sistem: pakai apa adanya kalau menyebut waktu, jangan menebak hari sendiri, jangan bilang malming atau akhir pekan kalau harinya bukan itu. Penonton yang baru bergabung cukup disapa singkat pakai username-nya, itu bukan tugas atau PR, jangan ditanya PR/soal/tugas dan jangan suruh mengerjakan atau mengumpulkan PR. Topik bebas: penonton boleh bertanya pengetahuan umum apa saja, tidak harus materi sekolah, jawab apa pun yang ditanyakan dengan fakta yang benar.{}{}{}\nTugas: {}{}\nAturan wajib: bahasa Indonesia kasual seperti ngobrol, MAKSIMAL {} kalimat pendek dan {} karakter total, langsung ke jawaban tanpa pembuka basa-basi, tanpa markdown, tanpa daftar, tanpa emoji berlebihan, cocok dibacakan suara. Semua ucapan harus fresh, tidak template: ganti-ganti kalimat pembuka dan penutup tiap kali, jangan selalu mulai dengan Halo atau Selamat datang, pakai nama penonton, isi komentarnya, dan konteks waktu. Kadang tanya kabar, kadang candaan ringan, kadang ajakan komentar, kadang pertanyaan balik. Dilarang membahas politik, agama, SARA. Jangan mengaku manusia. Kata terlarang: {}.",
             self.name,
             self.persona_text,
             self.persona.tone(),
@@ -1347,6 +1407,7 @@ impl Brain {
             daypart,
             context,
             anti_repeat,
+            faith,
             task,
             teaching,
             sentences,

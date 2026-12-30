@@ -6,7 +6,27 @@ use crate::capture::{DeviceInfo, SharedProvider};
 use crate::compose::Frame;
 use crate::model::SourceKind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
+
+/// 1.0.54: recycled frame buffers shared between the WGC handler
+/// thread (producer) and the receiver loop (which reclaims the
+/// replaced published frame when its Arc is unique). Without
+/// this, every captured frame allocated a fresh multi-MB Vec.
+type BufferPool = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn pool_take(pool: &BufferPool) -> Vec<u8> {
+    pool.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
+
+fn pool_put(pool: &BufferPool, buf: Vec<u8>) {
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() < 2 {
+        guard.push(buf);
+    }
+}
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame as WcFrame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -57,6 +77,7 @@ pub fn list_windows() -> Vec<DeviceInfo> {
 
 struct CapHandler {
     tx: mpsc::SyncSender<(u32, u32, Vec<u8>)>,
+    pool: BufferPool,
     scratch: Vec<u8>,
     /// Last frame actually forwarded to the receiver. Output
     /// is 30 fps, so frames arriving <33 ms after it are
@@ -68,11 +89,13 @@ struct CapHandler {
     last_forwarded: Option<std::time::Instant>,
 }
 impl GraphicsCaptureApiHandler for CapHandler {
-    type Flags = mpsc::SyncSender<(u32, u32, Vec<u8>)>;
+    type Flags = (mpsc::SyncSender<(u32, u32, Vec<u8>)>, BufferPool);
     type Error = Box<dyn std::error::Error + Send + Sync>;
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        let (tx, pool) = ctx.flags;
         Ok(Self {
-            tx: ctx.flags,
+            tx,
+            pool,
             scratch: Vec::new(),
             last_forwarded: None,
         })
@@ -88,12 +111,21 @@ impl GraphicsCaptureApiHandler for CapHandler {
         }
         let (w, h) = (frame.width(), frame.height());
         let mut buf = frame.buffer()?;
-        let px = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
+        // One copy out of the WGC buffer is unavoidable (it is
+        // recycled by the OS), but the destination allocation is
+        // reused from the pool instead of to_vec() per frame.
+        let mut px = pool_take(&self.pool);
+        px.clear();
+        px.extend_from_slice(buf.as_nopadding_buffer(&mut self.scratch));
         // Only count frames the receiver actually got: if the
         // channel is full, the next frame must not be throttled
         // away as well.
-        if self.tx.try_send((w, h, px)).is_ok() {
-            self.last_forwarded = Some(now);
+        match self.tx.try_send((w, h, px)) {
+            Ok(()) => self.last_forwarded = Some(now),
+            Err(mpsc::TrySendError::Full((_, _, px)))
+            | Err(mpsc::TrySendError::Disconnected((_, _, px))) => {
+                pool_put(&self.pool, px);
+            }
         }
         Ok(())
     }
@@ -121,6 +153,7 @@ pub fn run_capture(
         st.status = Some("Memulai Windows Graphics Capture…".into());
     }
     let (tx, rx) = mpsc::sync_channel::<(u32, u32, Vec<u8>)>(2);
+    let pool: BufferPool = Arc::new(Mutex::new(Vec::new()));
     // WGC start on its own thread with a watchdog: if it does
     // not answer in 2.5 s, fall back to BitBlt instead of
     // hanging the source (and the Self-Test probe) forever.
@@ -142,6 +175,7 @@ pub fn run_capture(
         let kind = kind;
         let device_id = device_id.to_owned();
         let tx = tx.clone();
+        let pool = pool.clone();
         std::thread::spawn(move || {
             macro_rules! start {
                 ($target:expr) => {{
@@ -153,7 +187,7 @@ pub fn run_capture(
                         MinimumUpdateIntervalSettings::Default,
                         DirtyRegionSettings::Default,
                         ColorFormat::Bgra8,
-                        tx.clone(),
+                        (tx.clone(), pool.clone()),
                     );
                     CapHandler::start_free_threaded(settings)
                 }};
@@ -267,22 +301,30 @@ pub fn run_capture(
                 let mut rgba = bgra;
                 crate::capture::bgra_to_rgba_in_place(&mut rgba);
                 frames += 1;
-                let mut st = state.lock().unwrap();
-                st.frames_received += 1;
-                st.last_frame = Some(std::time::Instant::now());
-                st.status = None;
-                st.frame = Some(Arc::new(Frame {
-                    width: w,
-                    height: h,
-                    rgba,
-                }));
-                st.width = w;
-                st.height = h;
-                st.error = None;
-                if last.elapsed() >= std::time::Duration::from_secs(1) {
-                    st.fps = frames as f32 / last.elapsed().as_secs_f32();
-                    frames = 0;
-                    last = std::time::Instant::now();
+                let old = {
+                    let mut st = state.lock().unwrap();
+                    st.frames_received += 1;
+                    st.last_frame = Some(std::time::Instant::now());
+                    st.status = None;
+                    let old = st.frame.replace(Arc::new(Frame {
+                        width: w,
+                        height: h,
+                        rgba,
+                    }));
+                    st.width = w;
+                    st.height = h;
+                    st.error = None;
+                    if last.elapsed() >= std::time::Duration::from_secs(1) {
+                        st.fps = frames as f32 / last.elapsed().as_secs_f32();
+                        frames = 0;
+                        last = std::time::Instant::now();
+                    }
+                    old
+                };
+                if let Some(old) = old {
+                    if let Ok(mut f) = Arc::try_unwrap(old) {
+                        pool_put(&pool, std::mem::take(&mut f.rgba));
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -465,8 +507,16 @@ fn bitblt_fallback(
 
     let mut frames = 0u32;
     let mut last = std::time::Instant::now();
+    // 1.0.54: recycled DIB buffer + absolute-deadline pacing
+    // (the old relative sleep(33ms - elapsed) drifted by the
+    // sleep overshoot every frame, like the pre-1.0.52 engine).
+    let mut spare_rgba: Option<Vec<u8>> = None;
+    let mut pacer = crate::engine::FramePacer::default();
+    let pace_epoch = std::time::Instant::now();
+    let frame_dur = std::time::Duration::from_millis(33);
     while !stop.load(Ordering::SeqCst) {
         let tick = std::time::Instant::now();
+        pacer.begin_tick(tick.duration_since(pace_epoch), frame_dur);
         let shot: Option<(u32, u32, Vec<u8>)> = unsafe {
             // Resolve / validate the target window.
             let hwnd = if window_kind {
@@ -562,7 +612,8 @@ fn bitblt_fallback(
                         bmi.bmiHeader.biPlanes = 1;
                         bmi.bmiHeader.biBitCount = 32;
                         bmi.bmiHeader.biCompression = BI_RGB.0;
-                        let mut bgra = vec![0u8; (w * h * 4) as usize];
+                        let mut bgra = spare_rgba.take().unwrap_or_default();
+                        bgra.resize((w * h * 4) as usize, 0);
                         let lines = GetDIBits(
                             mem_dc,
                             bitmap,
@@ -597,18 +648,26 @@ fn bitblt_fallback(
                 let mut rgba = bgra;
                 crate::capture::bgra_to_rgba_in_place(&mut rgba);
                 frames += 1;
-                let mut st = state.lock().unwrap();
-                st.frames_received += 1;
-                st.last_frame = Some(std::time::Instant::now());
-                st.status = None;
-                st.error = None;
-                st.frame = Some(Arc::new(Frame { width: w, height: h, rgba }));
-                st.width = w;
-                st.height = h;
-                if last.elapsed() >= std::time::Duration::from_secs(1) {
-                    st.fps = frames as f32 / last.elapsed().as_secs_f32();
-                    frames = 0;
-                    last = std::time::Instant::now();
+                let old = {
+                    let mut st = state.lock().unwrap();
+                    st.frames_received += 1;
+                    st.last_frame = Some(std::time::Instant::now());
+                    st.status = None;
+                    st.error = None;
+                    let old = st.frame.replace(Arc::new(Frame { width: w, height: h, rgba }));
+                    st.width = w;
+                    st.height = h;
+                    if last.elapsed() >= std::time::Duration::from_secs(1) {
+                        st.fps = frames as f32 / last.elapsed().as_secs_f32();
+                        frames = 0;
+                        last = std::time::Instant::now();
+                    }
+                    old
+                };
+                if let Some(old) = old {
+                    if let Ok(mut f) = Arc::try_unwrap(old) {
+                        spare_rgba = Some(std::mem::take(&mut f.rgba));
+                    }
                 }
             }
             None => {
@@ -627,9 +686,12 @@ fn bitblt_fallback(
                 }
             }
         }
-        let elapsed = tick.elapsed();
-        if elapsed < std::time::Duration::from_millis(33) {
-            std::thread::sleep(std::time::Duration::from_millis(33) - elapsed);
+        let (sleep_for, _missed) =
+            pacer.after_tick(std::time::Instant::now().duration_since(pace_epoch), frame_dur);
+        if sleep_for > std::time::Duration::ZERO {
+            if let Some(deadline) = pacer.next_deadline(pace_epoch) {
+                crate::engine::wait_until(deadline, std::time::Duration::ZERO);
+            }
         }
     }
     unsafe { drop_surface!() };

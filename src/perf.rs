@@ -793,6 +793,119 @@ impl PerfMonitor {
 }
 
 // ---------------------------------------------------------------------
+// Live pipeline stage timings (1.0.54)
+// ---------------------------------------------------------------------
+
+/// EMA milliseconds per pipeline stage, measured live while the
+/// engine runs. `0.0` means "not measured yet" (never faked):
+/// compose + encode are recorded by the engine thread, upload
+/// (egui texture upload of the preview frame) by the UI thread
+/// via [`record_upload_ms`]. Lock-free atomics so recording a
+/// sample on the hot path never contends with the UI reading it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageTimings {
+    pub compose_ms: f32,
+    pub encode_ms: f32,
+    pub upload_ms: f32,
+}
+
+static COMPOSE_MS_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static ENCODE_MS_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static UPLOAD_MS_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// One EMA step (alpha 0.15, ~0.5 s to settle at 30 fps). A
+/// zero/empty previous value seeds from the first real sample
+/// instead of dragging the average up from a fake 0.
+fn ema_next(prev: f32, sample_ms: f32) -> f32 {
+    if !sample_ms.is_finite() || sample_ms < 0.0 {
+        return prev;
+    }
+    if prev <= 0.0 || !prev.is_finite() {
+        sample_ms
+    } else {
+        prev * 0.85 + sample_ms * 0.15
+    }
+}
+
+fn record_ema(slot: &std::sync::atomic::AtomicU32, sample_ms: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !sample_ms.is_finite() || sample_ms < 0.0 {
+        return;
+    }
+    let mut cur = slot.load(Relaxed);
+    loop {
+        let next = ema_next(f32::from_bits(cur), sample_ms).to_bits();
+        match slot.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Engine thread: scene compose (+ transition/alert) per output frame.
+pub fn record_compose_ms(ms: f32) {
+    record_ema(&COMPOSE_MS_BITS, ms);
+}
+
+/// Engine thread: NV12/YUV conversion + video encode per frame
+/// (excludes audio encode and RTMP/record fan-out).
+pub fn record_encode_ms(ms: f32) {
+    record_ema(&ENCODE_MS_BITS, ms);
+}
+
+/// UI thread: preview texture upload per uploaded frame. The UI
+/// slice owns the measurement; this is the shared sink so the
+/// status bar / Self-Test can show all three stages together.
+pub fn record_upload_ms(ms: f32) {
+    record_ema(&UPLOAD_MS_BITS, ms);
+}
+
+pub fn stage_timings() -> StageTimings {
+    use std::sync::atomic::Ordering::Relaxed;
+    StageTimings {
+        compose_ms: f32::from_bits(COMPOSE_MS_BITS.load(Relaxed)),
+        encode_ms: f32::from_bits(ENCODE_MS_BITS.load(Relaxed)),
+        upload_ms: f32::from_bits(UPLOAD_MS_BITS.load(Relaxed)),
+    }
+}
+
+/// Forget all stage samples (e.g. when a new LIVE starts, so the
+/// status never shows the previous session's numbers as current).
+pub fn reset_stage_timings() {
+    use std::sync::atomic::Ordering::Relaxed;
+    COMPOSE_MS_BITS.store(0, Relaxed);
+    ENCODE_MS_BITS.store(0, Relaxed);
+    UPLOAD_MS_BITS.store(0, Relaxed);
+}
+
+impl StageTimings {
+    /// True once at least the engine stages have real samples.
+    pub fn measured(&self) -> bool {
+        self.compose_ms > 0.0 || self.encode_ms > 0.0
+    }
+    /// One-line summary for status bar / diagnostics. Unmeasured
+    /// stages say so instead of showing a fake 0.00 ms.
+    pub fn summary(&self) -> String {
+        let fmt = |v: f32| {
+            if v > 0.0 {
+                format!("{v:.2} ms")
+            } else {
+                "not measured yet".to_string()
+            }
+        };
+        format!(
+            "compose {}, encode {}, preview upload {} (live EMA)",
+            fmt(self.compose_ms),
+            fmt(self.encode_ms),
+            fmt(self.upload_ms)
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
 // Benchmark harness (Self-Test)
 // ---------------------------------------------------------------------
 
@@ -944,30 +1057,39 @@ pub fn run_benchmarks() -> Vec<BenchResult> {
             sources: vec![bg, bar, text],
         };
         let mut images = crate::compose::ImageCache::new();
+        // 1.0.54: bench the engine's real path -- render into a
+        // reused scratch frame, not the allocating render_scene
+        // (which added a multi-MB alloc+zero the LIVE never pays).
+        let mut scratch = crate::compose::Frame::default();
         for _ in 0..3 {
-            std::hint::black_box(crate::compose::render_scene(
+            crate::compose::render_scene_in_into(
                 &scene,
+                std::slice::from_ref(&scene),
                 BENCH_WIDTH,
                 BENCH_HEIGHT,
                 &capture,
                 &mut images,
                 6,
-            ));
+                &mut scratch,
+            );
+            std::hint::black_box(&scratch.rgba);
         }
         let iterations = 30;
         let mut checksum = 0u64;
         let t = Instant::now();
         for _ in 0..iterations {
-            let f = crate::compose::render_scene(
+            crate::compose::render_scene_in_into(
                 &scene,
+                std::slice::from_ref(&scene),
                 BENCH_WIDTH,
                 BENCH_HEIGHT,
                 &capture,
                 &mut images,
                 6,
+                &mut scratch,
             );
-            checksum = checksum.wrapping_add(f.rgba[12345] as u64);
-            std::hint::black_box(&f.rgba);
+            checksum = checksum.wrapping_add(scratch.rgba[12345] as u64);
+            std::hint::black_box(&scratch.rgba);
         }
         out.push(bench_result(
             "Benchmark compose",
@@ -976,7 +1098,7 @@ pub fn run_benchmarks() -> Vec<BenchResult> {
             12.0,
             0,
             checksum,
-            "full-canvas capture blit + colour bar + text overlay, frames pre-generated, 3 warmup excluded".into(),
+            "full-canvas capture blit + colour bar + text overlay into reused scratch (engine path), frames pre-generated, 3 warmup excluded".into(),
         ));
     }
 
@@ -1116,6 +1238,36 @@ pub fn run_benchmarks() -> Vec<BenchResult> {
                 detail: "could not create the synthetic JPEG payload".into(),
             });
         }
+    }
+
+    // --- Preview publish (1.0.54): the engine hands its composed
+    // frame to the UI as an Arc swap, so the LIVE preview costs
+    // no second compose and no frame clone. This bench proves
+    // the publish itself is ~free next to the old clone path
+    // (a 720x1280 clone is ~0.15 ms on the build server and
+    // several times that on the Ryzen 3). ---
+    {
+        let shared: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::compose::Frame>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let frame = std::sync::Arc::new(frames[0].clone());
+        let iterations = 3000;
+        let mut checksum = 0u64;
+        let t = Instant::now();
+        for i in 0..iterations {
+            let mut slot = shared.lock().unwrap();
+            *slot = Some(frame.clone());
+            checksum = checksum.wrapping_add(i as u64 & 1);
+            std::hint::black_box(&*slot);
+        }
+        out.push(bench_result(
+            "Benchmark preview publish (Arc)",
+            iterations,
+            t.elapsed(),
+            1.0,
+            0,
+            checksum,
+            "engine -> UI latest-frame Arc swap under a mutex; no compose, no frame clone (UI downscales/uploads from the shared frame)".into(),
+        ));
     }
 
     out
@@ -1427,6 +1579,29 @@ mod tests {
         assert_eq!(a.decision.level, 0);
         assert_eq!(a.cpu_mean_pct, None);
         assert!(a.summary().contains("cpu mean=-"), "{}", a.summary());
+    }
+
+    #[test]
+    fn stage_timing_ema_seeds_and_smooths() {
+        // First real sample seeds (no drag from a fake 0).
+        assert_eq!(ema_next(0.0, 10.0), 10.0);
+        // Then alpha 0.15 smoothing toward new samples.
+        let v = ema_next(10.0, 20.0);
+        assert!((v - 11.5).abs() < 0.001, "{v}");
+        // Junk samples never poison the EMA.
+        assert_eq!(ema_next(10.0, f32::NAN), 10.0);
+        assert_eq!(ema_next(10.0, -5.0), 10.0);
+        // Unmeasured summary is honest, not 0.00 ms.
+        let s = StageTimings::default().summary();
+        assert!(s.contains("not measured yet"), "{s}");
+        assert!(!StageTimings::default().measured());
+        let t = StageTimings {
+            compose_ms: 3.0,
+            encode_ms: 5.0,
+            upload_ms: 0.0,
+        };
+        assert!(t.measured());
+        assert!(t.summary().contains("compose 3.00 ms"), "{}", t.summary());
     }
 
     #[test]

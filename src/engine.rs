@@ -55,6 +55,13 @@ pub struct EngineStats {
     pub encoded_frames: u64,
     pub fps_actual: f32,
     pub encoder_load_pct: f32,
+    /// 1.0.54 live stage timings (EMA ms, 0 = not measured yet):
+    /// compose + encode measured by the engine, preview upload
+    /// measured by the UI via perf::record_upload_ms. Mirrors
+    /// perf::stage_timings() for the status bar.
+    pub compose_ms: f32,
+    pub encode_ms: f32,
+    pub upload_ms: f32,
     /// Adaptive governor: 0 normal, 1 shedding non-LIVE work
     /// (stage fps/transitions/vcam), 2/3 also shedding LIVE
     /// video frames. Audio is never shed.
@@ -159,9 +166,33 @@ pub enum EngineCmd {
     Shutdown,
 }
 
+/// Latest composed program frame from the engine (1.0.54), for
+/// the LIVE preview: the UI reads this instead of composing the
+/// scene a second time. The frame is the exact output frame
+/// (primary orientation, output resolution); the UI downscales
+/// for its texture upload. `seq` increments only when a new
+/// frame is published, so the UI can skip re-uploading an
+/// unchanged frame (idle compose-cache hits and governor-skipped
+/// ticks do not bump it). `captured_at` lets the UI judge
+/// staleness; the slot is cleared when output stops, so `None`
+/// means the engine is not composing (UI falls back to its own
+/// preview compose, e.g. before going LIVE).
+#[derive(Clone)]
+pub struct OutputFrame {
+    pub frame: Arc<Frame>,
+    pub seq: u64,
+    pub captured_at: Instant,
+    /// Audio-clock presentation timestamp of this frame.
+    pub pts_ms: u64,
+    pub orientation: Orientation,
+}
+
+pub type SharedOutputFrame = Arc<Mutex<Option<OutputFrame>>>;
+
 pub struct Engine {
     pub stats: SharedStats,
     pub config: SharedConfig,
+    output_frame: SharedOutputFrame,
     tx: std::sync::mpsc::Sender<EngineCmd>,
     handle: Option<std::thread::JoinHandle<()>>,
     running: Arc<AtomicBool>,
@@ -176,19 +207,22 @@ impl Engine {
             pause_live: false,
             alert_text: String::new(),
         })));
+        let output_frame: SharedOutputFrame = Arc::new(Mutex::new(None));
         let (tx, rx) = std::sync::mpsc::channel();
         let running = Arc::new(AtomicBool::new(true));
         let handle = {
             let stats = stats.clone();
             let config = config.clone();
+            let output_frame = output_frame.clone();
             let running = running.clone();
             std::thread::spawn(move || {
-                run_engine(rx, stats, config, audio, providers, running);
+                run_engine(rx, stats, config, audio, providers, running, output_frame);
             })
         };
         Self {
             stats,
             config,
+            output_frame,
             tx,
             handle: Some(handle),
             running,
@@ -196,6 +230,18 @@ impl Engine {
     }
     pub fn send(&self, cmd: EngineCmd) {
         let _ = self.tx.send(cmd);
+    }
+    /// Latest engine-composed program frame for the LIVE preview
+    /// (see OutputFrame). Cheap: one mutex lock + Arc clone, no
+    /// frame copy. Compare `seq` with the last uploaded frame to
+    /// skip redundant texture uploads.
+    pub fn latest_output_frame(&self) -> Option<OutputFrame> {
+        poison_lock(&self.output_frame).clone()
+    }
+    /// Shared handle to the same slot, for UI code that prefers
+    /// holding it directly. Prefer latest_output_frame().
+    pub fn output_frame_handle(&self) -> SharedOutputFrame {
+        self.output_frame.clone()
     }
     pub fn shutdown(mut self) {
         self.send(EngineCmd::Shutdown);
@@ -478,6 +524,7 @@ fn idle_compose_key(
     capture_frames: &HashMap<u64, Arc<Frame>>,
     program_scene: usize,
     hud: &crate::cohost::HudState,
+    speaking: bool,
 ) -> Option<u64> {
     use crate::model::SourceKind;
     if !scene.sources.iter().filter(|s| s.visible).all(|s| {
@@ -488,7 +535,7 @@ fn idle_compose_key(
     }) {
         return None;
     }
-    if hud.speaking() || hud.gift_active() {
+    if speaking || hud.gift_active() {
         return None;
     }
     use std::collections::hash_map::DefaultHasher;
@@ -675,6 +722,14 @@ impl FramePacer {
         }
     }
 
+    /// Absolute deadline of the current slot start, for
+    /// wait_until. Prefer this over `Instant::now() + sleep`:
+    /// recomputing from a later `now` re-adds the microseconds
+    /// spent between after_tick and the wait to every period.
+    pub fn next_deadline(&self, epoch: Instant) -> Option<Instant> {
+        self.slot.map(|slot| epoch + slot)
+    }
+
     /// Call at the end of a tick. Returns (sleep, missed_slots):
     /// how long to wait before the next tick, and how many whole
     /// slots were overrun by a spike (dropped, never burst).
@@ -804,6 +859,7 @@ fn run_engine(
     audio: SharedAudio,
     providers: SharedProviders,
     running: Arc<AtomicBool>,
+    output_frame: SharedOutputFrame,
 ) {
     let mut outputs: Vec<Output> = Vec::new();
     let mut images = ImageCache::new();
@@ -826,6 +882,14 @@ fn run_engine(
     let mut pause_scenes: [Option<Scene>; 2] = [None, None];
     let mut from_scratch = Frame::default();
     let mut trans_scratch = Frame::default();
+    // 1.0.54 preview publish: composed scratch frames are moved
+    // into an Arc for the UI (no clone); buffers the UI has
+    // finished with are reclaimed into this small pool and
+    // become the next compose scratch, so steady state allocates
+    // nothing per tick. Pool cap 2 (+1 published +1 compose
+    // cache) bounds the extra memory at output resolution.
+    let mut preview_pool: Vec<Frame> = Vec::new();
+    let mut preview_seq: u64 = 0;
     let empty_frames: HashMap<u64, Arc<Frame>> = HashMap::new();
     // Backoff for replay-only output creation: if creation fails
     // (e.g. Encoder = Hardware with no MF encoder), retrying every
@@ -838,6 +902,7 @@ fn run_engine(
             match rx.try_recv() {
                 Ok(EngineCmd::Shutdown) => {
                     finish_outputs(&mut outputs, &stats);
+                    *poison_lock(&output_frame) = None;
                     return;
                 }
                 Ok(EngineCmd::StartRecord(path)) => {
@@ -943,6 +1008,8 @@ fn run_engine(
                     st.warning = None;
                 }
                 Ok(EngineCmd::StartStream { url, key, youtube }) => {
+                    // Stage timings describe this LIVE, not the last.
+                    crate::perf::reset_stage_timings();
                     {
                         let mut st = poison_lock(&stats);
                         st.stream_connecting = true;
@@ -1417,6 +1484,7 @@ fn run_engine(
         );
         if last_output_cfg.is_some() && last_output_cfg != Some(output_cfg) {
             finish_outputs(&mut outputs, &stats);
+            *poison_lock(&output_frame) = None;
             log_event(
                 &stats,
                 format!(
@@ -1541,7 +1609,7 @@ fn run_engine(
             {
                 None
             } else {
-                idle_compose_key(scene, &capture_frames, cfg.program_scene, &crate::cohost::hud())
+                { let hud = crate::cohost::hud(); idle_compose_key(scene, &capture_frames, cfg.program_scene, &hud, hud.speaking()) }
             };
             let cache_hit = cache_key.is_some()
                 && out
@@ -1553,6 +1621,7 @@ fn run_engine(
             // frame; Arc frame only for idle-cache hits. The
             // effective frame is exactly one of: cache Arc,
             // scratch, or transition scratch.
+            let compose_start = Instant::now();
             let mut scratch = std::mem::take(&mut out.compose_scratch);
             let mut frame: Option<Arc<Frame>> = None;
             let mut have_scratch = false;
@@ -1591,14 +1660,18 @@ fn run_engine(
                 );
                 have_scratch = true;
             }
-            if let Some(k) = cache_key {
-                if !cache_hit && have_scratch {
-                    // Stored once per idle change; hits after that
-                    // reuse the Arc with no compose at all.
-                    out.compose_cache = Some((k, Arc::new(scratch.clone())));
+            // 1.0.54: the idle compose cache is stored at the
+            // publish step below from the same Arc handed to the
+            // preview -- the old code cloned the whole scratch
+            // frame here on every idle change.
+            if cache_key.is_none() && !gov_skip {
+                if let Some((_, old_cache)) = out.compose_cache.take() {
+                    if let Ok(f) = Arc::try_unwrap(old_cache) {
+                        if preview_pool.len() < 2 {
+                            preview_pool.push(f);
+                        }
+                    }
                 }
-            } else if !gov_skip {
-                out.compose_cache = None;
             }
             // Transition rendering is an effect: at governor
             // level >= 1 it is shed (cut to the new scene) before
@@ -1643,6 +1716,13 @@ fn run_engine(
                     compose::draw_alert(Arc::make_mut(f), &cfg.alert_text);
                 }
             }
+            if have_scratch || have_trans {
+                // Real compose work only; idle cache hits would
+                // drag the EMA toward a fake ~0.
+                crate::perf::record_compose_ms(
+                    compose_start.elapsed().as_secs_f32() * 1000.0,
+                );
+            }
             // Virtual camera is a non-LIVE consumer: at governor
             // level >= 1 publish every 3rd frame only.
             if out.orientation == profile.orientation
@@ -1673,6 +1753,7 @@ fn run_engine(
             } else {
                 frame.as_deref()
             };
+            let video_start = Instant::now();
             let video_result = if skip_encode || frame_ref.is_none() {
                 Ok(Vec::new())
             } else if let Some(hw) = out.hw_encoder.as_mut() {
@@ -1727,9 +1808,16 @@ fn run_engine(
             } else {
                 out.encoders.encode_video(frame_ref.unwrap(), pts_ms, force_key)
             };
+            if !skip_encode && frame_ref.is_some() {
+                // NV12/YUV conversion + video encode only;
+                // audio + fan-out are not the encoder's cost.
+                crate::perf::record_encode_ms(
+                    video_start.elapsed().as_secs_f32() * 1000.0,
+                );
+            }
             match video_result {
                 Ok(encoded_list) => {
-                    for enc in encoded_list {
+                    for mut enc in encoded_list {
                         if out.muxer.is_none() {
                             if let Some(path) = out.record_path.clone() {
                                 let format =
@@ -1802,16 +1890,6 @@ fn run_engine(
                                 }
                             }
                         }
-                        if let Some(muxer) = out.muxer.as_mut() {
-                            if let Err(e) = muxer.add_video(&Sample {
-                                data: enc.avcc.clone(),
-                                pts_ms: enc.pts_ms,
-                                keyframe: enc.keyframe,
-                            }) {
-                                poison_lock(&stats).last_error =
-                                    Some(format!("Recording write failed: {e}"));
-                            }
-                        }
                         if out.rtmp.is_some() && out.headers_sent {
                             let pts = rebase_pts(&mut out.stream_pts_base, enc.pts_ms);
                             let client = out.rtmp.as_ref().unwrap();
@@ -1858,13 +1936,34 @@ fn run_engine(
                                 out.replay_asc = out.encoders.asc().to_vec();
                             }
                             out.replay.push(crate::extras::ReplaySample {
-                                video_avcc: enc.avcc.clone(),
-                                sps: enc.sps.clone(),
-                                pps: enc.pps.clone(),
+                                // Clone only when recording also
+                                // needs the bytes (muxer below
+                                // takes ownership last); sps/pps
+                                // are moved, headers already sent.
+                                video_avcc: if out.muxer.is_some() {
+                                    enc.avcc.clone()
+                                } else {
+                                    std::mem::take(&mut enc.avcc)
+                                },
+                                sps: std::mem::take(&mut enc.sps),
+                                pps: std::mem::take(&mut enc.pps),
                                 keyframe: enc.keyframe,
                                 audio_aac: Vec::new(),
                                 pts_ms: enc.pts_ms,
                             });
+                        }
+                        // Recording muxer is the last consumer:
+                        // move the encoded frame instead of the
+                        // old per-frame avcc.clone().
+                        if let Some(muxer) = out.muxer.as_mut() {
+                            if let Err(e) = muxer.add_video(&Sample {
+                                data: std::mem::take(&mut enc.avcc),
+                                pts_ms: enc.pts_ms,
+                                keyframe: enc.keyframe,
+                            }) {
+                                poison_lock(&stats).last_error =
+                                    Some(format!("Recording write failed: {e}"));
+                            }
                         }
                         poison_lock(&stats).encoded_frames += 1;
                     }
@@ -1943,6 +2042,72 @@ fn run_engine(
                     }
                 }
             }
+            // 1.0.54 preview publish + idle-cache store, sharing
+            // one Arc (see preview_pool note). The composed
+            // scratch/trans frame is MOVED into the Arc and the
+            // scratch slot refilled from the reclaim pool, so
+            // publishing costs an Arc swap, never a frame clone.
+            // Governor-skipped ticks publish nothing (seq holds,
+            // UI keeps the last frame). Only the primary
+            // orientation is published; dual secondary is not.
+            if have_scratch || have_trans || frame.is_some() {
+                let arc: Arc<Frame> = if let Some(f) = frame.take() {
+                    f
+                } else if have_trans {
+                    let owned = std::mem::replace(
+                        &mut trans_scratch,
+                        preview_pool.pop().unwrap_or_default(),
+                    );
+                    Arc::new(owned)
+                } else {
+                    let owned = std::mem::replace(
+                        &mut scratch,
+                        preview_pool.pop().unwrap_or_default(),
+                    );
+                    Arc::new(owned)
+                };
+                if let Some(k) = cache_key {
+                    if !cache_hit {
+                        if let Some((_, old_cache)) =
+                            out.compose_cache.replace((k, arc.clone()))
+                        {
+                            if let Ok(f) = Arc::try_unwrap(old_cache) {
+                                if preview_pool.len() < 2 {
+                                    preview_pool.push(f);
+                                }
+                            }
+                        }
+                    }
+                }
+                if out.orientation == profile.orientation {
+                    let old = {
+                        let mut slot = poison_lock(&output_frame);
+                        let same = slot
+                            .as_ref()
+                            .map(|o| Arc::ptr_eq(&o.frame, &arc))
+                            .unwrap_or(false);
+                        if same {
+                            None
+                        } else {
+                            preview_seq += 1;
+                            slot.replace(OutputFrame {
+                                frame: arc,
+                                seq: preview_seq,
+                                captured_at: Instant::now(),
+                                pts_ms,
+                                orientation: out.orientation,
+                            })
+                        }
+                    };
+                    if let Some(old) = old {
+                        if let Ok(f) = Arc::try_unwrap(old.frame) {
+                            if preview_pool.len() < 2 {
+                                preview_pool.push(f);
+                            }
+                        }
+                    }
+                }
+            }
             out.compose_scratch = scratch;
             out.frame_index += 1;
         }
@@ -1989,6 +2154,7 @@ fn run_engine(
             }
             drop(st);
             if outputs.is_empty() {
+                *poison_lock(&output_frame) = None;
                 pacer.reset();
                 prev_tick_start = None;
                 continue;
@@ -2038,6 +2204,10 @@ fn run_engine(
             };
             st.encoder_load_pct =
                 (encode_start.elapsed().as_secs_f32() / frame_dur.as_secs_f32() * 100.0).min(999.0);
+            let timings = crate::perf::stage_timings();
+            st.compose_ms = timings.compose_ms;
+            st.encode_ms = timings.encode_ms;
+            st.upload_ms = timings.upload_ms;
             st.perf_level = governor.level;
             st.governor_skipped = governor_skipped;
         }
@@ -2061,7 +2231,12 @@ fn run_engine(
             } else {
                 Duration::ZERO
             };
-            wait_until(Instant::now() + sleep_for, spin);
+            // Absolute slot deadline, not now+sleep: the latter
+            // re-added the time spent since after_tick to every
+            // period (small, but exactly the drift 1.0.52 removed).
+            if let Some(deadline) = pacer.next_deadline(engine_epoch) {
+                wait_until(deadline, spin);
+            }
         }
         outputs.retain(|o| {
             o.muxer.is_some()
@@ -2072,6 +2247,11 @@ fn run_engine(
                 || o.youtube_target.is_some()
                 || profile.replay_secs > 0
         });
+        if outputs.is_empty() {
+            // Engine no longer composing: preview must not keep
+            // showing the last LIVE frame as if it were live.
+            *poison_lock(&output_frame) = None;
+        }
     }
     publish_perf_level(0);
     finish_outputs(&mut outputs, &stats);
@@ -2302,6 +2482,22 @@ mod tests {
     }
 
     #[test]
+    fn pacer_next_deadline_is_absolute_slot() {
+        let d = Duration::from_micros(33_333);
+        let epoch = Instant::now();
+        let mut p = FramePacer::default();
+        assert_eq!(p.next_deadline(epoch), None);
+        p.begin_tick(Duration::ZERO, d);
+        let (sleep, missed) = p.after_tick(Duration::from_millis(10), d);
+        assert_eq!(missed, 0);
+        assert_eq!(sleep, d - Duration::from_millis(10));
+        // Deadline is the slot start on the epoch grid, exactly
+        // one frame duration after the tick start -- independent
+        // of when the caller asks (no now+sleep drift).
+        assert_eq!(p.next_deadline(epoch), Some(epoch + d));
+    }
+
+    #[test]
     fn pacer_steady_30fps_and_overshoot_absorbed() {
         let d = Duration::from_micros(33_333);
         let mut p = FramePacer::default();
@@ -2416,11 +2612,11 @@ mod tests {
         // Explicit default HUD: the global HUD is mutated by
         // parallel cohost tests and must not flake this test.
         let hud = crate::cohost::HudState::default();
-        let ka = idle_compose_key(scene, &a, 0, &hud);
+        let ka = idle_compose_key(scene, &a, 0, &hud, false);
         assert!(ka.is_some());
-        assert_eq!(ka, idle_compose_key(scene, &b, 0, &hud));
+        assert_eq!(ka, idle_compose_key(scene, &b, 0, &hud, false));
         b.insert(7, Arc::new(Frame::solid(4, 4, [1, 2, 3, 255])));
-        assert_ne!(ka, idle_compose_key(scene, &b, 0, &hud));
+        assert_ne!(ka, idle_compose_key(scene, &b, 0, &hud, false));
     }
 
     #[test]

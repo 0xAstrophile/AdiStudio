@@ -3082,9 +3082,12 @@ fn room_info_push_url(session: &Session, room_id: &str) -> Result<String, String
 /// push URL is read from every known response nesting (plus
 /// room/info), and one clean retry without category/topic runs
 /// when the first attempt created no room at all. When the
-/// platform still grants nothing, Manage Broadcast Method 2
-/// (virtual camera into official LIVE Studio) and Method 3
-/// (manual RTMP) remain available; nothing is bypassed.
+/// platform still grants nothing, the light official path is
+/// TikTok LIVE Center in a browser (livecenter.tiktok.com ->
+/// Go LIVE -> official Server URL + Stream Key when eligible)
+/// pasted into Method 3 manual RTMP; no heavy LIVE Studio
+/// install needed. Punished (10018) accounts are told plainly
+/// to check account status and wait; nothing is bypassed.
 pub fn create_broadcast(
     session: &Session,
     title: &str,
@@ -3096,6 +3099,17 @@ pub fn create_broadcast(
     if let Some(info) = first.info {
         return Ok(info);
     }
+    // Punished (status_code 10018): the account itself is
+    // temporarily restricted from LIVE by the platform. No
+    // retry, no workaround: hammering create-room while
+    // punished helps nothing and AdiStudio never bypasses a
+    // platform punishment (Ximena 2026-12-30).
+    if first.detail.contains("10018") || first.detail.to_ascii_lowercase().contains("punished") {
+        return Err(format!(
+            "Akun sedang dibatasi LIVE sementara oleh TikTok (punished, {}). Ini bukan error AdiStudio dan tidak bisa diakali. Cek status akun di aplikasi TikTok (Profil > Pengaturan > Status akun / LIVE), tunggu sampai batasannya selesai, lalu coba lagi. Jalur resmi ringan tanpa LIVE Studio: buka livecenter.tiktok.com di browser, Go LIVE, salin Server URL + Stream Key resmi kalau akunmu eligible, tempel di Metode 3 (RTMP manual) Manage Broadcast. Selama punished, jalur resmi mana pun tetap ditolak platform.",
+            first.detail
+        ));
+    }
     // Clean retry only when no room exists yet: retrying after a
     // room was created would collide with that living room.
     if first.room_id.is_empty() && (!category.is_empty() || !topic.trim().is_empty()) {
@@ -3104,12 +3118,12 @@ pub fn create_broadcast(
             return Ok(info);
         }
         return Err(format!(
-            "Platform did not grant a stream key ({}; clean retry: {}). Use Method 2 in Manage Broadcast (virtual camera into official TikTok LIVE Studio, no stream key) or Method 3 (manual RTMP). AdiStudio cannot bypass platform eligibility.",
+            "Platform did not grant a stream key ({}; clean retry: {}). Jalur resmi ringan tanpa LIVE Studio: buka livecenter.tiktok.com di browser, Go LIVE, salin Server URL + Stream Key resmi kalau akun eligible, tempel di Metode 3 (RTMP manual). AdiStudio tidak bisa bypass eligibility platform.",
             first.detail, retry.detail
         ));
     }
     Err(format!(
-        "Platform did not grant a stream key ({}). Use Method 2 in Manage Broadcast (virtual camera into official TikTok LIVE Studio, no stream key) or Method 3 (manual RTMP). AdiStudio cannot bypass platform eligibility.",
+        "Platform did not grant a stream key ({}). Jalur resmi ringan tanpa LIVE Studio: buka livecenter.tiktok.com di browser, Go LIVE, salin Server URL + Stream Key resmi kalau akun eligible, tempel di Metode 3 (RTMP manual). AdiStudio tidak bisa bypass eligibility platform.",
         first.detail
     ))
 }

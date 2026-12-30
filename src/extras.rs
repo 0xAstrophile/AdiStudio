@@ -502,7 +502,7 @@ const FACE_DETECT_MAX_LONG: u32 = 256;
 /// smoothing, and bounds worker CPU on a 2-core laptop.
 const FACE_DETECT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// Nearest-sample `frame` down to at most `max_long` on the long
+/// Bilinear-downscale `frame` to at most `max_long` on the long
 /// side. Never upscales. Coordinates in the result are the same
 /// normalized space as the source.
 fn downscale_for_detect(frame: &Frame, max_long: u32) -> Frame {
@@ -513,25 +513,11 @@ fn downscale_for_detect(frame: &Frame, max_long: u32) -> Frame {
     }
     let tw = ((w as u64 * max_long as u64) / long as u64).max(1) as u32;
     let th = ((h as u64 * max_long as u64) / long as u64).max(1) as u32;
-    let mut rgba = vec![0u8; (tw * th * 4) as usize];
-    for y in 0..th {
-        let sy = (y as u64 * h as u64 / th as u64) as u32;
-        let src_row = (sy * w * 4) as usize;
-        let dst_row = (y * tw * 4) as usize;
-        for x in 0..tw {
-            let sx = (x as u64 * w as u64 / tw as u64) as u32;
-            let si = src_row + (sx * 4) as usize;
-            let di = dst_row + (x * 4) as usize;
-            if si + 4 <= frame.rgba.len() {
-                rgba[di..di + 4].copy_from_slice(&frame.rgba[si..si + 4]);
-            }
-        }
-    }
-    Frame {
-        width: tw,
-        height: th,
-        rgba,
-    }
+    // 1.0.56: bilinear (was nearest-sample): steadier skin/eye
+    // segmentation on the small detection frame, same size.
+    let mut out = Frame::default();
+    crate::compose::downscale_bilinear(frame, tw, th, &mut out);
+    out
 }
 
 /// Cheap sampled content hash of a (small) detection frame, so a

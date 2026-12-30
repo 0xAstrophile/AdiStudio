@@ -1760,6 +1760,12 @@ pub struct VideoDecoder {
     sps: Vec<u8>,
     pps: Vec<u8>,
     nal_len_size: usize,
+    /// 1.0.54: reused Annex-B conversion buffer (was a fresh
+    /// allocation per sample).
+    annexb: Vec<u8>,
+    /// 1.0.54: recycled RGBA buffer from a superseded/published
+    /// frame (was alloc + zero of the full frame per picture).
+    spare_rgba: Option<Vec<u8>>,
 }
 impl VideoDecoder {
     pub fn new(track: &Track) -> Result<Self, String> {
@@ -1768,6 +1774,8 @@ impl VideoDecoder {
             sps: track.sps.clone(),
             pps: track.pps.clone(),
             nal_len_size: track.nal_len_size.max(1),
+            annexb: Vec::new(),
+            spare_rgba: None,
         })
     }
     pub fn reset(&mut self) {
@@ -1775,9 +1783,18 @@ impl VideoDecoder {
             self.dec = d;
         }
     }
+    /// Hand back a frame buffer nobody references anymore so the
+    /// next decoded picture reuses the allocation.
+    pub fn recycle_rgba(&mut self, buf: Vec<u8>) {
+        if self.spare_rgba.is_none() {
+            self.spare_rgba = Some(buf);
+        }
+    }
     /// Decode one AVCC sample; returns frame when a picture is ready.
     pub fn decode_avcc(&mut self, sample: &[u8], key: bool) -> Option<Frame> {
-        let mut annexb = Vec::with_capacity(sample.len() + self.sps.len() + self.pps.len() + 16);
+        let mut annexb = std::mem::take(&mut self.annexb);
+        annexb.clear();
+        annexb.reserve(sample.len() + self.sps.len() + self.pps.len() + 16);
         if key {
             annexb.extend_from_slice(&[0, 0, 0, 1]);
             annexb.extend_from_slice(&self.sps);
@@ -1798,7 +1815,10 @@ impl VideoDecoder {
             annexb.extend_from_slice(&sample[p..p + len]);
             p += len;
         }
-        self.decode_annexb(&annexb)
+        let out = self.decode_annexb(&annexb);
+        annexb.clear();
+        self.annexb = annexb;
+        out
     }
     pub fn decode_annexb(&mut self, annexb: &[u8]) -> Option<Frame> {
         match self.dec.decode(annexb) {
@@ -1807,7 +1827,11 @@ impl VideoDecoder {
                 if w == 0 || h == 0 {
                     return None;
                 }
-                let mut rgba = vec![0u8; yuv.rgba8_len()];
+                // Reuse the recycled buffer when available;
+                // write_rgba8 overwrites every byte, so no
+                // zeroing pass is needed beyond the resize.
+                let mut rgba = self.spare_rgba.take().unwrap_or_default();
+                rgba.resize(yuv.rgba8_len(), 0);
                 yuv.write_rgba8(&mut rgba);
                 Some(Frame {
                     width: w as u32,
@@ -2080,7 +2104,12 @@ impl NativePlayer {
             while i < track.samples.len() && track.samples[i].pts <= target {
                 let s = &track.samples[i];
                 if let Some(f) = dec.decode_avcc(self.file.sample_bytes(s), s.key) {
-                    shown = Some(f);
+                    // Seek decodes every frame up to the target;
+                    // recycle each superseded picture's buffer
+                    // into the next decode instead of freeing it.
+                    if let Some(mut old) = shown.replace(f) {
+                        dec.recycle_rgba(std::mem::take(&mut old.rgba));
+                    }
                 }
                 i += 1;
             }
@@ -2119,7 +2148,9 @@ impl NativePlayer {
             while self.v_idx < track.samples.len() && track.samples[self.v_idx].pts <= position {
                 let s = &track.samples[self.v_idx];
                 if let Some(f) = dec.decode_avcc(self.file.sample_bytes(s), s.key) {
-                    shown = Some(f);
+                    if let Some(mut old) = shown.replace(f) {
+                        dec.recycle_rgba(std::mem::take(&mut old.rgba));
+                    }
                 }
                 self.v_idx += 1;
             }
@@ -2225,6 +2256,22 @@ impl MediaPlayer {
             PlayerInner::Native(p) => p.advance(position, volume),
             #[cfg(windows)]
             PlayerInner::Mf(p) => p.advance(position, volume),
+        }
+    }
+
+    /// Hand back a previously returned frame whose buffer nobody
+    /// references anymore (capture.rs reclaims the replaced
+    /// published frame when its Arc is unique). The next decoded
+    /// picture reuses the allocation instead of alloc+zero.
+    pub fn recycle_frame(&mut self, mut frame: Frame) {
+        match &mut self.inner {
+            PlayerInner::Native(p) => {
+                if let Some(dec) = p.vdec.as_mut() {
+                    dec.recycle_rgba(std::mem::take(&mut frame.rgba));
+                }
+            }
+            #[cfg(windows)]
+            PlayerInner::Mf(p) => p.recycle_frame(frame),
         }
     }
 }
@@ -2355,6 +2402,8 @@ mod mf {
         audio_eos: bool,
         pending_frame: Option<(f64, Frame)>,
         pending_audio: Option<(f64, Vec<f32>)>,
+        /// 1.0.54: recycled RGBA buffer (was alloc+zero per frame).
+        spare_rgba: Option<Vec<u8>>,
         last_position: f64,
         com_initialized: bool,
     }
@@ -2544,13 +2593,16 @@ mod mf {
                 audio_eos: false,
                 pending_frame: None,
                 pending_audio: None,
+                spare_rgba: None,
                 last_position: 0.0,
                 com_initialized,
             })
         }
 
         pub fn seek(&mut self, target: f64) -> Option<Frame> {
-            self.pending_frame = None;
+            if let Some((_, old)) = self.pending_frame.take() {
+                self.recycle_frame(old);
+            }
             self.pending_audio = None;
             self.video_eos = false;
             self.audio_eos = false;
@@ -2585,7 +2637,11 @@ mod mf {
                 loop {
                     if let Some((ts, _)) = &self.pending_frame {
                         if *ts <= position {
-                            shown = self.pending_frame.take().map(|(_, f)| f);
+                            if let Some((_, f)) = self.pending_frame.take() {
+                                if let Some(old) = shown.replace(f) {
+                                    self.recycle_frame(old);
+                                }
+                            }
                             continue;
                         }
                         break;
@@ -2596,7 +2652,9 @@ mod mf {
                     match self.read_video_sample() {
                         Some((ts, frame)) => {
                             if ts <= position {
-                                shown = Some(frame);
+                                if let Some(old) = shown.replace(frame) {
+                                    self.recycle_frame(old);
+                                }
                             } else {
                                 self.pending_frame = Some((ts, frame));
                                 break;
@@ -2680,7 +2738,13 @@ mod mf {
             }
         }
 
-        fn rgb32_to_rgba(&self, ptr: *const u8, len: usize) -> Option<Frame> {
+        pub fn recycle_frame(&mut self, mut frame: Frame) {
+            if self.spare_rgba.is_none() {
+                self.spare_rgba = Some(std::mem::take(&mut frame.rgba));
+            }
+        }
+
+        fn rgb32_to_rgba(&mut self, ptr: *const u8, len: usize) -> Option<Frame> {
             let (w, h) = (self.width as usize, self.height as usize);
             if w == 0 || h == 0 || ptr.is_null() {
                 return None;
@@ -2690,7 +2754,10 @@ mod mf {
             if row_bytes < w * 4 || len < row_bytes * (h - 1) + w * 4 {
                 return None;
             }
-            let mut rgba = vec![0u8; w * h * 4];
+            // Every byte is written below; reuse the recycled
+            // buffer instead of alloc+zero per frame.
+            let mut rgba = self.spare_rgba.take().unwrap_or_default();
+            rgba.resize(w * h * 4, 0);
             for y in 0..h {
                 // Negative stride = bottom-up image.
                 let src_y = if stride < 0 { h - 1 - y } else { y };

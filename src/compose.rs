@@ -156,35 +156,94 @@ pub fn auto_trim_crop(frame: &Frame) -> Option<(f32, f32, f32, f32)> {
     ))
 }
 
+/// 1.0.54: image files decode on a side thread, never on the
+/// compose thread. A multi-MP PNG/JPEG decode used to stall the
+/// preview/output frame that first referenced it (visible hitch
+/// on the 2-core laptop, worst when a slideshow advanced).
+/// `get` now returns None (placeholder: source simply not drawn
+/// yet) until the decode lands, then the image appears on a
+/// later frame. Signature unchanged for main/engine callers.
+/// At most 2 decodes run at once; further paths retry on the
+/// next `get` (render calls it every frame), so adding many
+/// image sources cannot spawn a decode storm.
 pub struct ImageCache {
+    /// Ready images; None = decode failed (cached, as before,
+    /// until invalidate) so a bad path is not retried per frame.
     map: HashMap<String, Option<Arc<Frame>>>,
+    /// In-flight decodes: path -> request generation. The
+    /// generation lets invalidate() discard a stale result
+    /// even if the same path is requested again right away.
+    pending: HashMap<String, u64>,
+    next_gen: u64,
+    tx: std::sync::mpsc::Sender<(String, u64, Option<Arc<Frame>>)>,
+    rx: std::sync::mpsc::Receiver<(String, u64, Option<Arc<Frame>>)>,
 }
 impl ImageCache {
     pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
         Self {
             map: HashMap::new(),
+            pending: HashMap::new(),
+            next_gen: 0,
+            tx,
+            rx,
+        }
+    }
+    /// Collect finished decodes. Only results whose generation
+    /// is still the pending one are kept.
+    fn drain(&mut self) {
+        while let Ok((path, gen, loaded)) = self.rx.try_recv() {
+            if self.pending.get(&path) == Some(&gen) {
+                self.pending.remove(&path);
+                self.map.insert(path, loaded);
+            }
         }
     }
     pub fn get(&mut self, path: &str) -> Option<Arc<Frame>> {
+        self.drain();
         if path.is_empty() {
             return None;
         }
         if let Some(v) = self.map.get(path) {
             return v.clone();
         }
-        let loaded = image::open(path).ok().map(|img| {
-            let img = img.to_rgba8();
-            Arc::new(Frame {
-                width: img.width(),
-                height: img.height(),
-                rgba: img.into_raw(),
-            })
-        });
-        self.map.insert(path.to_owned(), loaded.clone());
-        loaded
+        if self.pending.contains_key(path) || self.pending.len() >= 2 {
+            return None; // decoding, or decode slots full: retry next frame
+        }
+        self.next_gen += 1;
+        let gen = self.next_gen;
+        let tx = self.tx.clone();
+        let owned = path.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("adistudio-image-decode".into())
+            .spawn(move || {
+                let loaded = image::open(&owned).ok().map(|img| {
+                    let img = img.to_rgba8();
+                    Arc::new(Frame {
+                        width: img.width(),
+                        height: img.height(),
+                        rgba: img.into_raw(),
+                    })
+                });
+                let _ = tx.send((owned, gen, loaded));
+            });
+        match spawned {
+            Ok(_) => {
+                self.pending.insert(path.to_owned(), gen);
+            }
+            Err(_) => {
+                // Cannot spawn: cache as failed instead of
+                // retrying (and stalling) every frame.
+                self.map.insert(path.to_owned(), None);
+            }
+        }
+        None
     }
     pub fn invalidate(&mut self, path: &str) {
         self.map.remove(path);
+        // Dropping the pending entry makes drain() discard the
+        // in-flight result for this path (stale generation).
+        self.pending.remove(path);
     }
 }
 
@@ -268,24 +327,49 @@ impl Lut {
     }
 }
 
+/// 1.0.56: LUT files load+parse on a side thread, never on
+/// the compose thread (a 33^3 .cube is ~36k lines; the first
+/// filtered frame used to stall on read+parse). Returns None
+/// until the parse lands -- the source draws un-LUTed for a
+/// frame or two, then the grade appears. Failures cache as
+/// done-None so a bad path is not retried per frame.
 pub fn lut_for(path: &str) -> Option<Arc<Lut>> {
     use std::sync::Mutex;
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Option<Arc<Lut>>>>> =
-        std::sync::OnceLock::new();
+    // Outer None = load in flight; Some(None) = failed;
+    // Some(Some(lut)) = ready.
+    static CACHE: std::sync::OnceLock<
+        Mutex<HashMap<String, Option<Option<Arc<Lut>>>>>,
+    > = std::sync::OnceLock::new();
     if path.is_empty() {
         return None;
     }
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = cache.lock().unwrap();
-    if let Some(v) = map.get(path) {
-        return v.clone();
+    {
+        let mut map = cache.lock().unwrap();
+        match map.get(path) {
+            Some(Some(v)) => return v.clone(),
+            Some(None) => return None,
+            None => {
+                map.insert(path.to_owned(), None);
+            }
+        }
     }
-    let loaded = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| Lut::parse(&t).ok())
-        .map(Arc::new);
-    map.insert(path.to_owned(), loaded.clone());
-    loaded
+    let owned = path.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("adistudio-lut-load".into())
+        .spawn(move || {
+            let loaded = std::fs::read_to_string(&owned)
+                .ok()
+                .and_then(|t| Lut::parse(&t).ok())
+                .map(Arc::new);
+            if let Some(cache) = CACHE.get() {
+                cache.lock().unwrap().insert(owned, Some(loaded));
+            }
+        });
+    if spawned.is_err() {
+        cache.lock().unwrap().insert(path.to_owned(), Some(None));
+    }
+    None
 }
 
 /// Chroma key alpha multiplier: 0 at the key color, 1 beyond
@@ -359,173 +443,521 @@ fn blit(dst: &mut Frame, img: &Frame, rect: (f32, f32, f32, f32), src: &Source) 
     )
 }
 
-/// Blit with an explicit crop (l, r, t, b) instead of the source's
-/// own: the Adi AI stage zoom-crops her head frame this way
-/// without cloning the whole Source (strings + children) per frame.
-fn blit_cropped(
-    dst: &mut Frame,
-    img: &Frame,
-    rect: (f32, f32, f32, f32),
-    src: &Source,
-    crop: (f32, f32, f32, f32),
-) {
-    let (dx, dy, dw, dh) = rect;
-    if dw < 1.0 || dh < 1.0 || img.width == 0 || img.height == 0 {
-        return;
-    }
-    let crop_l = crop.0.clamp(0.0, 0.9);
-    let crop_r = crop.1.clamp(0.0, 0.9);
-    let crop_t = crop.2.clamp(0.0, 0.9);
-    let crop_b = crop.3.clamp(0.0, 0.9);
-    let sx0 = crop_l * img.width as f32;
-    let sx1 = (1.0 - crop_r) * img.width as f32;
-    let sy0 = crop_t * img.height as f32;
-    let sy1 = (1.0 - crop_b) * img.height as f32;
-    if sx1 - sx0 < 1.0 || sy1 - sy0 < 1.0 {
-        return;
-    }
-    let x_start = dx.floor().max(0.0) as i32;
-    let y_start = dy.floor().max(0.0) as i32;
-    let x_end = ((dx + dw).ceil() as i32).min(dst.width as i32);
-    let y_end = ((dy + dh).ceil() as i32).min(dst.height as i32);
-    let opacity = src.opacity.clamp(0.0, 1.0);
+/// 1.0.54 bilinear sampling. One destination pixel's source
+/// footprint on one axis: mix pixel `lo` with pixel `lo + 1`
+/// at weight `w`/256 (w = 0 is an exact pixel-centre hit,
+/// which is what makes 1:1 blits byte-identical; w is forced
+/// to 0 at the far edge, so `lo + 1` is only read when it is
+/// in bounds). `skip` marks destination pixels whose centre
+/// falls outside the rect (filtered path only; the plain
+/// path clamps to the edge pixel, exactly as the old nearest
+/// code did). 8 bytes: the column map is re-read every row.
+#[derive(Clone, Copy)]
+struct AxisSample {
+    lo: u32,
+    w: u16,
+    skip: bool,
+}
 
-    // Fast path (the common capture case): no filters/chroma/sharpen/
-    // corners/border, full opacity. Integer nearest mapping + direct
-    // byte copy instead of float math per pixel. Alpha is blended
-    // only when the source pixel is not opaque.
-    let plain = opacity >= 0.999
-        && !src.chroma_enabled
-        && src.sharpen <= 0.0
-        && src.rounded_corners <= 0.0
-        && src.border_width <= 0.0
-        && src.brightness == 0.0
-        && src.contrast == 1.0
-        && src.saturation == 1.0
-        && src.lut_path.is_empty()
-        && src.beauty_brighten == 0.0
-        && src.beauty_warmth == 0.0
-        && src.beauty_smooth == 0.0;
-    if plain {
-        // 1.0.52: column map in a thread-local scratch buffer
-        // (capacity retained across frames) instead of a fresh
-        // Vec allocation per blit per frame. Plain blit never
-        // recurses while the map is in use, so take/return is safe.
-        thread_local! {
-            static BLIT_COLS: std::cell::RefCell<Vec<usize>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+// Column/row maps live in thread-local scratch (capacity kept
+// across frames, no per-blit allocation). They are taken out
+// on the calling thread and shared by reference with the
+// scoped band threads -- the spawned threads must never touch
+// the thread-locals themselves (they would see empty maps).
+thread_local! {
+    static BLIT_COLS: std::cell::RefCell<Vec<AxisSample>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static BLIT_ROWS: std::cell::RefCell<Vec<AxisSample>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_blit_scratch() -> (Vec<AxisSample>, Vec<AxisSample>) {
+    (
+        BLIT_COLS.with(|c| std::mem::take(&mut *c.borrow_mut())),
+        BLIT_ROWS.with(|c| std::mem::take(&mut *c.borrow_mut())),
+    )
+}
+
+fn return_blit_scratch(cols: Vec<AxisSample>, rows: Vec<AxisSample>) {
+    BLIT_COLS.with(|c| *c.borrow_mut() = cols);
+    BLIT_ROWS.with(|c| *c.borrow_mut() = rows);
+}
+
+/// Build the axis map for destination pixels `d_start..d_end`
+/// of a rect at `d0` with length `dlen`, sampling the source
+/// span `[s0, s1)` (crop already applied), optionally flipped.
+/// Sample position is the destination pixel centre mapped into
+/// source pixel-centre space, clamped to the crop span so edge
+/// pixels replicate instead of bleeding outside the crop.
+#[allow(clippy::too_many_arguments)]
+fn build_axis(
+    out: &mut Vec<AxisSample>,
+    d_start: i32,
+    d_end: i32,
+    d0: f32,
+    dlen: f32,
+    s0: f32,
+    s1: f32,
+    flip: bool,
+    skip_outside: bool,
+) {
+    out.clear();
+    let hi_bound = (s1 - 1.0).max(s0);
+    let max_idx = (s1.ceil() as usize).saturating_sub(1);
+    for d in d_start..d_end {
+        let mut u = (d as f32 + 0.5 - d0) / dlen;
+        let skip = skip_outside && !(0.0..1.0).contains(&u);
+        if flip {
+            u = 1.0 - u;
         }
-        let mut cols = BLIT_COLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        cols.clear();
-        cols.extend((x_start..x_end).map(|xx| {
-            let mut u = (xx as f32 + 0.5 - dx) / dw;
-            if src.flip_h { u = 1.0 - u; }
-            let sx = (sx0 + u.clamp(0.0, 0.999_999) * (sx1 - sx0)) as u32;
-            sx.min(img.width - 1) as usize
-        }));
-        // 1.0.39: upscaling (stage 540x960 -> output 720x1280)
-        // repeats source rows; copy the previous destination row
-        // with one memcpy instead of re-mapping every pixel.
-        let mut prev_sy: Option<usize> = None;
-        let mut prev_row_opaque = false;
-        for yy in y_start..y_end {
-            let mut v = (yy as f32 + 0.5 - dy) / dh;
-            if !(0.0..1.0).contains(&v) { continue; }
-            if src.flip_v { v = 1.0 - v; }
-            let sy = ((sy0 + v * (sy1 - sy0)) as u32).min(img.height - 1) as usize;
-            let drow = yy as usize * dst.width as usize * 4;
-            if prev_sy == Some(sy) && prev_row_opaque && yy > y_start {
-                let span = (x_end - x_start) as usize * 4;
-                let src_off = drow - dst.width as usize * 4 + x_start as usize * 4;
-                let dst_off = drow + x_start as usize * 4;
-                dst.rgba.copy_within(src_off..src_off + span, dst_off);
-                continue;
+        let p = (s0 + u * (s1 - s0) - 0.5).clamp(s0, hi_bound);
+        let lo_f = p.floor();
+        let mut lo = lo_f as usize;
+        let mut w = ((p - lo_f) * 256.0).round() as u32;
+        if w >= 256 {
+            lo += 1;
+            w = 0;
+        }
+        if lo >= max_idx {
+            w = 0;
+        }
+        out.push(AxisSample {
+            lo: lo as u32,
+            w: w as u16,
+            skip,
+        });
+    }
+}
+
+/// Mix up to 4 samples with fixed-point weights summing to
+/// 1<<shift. Equal alphas (the opaque capture case) mix RGB
+/// directly; differing alphas mix premultiplied, so a
+/// transparent neighbour's RGB cannot halo into the edge.
+/// Result is straight (non-premultiplied) RGBA.
+#[inline]
+fn mix_samples<const N: usize>(px: [[u8; 4]; N], weights: [u32; N], shift: u32) -> [u8; 4] {
+    let a0 = px[0][3];
+    if px.iter().all(|p| p[3] == a0) {
+        let half = 1u32 << (shift - 1);
+        let mut out = [0u8; 4];
+        for c in 0..3 {
+            let mut acc = half;
+            for i in 0..N {
+                acc += weights[i] * px[i][c] as u32;
             }
-            prev_sy = Some(sy);
-            prev_row_opaque = true;
-            let srow = sy * img.width as usize * 4;
-            for (i, &sx) in cols.iter().enumerate() {
-                let si = srow + sx * 4;
-                let di = drow + (x_start as usize + i) * 4;
-                let a = img.rgba[si + 3];
-                if a != 255 {
-                    prev_row_opaque = false;
-                }
-                if a == 255 {
-                    dst.rgba[di..di + 4].copy_from_slice(&img.rgba[si..si + 4]);
-                } else if a > 0 {
-                    let af = a as u32;
-                    for c in 0..3 {
-                        dst.rgba[di + c] = ((img.rgba[si + c] as u32 * af
-                            + dst.rgba[di + c] as u32 * (255 - af)) / 255) as u8;
-                    }
-                    dst.rgba[di + 3] = 255;
-                }
+            out[c] = (acc >> shift) as u8;
+        }
+        out[3] = a0;
+        out
+    } else {
+        // Premultiplied: straight = sum(w*c*a) / sum(w*a);
+        // the weight scale cancels. u64: w*c*a can reach
+        // 65536*255*255, past u32 comfort.
+        let mut wa = 0u64;
+        let mut acc = [0u64; 3];
+        for i in 0..N {
+            let w = weights[i] as u64;
+            let a = px[i][3] as u64;
+            wa += w * a;
+            for c in 0..3 {
+                acc[c] += w * px[i][c] as u64 * a;
             }
         }
-        BLIT_COLS.with(|c| *c.borrow_mut() = cols);
+        if wa == 0 {
+            return [0, 0, 0, 0];
+        }
+        let half = 1u64 << (shift - 1);
+        [
+            ((acc[0] + wa / 2) / wa) as u8,
+            ((acc[1] + wa / 2) / wa) as u8,
+            ((acc[2] + wa / 2) / wa) as u8,
+            ((wa + half) >> shift) as u8,
+        ]
+    }
+}
+
+/// Bilinear sample at one destination pixel from the two
+/// source row slices; `col` holds byte offsets inside a row,
+/// `wy` is the vertical weight /256. The equal-alpha cases
+/// (opaque capture above all) are explicit fixed-point mixes
+/// with no per-channel loops; differing alphas fall back to
+/// the premultiplied mix_samples.
+#[inline]
+fn bilinear_px(row0: &[[u8; 4]], row1: &[[u8; 4]], col: &AxisSample, wy: u32) -> [u8; 4] {
+    let wx = col.w as u32;
+    let lo = col.lo as usize;
+    let p00 = &row0[lo];
+    if wx == 0 && wy == 0 {
+        return *p00;
+    }
+    if wy == 0 {
+        return mix2(p00, &row0[lo + 1], wx);
+    }
+    let p01 = &row1[lo];
+    if wx == 0 {
+        return mix2(p00, p01, wy);
+    }
+    let p10 = &row0[lo + 1];
+    let p11 = &row1[lo + 1];
+    if p00[3] == p10[3] && p00[3] == p01[3] && p00[3] == p11[3] {
+        let (iwx, iwy) = (256 - wx, 256 - wy);
+        let (w00, w10, w01, w11) = (iwx * iwy, wx * iwy, iwx * wy, wx * wy);
+        [
+            ((w00 * p00[0] as u32 + w10 * p10[0] as u32 + w01 * p01[0] as u32
+                + w11 * p11[0] as u32 + 32768) >> 16) as u8,
+            ((w00 * p00[1] as u32 + w10 * p10[1] as u32 + w01 * p01[1] as u32
+                + w11 * p11[1] as u32 + 32768) >> 16) as u8,
+            ((w00 * p00[2] as u32 + w10 * p10[2] as u32 + w01 * p01[2] as u32
+                + w11 * p11[2] as u32 + 32768) >> 16) as u8,
+            p00[3],
+        ]
+    } else {
+        mix_samples([*p00, *p10, *p01, *p11],
+            [
+                (256 - wx) * (256 - wy),
+                wx * (256 - wy),
+                (256 - wx) * wy,
+                wx * wy,
+            ],
+            16,
+        )
+    }
+}
+
+#[inline]
+fn mix2(a: &[u8; 4], b: &[u8; 4], w: u32) -> [u8; 4] {
+    if a[3] == b[3] {
+        let iw = 256 - w;
+        [
+            ((iw * a[0] as u32 + w * b[0] as u32 + 128) >> 8) as u8,
+            ((iw * a[1] as u32 + w * b[1] as u32 + 128) >> 8) as u8,
+            ((iw * a[2] as u32 + w * b[2] as u32 + 128) >> 8) as u8,
+            a[3],
+        ]
+    } else {
+        mix_samples([*a, *b], [256 - w, w], 8)
+    }
+}
+
+/// How many threads a blit may use: same cap as the NV12/YUV
+/// conversion (conversion_threads -- 2 on her 2c/4t laptop,
+/// small blits never spawn). The filtered path costs roughly
+/// twice the plain path per pixel, so its spawn threshold is
+/// half the pixels.
+fn blit_threads_for(available: usize, pixels: usize, rows: usize, filtered: bool) -> usize {
+    let effective = if filtered {
+        // 1.0.56: float filter/chroma/corner math costs well
+        // over 2x the plain path per pixel; a 360x640 filtered
+        // camera already earns the second thread on 2c/4t.
+        pixels.saturating_mul(4)
+    } else {
+        pixels
+    };
+    conversion_threads(available, effective, rows / 2)
+}
+
+fn blit_threads(pixels: usize, rows: usize, filtered: bool) -> usize {
+    blit_threads_for(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+        pixels,
+        rows,
+        filtered,
+    )
+}
+
+/// Run `f(band_slice, band_y_start, band_y_end)` over the
+/// destination rows `y_start..y_end`, split into at most
+/// `threads` row bands. The calling thread runs the first
+/// band itself; only the remaining bands spawn, so the total
+/// thread count (including the caller) respects the cap.
+/// Bands write disjoint rows, so the result is identical to
+/// the serial run.
+fn run_bands<F>(dst: &mut Frame, y_start: usize, y_end: usize, threads: usize, f: F)
+where
+    F: Fn(&mut [u8], usize, usize) + Sync,
+{
+    let stride = dst.width as usize * 4;
+    if threads <= 1 || y_end - y_start < 2 {
+        f(&mut dst.rgba[y_start * stride..y_end * stride], y_start, y_end);
         return;
     }
-    // Resolve LUT once per source/frame, not hash+lock per pixel.
-    let lut = lut_for(&src.lut_path);
-    for yy in y_start..y_end {
-        let v = (yy as f32 + 0.5 - dy) / dh;
-        if !(0.0..1.0).contains(&v) {
+    let band_rows = (y_end - y_start).div_ceil(threads);
+    let region = &mut dst.rgba[y_start * stride..y_end * stride];
+    std::thread::scope(|scope| {
+        let mut first: Option<(&mut [u8], usize, usize)> = None;
+        for (k, chunk) in region.chunks_mut(band_rows * stride).enumerate() {
+            let ys = y_start + k * band_rows;
+            let ye = (ys + band_rows).min(y_end);
+            if first.is_none() {
+                first = Some((chunk, ys, ye));
+            } else {
+                let f = &f;
+                scope.spawn(move || f(chunk, ys, ye));
+            }
+        }
+        if let Some((chunk, ys, ye)) = first {
+            f(chunk, ys, ye);
+        }
+    });
+}
+
+/// The two source rows a bilinear row sample mixes, as pixel
+/// slices. The second row is clamped to the last row; it is
+/// only read when the vertical weight is non-zero, which
+/// build_axis guarantees implies lo + 1 is in bounds.
+fn img_rows<'a>(img: &'a Frame, img_stride: usize, lo: u32) -> (&'a [[u8; 4]], &'a [[u8; 4]]) {
+    let lo = lo as usize;
+    let hi = (lo + 1).min(img.height as usize - 1);
+    (
+        img.rgba[lo * img_stride..(lo + 1) * img_stride]
+            .as_chunks::<4>()
+            .0,
+        img.rgba[hi * img_stride..(hi + 1) * img_stride]
+            .as_chunks::<4>()
+            .0,
+    )
+}
+
+/// Horizontally mix one source row into `tmp` (one RGBA per
+/// destination column). Returns false as soon as a sampled
+/// alpha is not opaque: the separable two-pass path is only
+/// exact for opaque rows, alpha-varying rows take the direct
+/// premultiplied mix4 instead.
+fn horiz_mix_row(row_px: &[[u8; 4]], cols: &[AxisSample], tmp: &mut [u8]) -> bool {
+    for (dst_px, col) in tmp.chunks_exact_mut(4).zip(cols) {
+        let lo = col.lo as usize;
+        let s = if col.w == 0 {
+            row_px[lo]
+        } else {
+            mix2(&row_px[lo], &row_px[lo + 1], col.w as u32)
+        };
+        if s[3] != 255 {
+            return false;
+        }
+        dst_px.copy_from_slice(&s);
+    }
+    true
+}
+
+/// Plain-path rows `ys..ye` of one band. `band` starts at
+/// destination row `ys`; `rows` is indexed from `y_start`.
+#[allow(clippy::too_many_arguments)]
+fn blit_plain_band(
+    band: &mut [u8],
+    ys: usize,
+    ye: usize,
+    y_start: usize,
+    x_start: usize,
+    dst_stride: usize,
+    img: &Frame,
+    cols: &[AxisSample],
+    rows: &[AxisSample],
+    cols_contiguous: bool,
+) {
+    let img_stride = img.width as usize * 4;
+    let span = cols.len() * 4;
+    // Upscaling repeats the same sampled row; copy the
+    // previous destination row with one memcpy instead of
+    // re-sampling every pixel. Only valid when the previous
+    // row was fully opaque (result independent of what was
+    // underneath) and directly above in this band.
+    let mut prev_key: Option<(u32, u16)> = None;
+    let mut prev_opaque = false;
+    // Separable opaque path: horizontally-mixed source rows
+    // cached across destination rows (upscaling reuses each
+    // source row pair for several output rows, and the
+    // vertical pass is a constant-weight byte blend the
+    // compiler vectorizes). tmp0 holds source row `tmp_row`,
+    // tmp1 the next one. Allocated lazily per band.
+    let mut tmp0: Vec<u8> = Vec::new();
+    let mut tmp1: Vec<u8> = Vec::new();
+    let mut tmp_row: Option<u32> = None;
+    let mut tmp1_valid = false; // tmp1 really holds tmp_row + 1
+    for yy in ys..ye {
+        let row = &rows[yy - y_start];
+        if row.skip {
+            prev_key = None;
             continue;
         }
-        let v = if src.flip_v { 1.0 - v } else { v };
-        let sy = (sy0 + v * (sy1 - sy0)) as u32;
-        let sy = sy.min(img.height - 1);
-        for xx in x_start..x_end {
-            let u = (xx as f32 + 0.5 - dx) / dw;
-            if !(0.0..1.0).contains(&u) {
+        let drow = (yy - ys) * dst_stride + x_start * 4;
+        let key = (row.lo, row.w);
+        if prev_key == Some(key) && prev_opaque && yy > ys {
+            let src_off = drow - dst_stride;
+            band.copy_within(src_off..src_off + span, drow);
+            continue;
+        }
+        prev_key = Some(key);
+        prev_opaque = true;
+        if row.w == 0 && cols_contiguous {
+            // Exact 1:1 alignment: whole-row memcpy when the
+            // source span is opaque, per-pixel alpha blend
+            // otherwise. This is the full-screen capture case.
+            let srow = row.lo as usize * img_stride + cols[0].lo as usize * 4;
+            let src_span = &img.rgba[srow..srow + span];
+            if src_span.iter().skip(3).step_by(4).all(|&a| a == 255) {
+                band[drow..drow + span].copy_from_slice(src_span);
+            } else {
+                for (i, s) in src_span.chunks_exact(4).enumerate() {
+                    let di = drow + i * 4;
+                    let a = s[3];
+                    if a == 255 {
+                        band[di..di + 4].copy_from_slice(s);
+                    } else if a > 0 {
+                        prev_opaque = false;
+                        let af = a as u32;
+                        for c in 0..3 {
+                            band[di + c] = ((s[c] as u32 * af
+                                + band[di + c] as u32 * (255 - af))
+                                / 255) as u8;
+                        }
+                        band[di + 3] = 255;
+                    } else {
+                        prev_opaque = false;
+                    }
+                }
+            }
+            continue;
+        }
+        let (row0, row1) = img_rows(img, img_stride, row.lo);
+        if tmp_row != Some(row.lo) || (row.w != 0 && !tmp1_valid) {
+            if tmp0.len() != span {
+                tmp0.resize(span, 0);
+                tmp1.resize(span, 0);
+            }
+            if tmp_row == Some(row.lo) {
+                // Same source row as last time, but tmp1 was
+                // never mixed (previous wy was 0).
+                tmp1_valid = horiz_mix_row(row1, cols, &mut tmp1);
+                if !tmp1_valid {
+                    tmp_row = None;
+                }
+            } else {
+            // Step by one source row (either direction --
+            // flip_v walks rows backwards): one cached row
+            // is reused, only the other is re-mixed.
+            let fwd = tmp1_valid && tmp_row == Some(row.lo.wrapping_sub(1));
+            let back = tmp_row == Some(row.lo + 1);
+            let (ok0, mut ok1) = if fwd {
+                std::mem::swap(&mut tmp0, &mut tmp1);
+                (true, false)
+            } else if back {
+                std::mem::swap(&mut tmp0, &mut tmp1);
+                (horiz_mix_row(row0, cols, &mut tmp0), true)
+            } else {
+                (horiz_mix_row(row0, cols, &mut tmp0), false)
+            };
+            if ok0 && !ok1 && row.w != 0 {
+                ok1 = horiz_mix_row(row1, cols, &mut tmp1);
+            }
+            let ok = ok0 && (row.w == 0 || ok1);
+            tmp_row = if ok { Some(row.lo) } else { None };
+            tmp1_valid = ok && ok1;
+            }
+        }
+        if tmp_row == Some(row.lo) {
+            // Opaque separable result; prev_opaque stays true.
+            let dst_row = &mut band[drow..drow + span];
+            if row.w == 0 {
+                dst_row.copy_from_slice(&tmp0);
+            } else {
+                let (wy, iwy) = (row.w as u32, 256 - row.w as u32);
+                for ((d, &a), &b) in dst_row.iter_mut().zip(&tmp0).zip(&tmp1) {
+                    *d = ((a as u32 * iwy + b as u32 * wy + 128) >> 8) as u8;
+                }
+            }
+            continue;
+        }
+        let dst_row = &mut band[drow..drow + span];
+        for (dst_px, col) in dst_row.chunks_exact_mut(4).zip(cols) {
+            let s = bilinear_px(row0, row1, col, row.w as u32);
+            let a = s[3];
+            if a == 255 {
+                dst_px.copy_from_slice(&s);
+            } else if a > 0 {
+                prev_opaque = false;
+                let af = a as u32;
+                for c in 0..3 {
+                    dst_px[c] =
+                        ((s[c] as u32 * af + dst_px[c] as u32 * (255 - af)) / 255) as u8;
+                }
+                dst_px[3] = 255;
+            } else {
+                prev_opaque = false;
+            }
+        }
+    }
+}
+
+/// Filtered-path rows `ys..ye` of one band: bilinear sample,
+/// then the same filters/sharpen/corner/border/chroma/opacity
+/// math as before, in the same order.
+#[allow(clippy::too_many_arguments)]
+fn blit_filtered_band(
+    band: &mut [u8],
+    ys: usize,
+    ye: usize,
+    y_start: usize,
+    x_start: usize,
+    dst_stride: usize,
+    img: &Frame,
+    cols: &[AxisSample],
+    rows: &[AxisSample],
+    rect: (f32, f32, f32, f32),
+    src: &Source,
+    lut: Option<&Lut>,
+    opacity: f32,
+) {
+    let (dx, dy, dw, dh) = rect;
+    let img_stride = img.width as usize * 4;
+    for yy in ys..ye {
+        let row = &rows[yy - y_start];
+        if row.skip {
+            continue;
+        }
+        let (row0, row1) = img_rows(img, img_stride, row.lo);
+        let drow = (yy - ys) * dst_stride + x_start * 4;
+        let dst_row = &mut band[drow..drow + cols.len() * 4];
+        for (i, (dst_px, col)) in dst_row.chunks_exact_mut(4).zip(cols).enumerate() {
+            if col.skip {
                 continue;
             }
-            let u = if src.flip_h { 1.0 - u } else { u };
-            let sx = (sx0 + u * (sx1 - sx0)) as u32;
-            let sx = sx.min(img.width - 1);
-            let si = ((sy * img.width + sx) * 4) as usize;
-            let di = ((yy as u32 * dst.width + xx as u32) * 4) as usize;
+            let xx = x_start + i;
+            let s = bilinear_px(row0, row1, col, row.w as u32);
             let mut px = [
-                img.rgba[si] as f32 / 255.0,
-                img.rgba[si + 1] as f32 / 255.0,
-                img.rgba[si + 2] as f32 / 255.0,
-                img.rgba[si + 3] as f32 / 255.0,
+                s[0] as f32 / 255.0,
+                s[1] as f32 / 255.0,
+                s[2] as f32 / 255.0,
+                s[3] as f32 / 255.0,
             ];
-            apply_filters(&mut px, src, lut.as_deref());
+            apply_filters(&mut px, src, lut);
             // Sharpen: unsharp against right neighbour sample.
             if src.sharpen > 0.0 {
-                let nx = (sx + 1).min(img.width - 1);
-                let ni = ((sy * img.width + nx) * 4) as usize;
+                let sx = col.lo as usize;
+                let nx = (sx + 1).min(img.width as usize - 1);
+                let ni = nx;
                 let k = src.sharpen.clamp(0.0, 2.0) * 0.5;
                 for c in 0..3 {
-                    let n = img.rgba[ni + c] as f32 / 255.0;
+                    let n = row0[ni][c] as f32 / 255.0;
                     px[c] = (px[c] + (px[c] - n) * k).clamp(0.0, 1.0);
                 }
             }
             // Rounded corners: fade alpha outside corner radius.
+            // 1.0.56: only pixels inside a corner square can be
+            // cut; the interior (almost every pixel) skips the
+            // distance math entirely, and no sqrt anywhere.
             let mut corner_a = 1.0f32;
             if src.rounded_corners > 0.0 {
                 let r = src.rounded_corners.clamp(0.0, 0.5) * dw.min(dh);
                 let lx = xx as f32 + 0.5 - dx;
                 let ly = yy as f32 + 0.5 - dy;
-                let cx = if lx < r {
-                    r
-                } else if lx > dw - r {
-                    dw - r
-                } else {
-                    lx
-                };
-                let cy = if ly < r {
-                    r
-                } else if ly > dh - r {
-                    dh - r
-                } else {
-                    ly
-                };
-                let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
-                if dist > r {
-                    corner_a = 0.0;
+                if (lx < r || lx > dw - r) && (ly < r || ly > dh - r) {
+                    let cx = if lx < r { r } else { dw - r };
+                    let cy = if ly < r { r } else { dh - r };
+                    if (lx - cx).powi(2) + (ly - cy).powi(2) > r * r {
+                        corner_a = 0.0;
+                    }
                 }
             }
             // Border: replace edge pixels with border color.
@@ -547,12 +979,362 @@ fn blit_cropped(
                 continue;
             }
             for c in 0..3 {
-                let d = dst.rgba[di + c] as f32 / 255.0;
-                dst.rgba[di + c] = ((px[c] * a + d * (1.0 - a)) * 255.0).round() as u8;
+                let d = dst_px[c] as f32 / 255.0;
+                dst_px[c] = ((px[c] * a + d * (1.0 - a)) * 255.0).round() as u8;
             }
-            dst.rgba[di + 3] = 255;
+            dst_px[3] = 255;
         }
     }
+}
+
+/// A small source whose every pixel is identical (colour
+/// sources are 2x2, the alert banner too): bilinear of a
+/// constant is the constant, so the whole rect is one fill
+/// instead of a per-pixel sample over the full canvas.
+fn uniform_color(img: &Frame) -> Option<[u8; 4]> {
+    let pixels = img.width as u64 * img.height as u64;
+    if pixels == 0 || pixels > 8192 || img.rgba.len() < (pixels * 4) as usize {
+        return None;
+    }
+    let first: [u8; 4] = img.rgba[0..4].try_into().unwrap();
+    if img
+        .rgba
+        .chunks_exact(4)
+        .take(pixels as usize)
+        .all(|p| p == first)
+    {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Blit with an explicit crop (l, r, t, b) instead of the source's
+/// own: the Adi AI stage zoom-crops her head frame this way
+/// without cloning the whole Source (strings + children) per frame.
+fn blit_cropped(
+    dst: &mut Frame,
+    img: &Frame,
+    rect: (f32, f32, f32, f32),
+    src: &Source,
+    crop: (f32, f32, f32, f32),
+) {
+    blit_cropped_threads(dst, img, rect, src, crop, None)
+}
+
+/// `force_threads` exists for the serial-vs-parallel identity
+/// test; production passes None (cap via blit_threads).
+fn blit_cropped_threads(
+    dst: &mut Frame,
+    img: &Frame,
+    rect: (f32, f32, f32, f32),
+    src: &Source,
+    crop: (f32, f32, f32, f32),
+    force_threads: Option<usize>,
+) {
+    let (dx, dy, dw, dh) = rect;
+    if dw < 1.0 || dh < 1.0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let crop_l = crop.0.clamp(0.0, 0.9);
+    let crop_r = crop.1.clamp(0.0, 0.9);
+    let crop_t = crop.2.clamp(0.0, 0.9);
+    let crop_b = crop.3.clamp(0.0, 0.9);
+    let sx0 = crop_l * img.width as f32;
+    let sx1 = (1.0 - crop_r) * img.width as f32;
+    let sy0 = crop_t * img.height as f32;
+    let sy1 = (1.0 - crop_b) * img.height as f32;
+    if sx1 - sx0 < 1.0 || sy1 - sy0 < 1.0 {
+        return;
+    }
+    let x_start = dx.floor().max(0.0) as i32;
+    let y_start = dy.floor().max(0.0) as i32;
+    let x_end = ((dx + dw).ceil() as i32).min(dst.width as i32);
+    let y_end = ((dy + dh).ceil() as i32).min(dst.height as i32);
+    if x_end <= x_start || y_end <= y_start {
+        return;
+    }
+    let opacity = src.opacity.clamp(0.0, 1.0);
+
+    // Fast path (the common capture case): no filters/chroma/sharpen/
+    // corners/border, full opacity.
+    let plain = opacity >= 0.999
+        && !src.chroma_enabled
+        && src.sharpen <= 0.0
+        && src.rounded_corners <= 0.0
+        && src.border_width <= 0.0
+        && src.brightness == 0.0
+        && src.contrast == 1.0
+        && src.saturation == 1.0
+        && src.lut_path.is_empty()
+        && src.beauty_brighten == 0.0
+        && src.beauty_warmth == 0.0
+        && src.beauty_smooth == 0.0;
+
+    // Uniform small source (colour/banner): one fill. Only
+    // when nothing varies per destination pixel (no rounded
+    // corners / border); filters/chroma/opacity are constant
+    // for a constant colour, sharpen is a no-op on it.
+    if src.rounded_corners <= 0.0 && src.border_width <= 0.0 {
+        if let Some(color) = uniform_color(img) {
+            blit_uniform(
+                dst,
+                color,
+                rect,
+                (x_start, y_start, x_end, y_end),
+                src,
+                plain,
+                opacity,
+                force_threads,
+            );
+            return;
+        }
+    }
+
+    let (mut cols, mut rows) = take_blit_scratch();
+    build_axis(
+        &mut cols, x_start, x_end, dx, dw, sx0, sx1, src.flip_h, !plain,
+    );
+    build_axis(
+        &mut rows, y_start, y_end, dy, dh, sy0, sy1, src.flip_v, true,
+    );
+    let (xs, ys) = (x_start as usize, y_start as usize);
+    let (xe, ye) = (x_end as usize, y_end as usize);
+    let dst_stride = dst.width as usize * 4;
+    let pixels = (xe - xs) * (ye - ys);
+    let threads = force_threads.unwrap_or_else(|| blit_threads(pixels, ye - ys, !plain));
+    if plain {
+        // Exact 1:1 columns (no flip, centres aligned): rows
+        // can memcpy. Detected once, used by every band.
+        let cols_contiguous = !cols.is_empty()
+            && cols.iter().all(|c| c.w == 0 && !c.skip)
+            && cols.windows(2).all(|w| w[1].lo == w[0].lo + 1);
+        run_bands(dst, ys, ye, threads, |band, bys, bye| {
+            blit_plain_band(
+                band, bys, bye, ys, xs, dst_stride, img, &cols, &rows, cols_contiguous,
+            )
+        });
+    } else {
+        // Resolve LUT once per source/frame, not hash+lock per
+        // pixel; the Arc is shared read-only across bands.
+        let lut = lut_for(&src.lut_path);
+        run_bands(dst, ys, ye, threads, |band, bys, bye| {
+            blit_filtered_band(
+                band,
+                bys,
+                bye,
+                ys,
+                xs,
+                dst_stride,
+                img,
+                &cols,
+                &rows,
+                rect,
+                src,
+                lut.as_deref(),
+                opacity,
+            )
+        });
+    }
+    return_blit_scratch(cols, rows);
+}
+
+/// Fill the rect with one constant colour, honouring the same
+/// clipping/skip rules as the sampled paths: plain draws the
+/// full clipped column span on rows whose centre is inside
+/// the rect; filtered also skips columns outside the rect.
+#[allow(clippy::too_many_arguments)]
+fn blit_uniform(
+    dst: &mut Frame,
+    color: [u8; 4],
+    rect: (f32, f32, f32, f32),
+    clip: (i32, i32, i32, i32),
+    src: &Source,
+    plain: bool,
+    opacity: f32,
+    force_threads: Option<usize>,
+) {
+    let (dx, dy, dw, dh) = rect;
+    let (x_start, y_start, x_end, y_end) = clip;
+    // Rows/cols whose centre is inside the rect: centre in
+    // [d0, d0+dlen)  <=>  pixel in [d0-0.5, d0+dlen-0.5).
+    let inside = |d0: f32, dlen: f32, lo: i32, hi: i32| {
+        let a = ((d0 - 0.5).ceil() as i32).max(lo);
+        let b = ((d0 + dlen - 0.5).ceil() as i32).min(hi);
+        (a, b)
+    };
+    let (ya, yb) = inside(dy, dh, y_start, y_end);
+    let (xa, xb) = if plain {
+        (x_start, x_end)
+    } else {
+        inside(dx, dw, x_start, x_end)
+    };
+    if xa >= xb || ya >= yb {
+        return;
+    }
+    // Effective colour: solid fill when fully opaque over the
+    // destination, else a per-channel 256-entry blend table
+    // (exact same rounding as the per-pixel formulas).
+    enum Fill {
+        Solid([u8; 4]),
+        Table(Box<[[u8; 256]; 3]>),
+    }
+    let fill = if plain {
+        let a = color[3];
+        if a == 0 {
+            return; // plain transparent leaves dst untouched
+        } else if a == 255 {
+            Fill::Solid(color)
+        } else {
+            let af = a as u32;
+            let mut table = Box::new([[0u8; 256]; 3]);
+            for c in 0..3 {
+                for (d, out) in table[c].iter_mut().enumerate() {
+                    *out = ((color[c] as u32 * af + d as u32 * (255 - af)) / 255) as u8;
+                }
+            }
+            Fill::Table(table)
+        }
+    } else {
+        let lut = lut_for(&src.lut_path);
+        let mut px = [
+            color[0] as f32 / 255.0,
+            color[1] as f32 / 255.0,
+            color[2] as f32 / 255.0,
+            color[3] as f32 / 255.0,
+        ];
+        apply_filters(&mut px, src, lut.as_deref());
+        let a = px[3] * opacity * chroma_alpha([px[0], px[1], px[2]], src);
+        if a <= 0.0 {
+            return;
+        } else if a >= 1.0 {
+            Fill::Solid([
+                (px[0] * 255.0).round() as u8,
+                (px[1] * 255.0).round() as u8,
+                (px[2] * 255.0).round() as u8,
+                255,
+            ])
+        } else {
+            let mut table = Box::new([[0u8; 256]; 3]);
+            for c in 0..3 {
+                for (d, out) in table[c].iter_mut().enumerate() {
+                    *out = (px[c] * a * 255.0 + d as f32 * (1.0 - a))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+            Fill::Table(table)
+        }
+    };
+    let (xa, xb, ya, yb) = (xa as usize, xb as usize, ya as usize, yb as usize);
+    let dst_stride = dst.width as usize * 4;
+    let pixels = (xb - xa) * (yb - ya);
+    // A solid fill is pure memcpy bandwidth (serial wins);
+    // a table blend is per-pixel work and may split.
+    let threads = match &fill {
+        Fill::Solid(_) => 1,
+        Fill::Table(_) => {
+            force_threads.unwrap_or_else(|| blit_threads(pixels, yb - ya, !plain))
+        }
+    };
+    run_bands(dst, ya, yb, threads, |band, bys, bye| {
+        let span = (xb - xa) * 4;
+        match &fill {
+            Fill::Solid(c) => {
+                let first = xa * 4..xa * 4 + span;
+                for px in band[first.clone()].chunks_exact_mut(4) {
+                    px.copy_from_slice(c);
+                }
+                for yy in bys + 1..bye {
+                    let off = (yy - bys) * dst_stride + xa * 4;
+                    band.copy_within(first.clone(), off);
+                }
+            }
+            Fill::Table(table) => {
+                for yy in bys..bye {
+                    let off = (yy - bys) * dst_stride + xa * 4;
+                    for px in band[off..off + span].chunks_exact_mut(4) {
+                        px[0] = table[0][px[0] as usize];
+                        px[1] = table[1][px[1] as usize];
+                        px[2] = table[2][px[2] as usize];
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Bilinear-resize `frame` into `scratch` at `width`x`height`
+/// (preview from the engine frame). Reuses the scratch
+/// allocation; alpha is interpolated premultiplied and stored
+/// straight, so transparent edges keep their colour. Pure
+/// bilinear point sampling: at large reductions it aliases
+/// like any bilinear scaler (no area averaging).
+pub fn downscale_bilinear(frame: &Frame, width: u32, height: u32, scratch: &mut Frame) {
+    downscale_bilinear_threads(frame, width, height, scratch, None)
+}
+
+fn downscale_bilinear_threads(
+    frame: &Frame,
+    width: u32,
+    height: u32,
+    scratch: &mut Frame,
+    force_threads: Option<usize>,
+) {
+    scratch.resize_to(width, height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let needed = frame.width as usize * frame.height as usize * 4;
+    if frame.width == 0 || frame.height == 0 || frame.rgba.len() < needed {
+        scratch.rgba.fill(0);
+        return;
+    }
+    if width == frame.width && height == frame.height {
+        scratch.rgba.copy_from_slice(&frame.rgba[..needed]);
+        return;
+    }
+    let (mut cols, mut rows) = take_blit_scratch();
+    build_axis(
+        &mut cols,
+        0,
+        width as i32,
+        0.0,
+        width as f32,
+        0.0,
+        frame.width as f32,
+        false,
+        false,
+    );
+    build_axis(
+        &mut rows,
+        0,
+        height as i32,
+        0.0,
+        height as f32,
+        0.0,
+        frame.height as f32,
+        false,
+        false,
+    );
+    let img_stride = frame.width as usize * 4;
+    let dst_stride = width as usize * 4;
+    let pixels = width as usize * height as usize;
+    let threads =
+        force_threads.unwrap_or_else(|| blit_threads(pixels, height as usize, false));
+    run_bands(scratch, 0, height as usize, threads, |band, bys, bye| {
+        for yy in bys..bye {
+            let row = &rows[yy];
+            let (row0, row1) = img_rows(frame, img_stride, row.lo);
+            let drow = (yy - bys) * dst_stride;
+            let dst_row = &mut band[drow..drow + dst_stride];
+            for (dst_px, col) in dst_row.chunks_exact_mut(4).zip(&cols) {
+                dst_px.copy_from_slice(&bilinear_px(row0, row1, col, row.w as u32));
+            }
+        }
+    });
+    return_blit_scratch(cols, rows);
 }
 
 /// Alert Box overlay drawn into program output (gift/follow alerts).
@@ -796,9 +1578,17 @@ fn render_sources(
                 }
             }
             SourceKind::ImageSlideshow => {
-                if let Some(path) = slideshow_current(&src.image_path) {
+                if let Some((path, next)) = slideshow_current_next(&src.image_path) {
                     if let Some(img) = images.get(&path) {
                         blit(dst, &img, rect, src);
+                    }
+                    // Warm the next slide through the same async
+                    // cache so the 5s advance does not blank
+                    // while it decodes.
+                    if let Some(next) = next {
+                        if next != path {
+                            let _ = images.get(&next);
+                        }
                     }
                 }
             }
@@ -813,7 +1603,17 @@ fn render_sources(
             | SourceKind::Guest
             | SourceKind::PluginOverlay => {
                 if let Some(img) = capture_frames.get(&src.id) {
-                    if src.face_ar != crate::extras::FaceArStyle::Off {
+                    if src.face_ar != crate::extras::FaceArStyle::Off
+                        && !src.flip_h && !src.flip_v
+                        && src.crop_l == 0.0 && src.crop_t == 0.0 && src.crop_r == 0.0 && src.crop_b == 0.0
+                    {
+                        // No full-frame clone: blit, then draw AR
+                        // clipped to the face box (1.0.54).
+                        blit(dst, img, rect, src);
+                        if let Some(face) = crate::extras::face_ar_box(img, src.face_ar) {
+                            crate::extras::draw_face_ar_rect(dst, rect, src.face_ar, face);
+                        }
+                    } else if src.face_ar != crate::extras::FaceArStyle::Off {
                         let mut framed = (**img).clone();
                         crate::extras::apply_face_ar(&mut framed, src.face_ar);
                         blit(dst, &framed, rect, src);
@@ -1927,47 +2727,97 @@ fn draw_cohost_ring(
 /// Current slideshow image: PNG/JPEG files in a folder, sorted by name,
 /// advancing every 5 seconds. None when the folder has no images.
 pub fn slideshow_current(folder: &str) -> Option<String> {
+    slideshow_current_next(folder).map(|(cur, _)| cur)
+}
+
+/// Current + next slideshow image (next is prefetched through
+/// ImageCache by the renderer).
+fn slideshow_current_next(folder: &str) -> Option<(String, Option<String>)> {
     if folder.is_empty() {
         return None;
     }
-    // Cache folder listing 5s: render calls this at preview+output fps,
-    // read_dir+sort per frame was pure waste.
+    // 1.0.56: folder listing (read_dir+sort) runs on a side
+    // thread, never on the compose thread. Render calls this
+    // at preview+output fps; a slow disk / network folder used
+    // to hitch the frame every cache expiry. Stale listing is
+    // served while a refresh is in flight; the very first call
+    // returns None until the first listing lands.
     use std::sync::Mutex;
-    static CACHE: std::sync::OnceLock<Mutex<Option<(String, std::time::Instant, Vec<String>)>>> =
+    struct Listing {
+        folder: String,
+        at: std::time::Instant,
+        files: Vec<String>,
+        refreshing: bool,
+    }
+    static CACHE: std::sync::OnceLock<Mutex<Option<Listing>>> =
         std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let cached = {
-        let guard = cache.lock().unwrap();
-        match &*guard {
-            Some((f, at, files))
-                if f == folder && at.elapsed() < std::time::Duration::from_secs(5) =>
-            {
-                Some(files.clone())
+    let (files, spawn_refresh) = {
+        let mut guard = cache.lock().unwrap();
+        match &mut *guard {
+            Some(l) if l.folder == folder => {
+                let stale = l.at.elapsed() >= std::time::Duration::from_secs(5);
+                let spawn = stale && !l.refreshing;
+                if spawn {
+                    l.refreshing = true;
+                }
+                (l.files.clone(), spawn)
             }
-            _ => None,
+            _ => {
+                *guard = Some(Listing {
+                    folder: folder.to_owned(),
+                    at: std::time::Instant::now()
+                        - std::time::Duration::from_secs(60),
+                    files: Vec::new(),
+                    refreshing: true,
+                });
+                (Vec::new(), true)
+            }
         }
     };
-    let files: Vec<String> = if let Some(files) = cached {
-        files
-    } else {
-        let files: Vec<String> = std::fs::read_dir(folder)
-            .ok()?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| matches!(x.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
-                    .unwrap_or(false)
-            })
-            .map(|p| p.display().to_string())
-            .collect();
-        let mut sorted = files;
-        sorted.sort();
-        *cache.lock().unwrap() =
-            Some((folder.to_owned(), std::time::Instant::now(), sorted.clone()));
-        sorted
-    };
+    if spawn_refresh {
+        let owned = folder.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("adistudio-slideshow-list".into())
+            .spawn(move || {
+                let mut files: Vec<String> = std::fs::read_dir(&owned)
+                    .map(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .map(|x| {
+                                        matches!(
+                                            x.to_ascii_lowercase().as_str(),
+                                            "png" | "jpg" | "jpeg"
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .map(|p| p.display().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                files.sort();
+                if let Some(cache) = CACHE.get() {
+                    let mut guard = cache.lock().unwrap();
+                    if let Some(l) = &mut *guard {
+                        if l.folder == owned {
+                            l.files = files;
+                            l.at = std::time::Instant::now();
+                            l.refreshing = false;
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            if let Some(l) = &mut *cache.lock().unwrap() {
+                l.refreshing = false;
+                l.at = std::time::Instant::now();
+            }
+        }
+    }
     if files.is_empty() {
         return None;
     }
@@ -1975,7 +2825,13 @@ pub fn slideshow_current(folder: &str) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Some(files[((secs / 5) as usize) % files.len()].clone())
+    let idx = ((secs / 5) as usize) % files.len();
+    let next = if files.len() > 1 {
+        Some(files[(idx + 1) % files.len()].clone())
+    } else {
+        None
+    };
+    Some((files[idx].clone(), next))
 }
 
 /// Cross-fade two frames (transition). t in 0..1.
@@ -2927,5 +3783,397 @@ mod perf_1041_tests {
             let avg = (a.rgba[i] as i32 + b.rgba[i] as i32) / 2;
             assert!((out.rgba[i] as i32 - avg).abs() <= 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod blit_1054_tests {
+    use super::*;
+
+    fn gradient(w: u32, h: u32) -> Frame {
+        let mut f = Frame::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                f.rgba[i] = ((x * 255 / w.max(1)) ^ (y & 31)) as u8;
+                f.rgba[i + 1] = ((y * 255 / h.max(1)) ^ (x & 31)) as u8;
+                f.rgba[i + 2] = ((x + y) & 255) as u8;
+                f.rgba[i + 3] = 255;
+            }
+        }
+        f
+    }
+
+    fn px(f: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * f.width + x) * 4) as usize;
+        f.rgba[i..i + 4].try_into().unwrap()
+    }
+
+    fn plain_src() -> Source {
+        crate::model::Source::new(1, SourceKind::Camera, 1)
+    }
+
+    #[test]
+    fn bilinear_midpoint_and_centre_average() {
+        // 2x1 black|white -> 3 wide: edges pure, centre is the
+        // exact midpoint (nearest would give black or white).
+        let mut img = Frame::new(2, 1);
+        img.rgba.copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255]);
+        let mut dst = Frame::solid(3, 1, [9, 9, 9, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 3.0, 1.0), &plain_src());
+        assert_eq!(px(&dst, 0, 0)[0], 0);
+        assert_eq!(px(&dst, 1, 0)[0], 128);
+        assert_eq!(px(&dst, 2, 0)[0], 255);
+        // 2x2 -> 3x3 centre averages all four corners.
+        let mut img = Frame::new(2, 2);
+        img.rgba.copy_from_slice(&[
+            0, 0, 0, 255, //
+            255, 0, 0, 255, //
+            0, 255, 0, 255, //
+            255, 255, 255, 255,
+        ]);
+        let mut dst = Frame::solid(3, 3, [9, 9, 9, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 3.0, 3.0), &plain_src());
+        assert_eq!(px(&dst, 1, 1), [128, 128, 64, 255]);
+        assert_eq!(px(&dst, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(&dst, 2, 2), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn bilinear_alpha_is_premultiplied_no_halo() {
+        // Transparent red next to opaque blue: the midpoint
+        // must be half-transparent blue, not purple. Over a
+        // black canvas that is (0,0,~128).
+        let mut img = Frame::new(2, 1);
+        img.rgba.copy_from_slice(&[255, 0, 0, 0, 0, 0, 255, 255]);
+        let mut dst = Frame::solid(3, 1, [0, 0, 0, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 3.0, 1.0), &plain_src());
+        let mid = px(&dst, 1, 0);
+        assert!(mid[0] < 10, "red halo leaked: {mid:?}");
+        assert!((120..=136).contains(&mid[2]), "mid blue: {mid:?}");
+        // Fully transparent source leaves dst (incl. alpha) alone.
+        let img = Frame::solid(4, 4, [255, 0, 0, 0]);
+        let mut dst = Frame::solid(8, 8, [7, 8, 9, 0]);
+        blit(&mut dst, &img, (0.0, 0.0, 8.0, 8.0), &plain_src());
+        assert!(dst.rgba.chunks_exact(4).all(|p| p == [7, 8, 9, 0]));
+    }
+
+    #[test]
+    fn blit_1to1_identical_and_flip_exact() {
+        // Opaque 1:1 is a byte copy; alpha 1:1 composites
+        // exactly like the old nearest path.
+        let mut img = gradient(64, 48);
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            p[3] = [255, 128, 0, 64][i % 4];
+        }
+        let base = gradient(64, 48);
+        let mut dst = base.clone();
+        blit(&mut dst, &img, (0.0, 0.0, 64.0, 48.0), &plain_src());
+        for i in 0..64 * 48 {
+            let s = &img.rgba[i * 4..i * 4 + 4];
+            let d = &base.rgba[i * 4..i * 4 + 4];
+            let got = &dst.rgba[i * 4..i * 4 + 4];
+            let a = s[3] as u32;
+            if a == 255 {
+                assert_eq!(got, s, "opaque px {i}");
+            } else if a > 0 {
+                for c in 0..3 {
+                    assert_eq!(
+                        got[c],
+                        ((s[c] as u32 * a + d[c] as u32 * (255 - a)) / 255) as u8,
+                        "blend px {i} ch {c}"
+                    );
+                }
+                assert_eq!(got[3], 255);
+            } else {
+                assert_eq!(got, d, "transparent px {i} must leave dst");
+            }
+        }
+        // Opaque identity at an offset, and exact mirror flip.
+        let img = gradient(32, 16);
+        let mut dst = Frame::solid(64, 32, [1, 2, 3, 255]);
+        blit(&mut dst, &img, (10.0, 5.0, 32.0, 16.0), &plain_src());
+        for y in 0..16 {
+            for x in 0..32 {
+                assert_eq!(px(&dst, 10 + x, 5 + y), px(&img, x, y));
+            }
+        }
+        let mut flipped = plain_src();
+        flipped.flip_h = true;
+        flipped.flip_v = true;
+        let mut dst = Frame::solid(32, 16, [1, 2, 3, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 32.0, 16.0), &flipped);
+        for y in 0..16 {
+            for x in 0..32 {
+                assert_eq!(px(&dst, x, y), px(&img, 31 - x, 15 - y));
+            }
+        }
+        // Scaled flip is the mirror of scaled non-flip.
+        let img = gradient(17, 9);
+        let mut a = Frame::solid(40, 24, [0, 0, 0, 255]);
+        let mut b = a.clone();
+        blit(&mut a, &img, (0.0, 0.0, 40.0, 24.0), &plain_src());
+        let mut fh = plain_src();
+        fh.flip_h = true;
+        blit(&mut b, &img, (0.0, 0.0, 40.0, 24.0), &fh);
+        for y in 0..24 {
+            for x in 0..40 {
+                assert_eq!(px(&b, x, y), px(&a, 39 - x, y), "mirror {x},{y}");
+            }
+        }
+        // Scaled flip_v is the vertical mirror (exercises the
+        // separable row cache walking source rows backwards).
+        let mut fv = plain_src();
+        fv.flip_v = true;
+        let mut c = Frame::solid(40, 24, [0, 0, 0, 255]);
+        blit(&mut c, &img, (0.0, 0.0, 40.0, 24.0), &fv);
+        for y in 0..24 {
+            for x in 0..40 {
+                assert_eq!(px(&c, x, y), px(&a, x, 23 - y), "vmirror {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_crop_does_not_bleed() {
+        // Left half red, right half green; cropping the left
+        // half away must not tint the first column.
+        let mut img = Frame::new(4, 1);
+        img.rgba.copy_from_slice(&[
+            255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+        ]);
+        let mut src = plain_src();
+        src.crop_l = 0.5;
+        let mut dst = Frame::solid(8, 1, [0, 0, 0, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 8.0, 1.0), &src);
+        assert!(dst.rgba.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn filtered_bilinear_opacity_border_rounded_chroma() {
+        // Opacity 0.5 over black: midpoint grey 128 -> ~64.
+        let mut img = Frame::new(2, 1);
+        img.rgba.copy_from_slice(&[0, 0, 0, 255, 255, 255, 255, 255]);
+        let mut src = plain_src();
+        src.opacity = 0.5;
+        let mut dst = Frame::solid(3, 1, [0, 0, 0, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 3.0, 1.0), &src);
+        assert_eq!(px(&dst, 1, 0)[0], 64);
+        assert_eq!(px(&dst, 2, 0)[0], 128);
+        // Border replaces edge pixels, interior stays sampled.
+        let img = Frame::solid(8, 8, [10, 20, 30, 255]);
+        let mut src = plain_src();
+        src.border_width = 2.0;
+        src.border_color = [255, 0, 0];
+        let mut dst = Frame::solid(16, 16, [0, 0, 0, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 16.0, 16.0), &src);
+        assert_eq!(px(&dst, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(px(&dst, 8, 8), [10, 20, 30, 255]);
+        // Rounded corners leave the corner untouched.
+        let mut src = plain_src();
+        src.rounded_corners = 0.5;
+        let mut dst = Frame::solid(16, 16, [1, 2, 3, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 16.0, 16.0), &src);
+        assert_eq!(px(&dst, 0, 0), [1, 2, 3, 255]);
+        assert_eq!(px(&dst, 8, 8), [10, 20, 30, 255]);
+        // Chroma: pure green keyed out, subject colour kept.
+        let mut img = Frame::new(2, 1);
+        img.rgba.copy_from_slice(&[0, 255, 0, 255, 200, 30, 30, 255]);
+        let mut src = plain_src();
+        src.chroma_enabled = true;
+        src.chroma_color = [0, 255, 0];
+        src.chroma_similarity = 0.1;
+        src.chroma_smoothness = 0.1;
+        let mut dst = Frame::solid(2, 1, [5, 5, 5, 255]);
+        blit(&mut dst, &img, (0.0, 0.0, 2.0, 1.0), &src);
+        assert_eq!(px(&dst, 0, 0), [5, 5, 5, 255]);
+        assert_eq!(px(&dst, 1, 0), [200, 30, 30, 255]);
+    }
+
+    #[test]
+    fn downscale_bilinear_values_identity_and_reuse() {
+        // 4x1 ramp 0,60,120,180 -> 2 wide samples at source
+        // centres 0.5 and 2.5: 30 and 150.
+        let mut img = Frame::new(4, 1);
+        for x in 0..4 {
+            let i = x * 4;
+            img.rgba[i] = (x * 60) as u8;
+            img.rgba[i + 3] = 255;
+        }
+        let mut scratch = Frame::default();
+        downscale_bilinear(&img, 2, 1, &mut scratch);
+        assert_eq!((scratch.width, scratch.height), (2, 1));
+        assert_eq!(px(&scratch, 0, 0)[0], 30);
+        assert_eq!(px(&scratch, 1, 0)[0], 150);
+        // Identity size is a copy; scratch capacity is reused.
+        let img = gradient(64, 48);
+        downscale_bilinear(&img, 64, 48, &mut scratch);
+        assert_eq!(scratch.rgba, img.rgba);
+        let cap = scratch.rgba.capacity();
+        downscale_bilinear(&img, 32, 24, &mut scratch);
+        assert_eq!((scratch.width, scratch.height), (32, 24));
+        downscale_bilinear(&img, 64, 48, &mut scratch);
+        assert_eq!(scratch.rgba.capacity(), cap);
+        // Empty source -> transparent scratch, no panic.
+        downscale_bilinear(&Frame::default(), 8, 8, &mut scratch);
+        assert!(scratch.rgba.iter().all(|&b| b == 0));
+        downscale_bilinear(&img, 0, 0, &mut scratch);
+        assert_eq!((scratch.width, scratch.height), (0, 0));
+    }
+
+    #[test]
+    fn parallel_bands_identical_to_serial() {
+        // Patterned alpha + fractional offset rect, plain and
+        // filtered, forced 1 vs 4 bands (production cap is
+        // lower; band logic must be exact at any split).
+        let mut img = gradient(300, 200);
+        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+            p[3] = [255, 200, 0, 90][i % 4];
+        }
+        let rect = (10.3, 5.7, 280.0, 180.0);
+        for filtered in [false, true] {
+            let mut src = plain_src();
+            if filtered {
+                src.opacity = 0.85;
+                src.brightness = 0.03;
+                src.rounded_corners = 0.1;
+                src.border_width = 2.0;
+            }
+            let mut serial = gradient(320, 220);
+            let mut parallel = serial.clone();
+            blit_cropped_threads(
+                &mut serial,
+                &img,
+                rect,
+                &src,
+                (0.05, 0.02, 0.03, 0.04),
+                Some(1),
+            );
+            blit_cropped_threads(
+                &mut parallel,
+                &img,
+                rect,
+                &src,
+                (0.05, 0.02, 0.03, 0.04),
+                Some(4),
+            );
+            assert_eq!(serial.rgba, parallel.rgba, "filtered={filtered}");
+        }
+        // Downscale bands identical too.
+        let img = gradient(640, 480);
+        let (mut a, mut b) = (Frame::default(), Frame::default());
+        downscale_bilinear_threads(&img, 317, 211, &mut a, Some(1));
+        downscale_bilinear_threads(&img, 317, 211, &mut b, Some(4));
+        assert_eq!(a.rgba, b.rgba);
+    }
+
+    #[test]
+    fn blit_threads_capped_on_2c4t() {
+        // Her laptop: 4 logical threads -> at most 2 for a
+        // full-canvas blit; small blits never spawn.
+        assert_eq!(blit_threads_for(4, 720 * 1280, 1280, false), 2);
+        assert_eq!(blit_threads_for(2, 720 * 1280, 1280, false), 2);
+        assert_eq!(blit_threads_for(1, 720 * 1280, 1280, false), 1);
+        assert_eq!(blit_threads_for(8, 720 * 1280, 1280, false), 4);
+        assert_eq!(blit_threads_for(4, 320 * 240, 240, false), 1);
+        assert_eq!(blit_threads_for(4, 720 * 1280, 32, false), 1);
+        // Filtered float math costs ~4x per pixel: a quarter
+        // of the pixel count already earns the second thread.
+        assert_eq!(blit_threads_for(4, 360 * 640, 640, true), 2);
+        assert_eq!(blit_threads_for(4, 540 * 960, 960, true), 2);
+    }
+
+    #[test]
+    fn image_cache_async_loads_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "adistudio-imgcache-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bg.png");
+        let img = image::RgbaImage::from_pixel(24, 16, image::Rgba([12, 34, 56, 255]));
+        img.save(&path).unwrap();
+        let path_s = path.display().to_string();
+        let mut cache = ImageCache::new();
+        // First get only queues the decode: placeholder None,
+        // deterministically, however fast the disk is.
+        assert!(cache.get(&path_s).is_none());
+        assert!(cache.pending.contains_key(&path_s));
+        // Poll like the render loop does until it appears.
+        let mut loaded = None;
+        for _ in 0..500 {
+            if let Some(f) = cache.get(&path_s) {
+                loaded = Some(f);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let f = loaded.expect("image must appear after async decode");
+        assert_eq!((f.width, f.height), (24, 16));
+        assert_eq!(&f.rgba[0..4], &[12, 34, 56, 255]);
+        // Cached afterwards; invalidate forces a fresh decode.
+        assert!(cache.get(&path_s).is_some());
+        cache.invalidate(&path_s);
+        assert!(cache.get(&path_s).is_none());
+        let mut reloaded = false;
+        for _ in 0..500 {
+            if cache.get(&path_s).is_some() {
+                reloaded = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(reloaded);
+        // Missing file: None now, failure cached (no per-frame
+        // respawn), until invalidate.
+        let missing = dir.join("nope.png").display().to_string();
+        assert!(cache.get(&missing).is_none());
+        for _ in 0..500 {
+            let _ = cache.get(&missing);
+            if !cache.pending.contains_key(&missing) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(cache.get(&missing).is_none());
+        assert!(!cache.pending.contains_key(&missing));
+        assert!(matches!(cache.map.get(&missing), Some(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_blit_1054() {
+        let src = crate::model::Source::new(1, SourceKind::Camera, 1);
+        let mut filt = src.clone();
+        filt.opacity = 0.9;
+        filt.brightness = 0.05;
+        let cases: Vec<(&str, Frame, (f32, f32, f32, f32), &Source)> = vec![
+            ("plain upscale 540x960->720x1280", gradient(540, 960), (0.0, 0.0, 720.0, 1280.0), &src),
+            ("plain 1:1 720x1280", gradient(720, 1280), (0.0, 0.0, 720.0, 1280.0), &src),
+            ("plain down 1080x1920->720x1280", gradient(1080, 1920), (0.0, 0.0, 720.0, 1280.0), &src),
+            ("filtered upscale 540x960->720x1280", gradient(540, 960), (0.0, 0.0, 720.0, 1280.0), &filt),
+            ("plain solid 2x2->720x1280", Frame::solid(2, 2, [11, 14, 20, 255]), (0.0, 0.0, 720.0, 1280.0), &src),
+        ];
+        for (name, img, rect, s) in &cases {
+            let mut dst = Frame::solid(720, 1280, [3, 3, 5, 255]);
+            blit(&mut dst, img, *rect, s); // warm
+            let t = std::time::Instant::now();
+            let n = 60;
+            for _ in 0..n {
+                blit(&mut dst, img, *rect, s);
+                std::hint::black_box(&dst.rgba);
+            }
+            println!("BENCH1054 {name} = {:.3}ms/frame", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+        }
+        let img = gradient(720, 1280);
+        let mut scratch = Frame::default();
+        downscale_bilinear(&img, 360, 640, &mut scratch);
+        let t = std::time::Instant::now();
+        for _ in 0..60 {
+            downscale_bilinear(&img, 360, 640, &mut scratch);
+            std::hint::black_box(&scratch.rgba);
+        }
+        println!("BENCH1054 downscale_bilinear 720x1280->360x640 = {:.3}ms/frame", t.elapsed().as_secs_f64() * 1000.0 / 60.0);
     }
 }

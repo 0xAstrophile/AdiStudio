@@ -269,6 +269,30 @@ pub fn run_hardware(facts: AppFacts, record_dir: &str) -> Vec<Check> {
     // timed loop and measured a format this laptop never streams.
     let bench = crate::perf::run_benchmarks();
     out.extend(benchmark_checks(&bench));
+    // 1.0.54: live per-stage EMA from the running engine/UI, so a
+    // Self-Test exported after a LIVE shows where frame time went
+    // (compose vs encode vs preview upload), not only synthetic
+    // benchmarks. Before any LIVE it honestly says unmeasured.
+    {
+        let timings = crate::perf::stage_timings();
+        out.push(check(
+            g,
+            "Pipeline stage timings (live)",
+            if timings.measured() {
+                Status::Pass
+            } else {
+                Status::Manual
+            },
+            if timings.measured() {
+                format!(
+                    "{}; frame budget 33.3 ms at 30 fps. Compose+encode near/over budget means the hardware encoder and governor shedding decide smoothness; high upload means preview cost, shed first.",
+                    timings.summary()
+                )
+            } else {
+                "not measured yet in this session; start a LIVE or recording, then re-run Self-Test to see compose/encode/preview-upload EMA".into()
+            },
+        ));
+    }
     let (ram_mb, cpu_s) = self_usage();
     out.push(check(
         g,

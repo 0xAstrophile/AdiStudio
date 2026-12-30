@@ -510,6 +510,10 @@ fn run_camera(state: SharedProvider, stop: Arc<AtomicBool>, device_id: &str) {
     // output; at a native 30 fps, jitter around 33 ms would
     // otherwise drop frames down to ~15 fps.
     let throttle = chosen.frame_rate() > 30;
+    // 1.0.54: recycled RGBA buffer from the replaced published
+    // frame (when no consumer still holds it), instead of a
+    // fresh alloc + 255-fill of the whole frame every capture.
+    let mut spare_rgba: Option<Vec<u8>> = None;
     let mut last_published: Option<std::time::Instant> = None;
     let mut frames = 0u32;
     let mut last = std::time::Instant::now();
@@ -522,31 +526,45 @@ fn run_camera(state: SharedProvider, stop: Arc<AtomicBool>, device_id: &str) {
                 match decode_camera_buffer(&buffer) {
                     Ok(img) => {
                         let (w, h) = (img.width(), img.height());
-                        let mut rgba = vec![255u8; (w * h * 4) as usize];
+                        // Alpha bytes are 255 in every camera frame
+                        // this loop publishes, so a recycled buffer
+                        // only needs its RGB rewritten; resize
+                        // fills any growth with 255.
+                        let mut rgba = spare_rgba.take().unwrap_or_default();
+                        rgba.resize((w * h * 4) as usize, 255);
                         for (dst, px) in rgba
                             .chunks_exact_mut(4)
                             .zip(img.as_raw().chunks_exact(3))
                         {
                             dst[..3].copy_from_slice(px);
+                            dst[3] = 255;
                         }
                         frames += 1;
                         last_published = Some(std::time::Instant::now());
-                        let mut st = state.lock().unwrap();
-                        st.frames_received += 1;
-                        st.last_frame = last_published;
-                        st.status = None;
-                        st.frame = Some(Arc::new(Frame {
-                            width: w,
-                            height: h,
-                            rgba,
-                        }));
-                        st.width = w;
-                        st.height = h;
-                        st.error = None;
-                        if last.elapsed() >= std::time::Duration::from_secs(1) {
-                            st.fps = frames as f32 / last.elapsed().as_secs_f32();
-                            frames = 0;
-                            last = std::time::Instant::now();
+                        let old = {
+                            let mut st = state.lock().unwrap();
+                            st.frames_received += 1;
+                            st.last_frame = last_published;
+                            st.status = None;
+                            let old = st.frame.replace(Arc::new(Frame {
+                                width: w,
+                                height: h,
+                                rgba,
+                            }));
+                            st.width = w;
+                            st.height = h;
+                            st.error = None;
+                            if last.elapsed() >= std::time::Duration::from_secs(1) {
+                                st.fps = frames as f32 / last.elapsed().as_secs_f32();
+                                frames = 0;
+                                last = std::time::Instant::now();
+                            }
+                            old
+                        };
+                        if let Some(old) = old {
+                            if let Ok(mut f) = Arc::try_unwrap(old) {
+                                spare_rgba = Some(std::mem::take(&mut f.rgba));
+                            }
                         }
                     }
                     Err(e) => {
@@ -679,6 +697,28 @@ impl Providers {
     }
 }
 
+/// Publish a decoded media frame, handing the replaced frame's
+/// buffer back to the player for reuse when no consumer (engine
+/// compose / UI preview) still holds it (1.0.54). When a consumer
+/// does hold it, only our Arc reference drops -- no copy either way.
+fn publish_media_frame(
+    state: &SharedProvider,
+    player: &mut crate::media::MediaPlayer,
+    frame: Frame,
+) {
+    let old = {
+        let mut st = state.lock().unwrap();
+        st.width = frame.width;
+        st.height = frame.height;
+        st.frame.replace(Arc::new(frame))
+    };
+    if let Some(old) = old {
+        if let Ok(f) = Arc::try_unwrap(old) {
+            player.recycle_frame(f);
+        }
+    }
+}
+
 /// Media source thread: native demux/decode (MP4/MOV/MKV/WebM/AVI/WAV)
 /// with Windows Media Foundation fallback for system codecs.
 /// Play/pause/loop/seek clock lives here; audio goes to mixer.
@@ -714,10 +754,7 @@ fn run_media(
         st.height = player.info().height;
     }
     if let Some(f) = player.seek(0.0) {
-        let mut st = state.lock().unwrap();
-        st.width = f.width;
-        st.height = f.height;
-        st.frame = Some(Arc::new(f));
+        publish_media_frame(&state, &mut player, f);
     }
     let mut position = 0f64;
     let mut last = std::time::Instant::now();
@@ -731,10 +768,7 @@ fn run_media(
         if let Some(target) = seek {
             position = target.clamp(0.0, duration.max(0.0));
             if let Some(f) = player.seek(position) {
-                let mut st = state.lock().unwrap();
-                st.width = f.width;
-                st.height = f.height;
-                st.frame = Some(Arc::new(f));
+                publish_media_frame(&state, &mut player, f);
             }
             last = std::time::Instant::now();
         }
@@ -751,7 +785,7 @@ fn run_media(
             if loop_ {
                 position = 0.0;
                 if let Some(f) = player.seek(0.0) {
-                    state.lock().unwrap().frame = Some(Arc::new(f));
+                    publish_media_frame(&state, &mut player, f);
                 }
             } else {
                 position = duration;
@@ -761,11 +795,8 @@ fn run_media(
         let (frame, pcm) = player.advance(position, volume);
         if let Some(f) = frame {
             frames += 1;
-            let mut st = state.lock().unwrap();
-            st.width = f.width;
-            st.height = f.height;
-            st.frame = Some(Arc::new(f));
-            st.error = None;
+            publish_media_frame(&state, &mut player, f);
+            state.lock().unwrap().error = None;
         }
         if !pcm.is_empty() {
             crate::audio::push_media_audio(&audio_state, &pcm);
