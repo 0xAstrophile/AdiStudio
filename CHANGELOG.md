@@ -3,6 +3,39 @@
 Release notes per version live in the GitHub Releases:
 https://github.com/0xAstrophile/AdiStudio/releases
 
+## 1.0.51
+- TikTok LIVE core engine stream path, AdiStudio native:
+  the Setup now has a checked-by-default component
+  "TikTok LIVE core engine (AdiStudio native)" that installs
+  AdiStudio-LiveCore.exe beside AdiStudio (the portable zip
+  ships it too), and Manage Broadcast shows its status with
+  a "Check core engine" button. The helper owns the pre-LIVE
+  push-endpoint probe (host only, the stream key never
+  reaches it), so an unreachable RTMP host is reported
+  before Go LIVE instead of hanging the publish; the
+  pre-LIVE checklist probe now runs through it. This is
+  AdiStudio's own clean-room engine component, never
+  ByteDance's proprietary MediaSDK, which is not bundled
+  or downloaded. Method 1 (automatic room), Method 2
+  (official LIVE Studio + virtual camera) and Method 3
+  (manual RTMP) are unchanged, and unchecking the component
+  keeps every method working with the previous in-app probe.
+- Pak Guru camera no longer sticks on the student during
+  the answer card on a low-fps stage. The 1.0.50 bridge
+  nudged the page focus per rendered frame with a capped
+  dt, so at Ryzen 3 stage fps the student -> teacher
+  traverse took longer than the answer (reproduced in a
+  real headless browser running the supplied page + bridge:
+  focus only -0.82 after 3 s of question). The bridge now
+  owns the focus value, moves it by real elapsed time
+  (tau 320 ms, about 1 s to cross at any frame rate),
+  enforces it on every AdiStudio eval and every rendered
+  frame, and overwrites the page focus so the page loop
+  cannot fight it back. Verified in the real browser:
+  question focus -1.00 (student), answer +1.00 (teacher),
+  idle 0.00 (opening), each inside a 2 s phase. The klasik
+  single-teacher page keeps its own framing untouched.
+
 ## 1.0.50
 - Pak Guru camera can no longer stick on the student. The
   camera phase is now enforced on every rendered frame from

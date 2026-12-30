@@ -20,6 +20,7 @@ mod extras;
 mod i18n;
 mod ingest;
 mod iphone;
+mod livecore;
 mod media;
 mod memguard;
 mod mfenc;
@@ -395,6 +396,10 @@ struct AdiStudio {
     /// from Adi's own room are accepted exactly as while RTMP
     /// streaming; turning it off stops Pak Guru cleanly.
     external_live: bool,
+    /// 1.0.51 LIVE core engine component status line shown in
+    /// Manage Broadcast; empty until first check.
+    livecore_status: String,
+    livecore_rx: Option<mpsc::Receiver<Result<livecore::Report, String>>>,
 }
 
 
@@ -471,6 +476,8 @@ impl AdiStudio {
             prelive_net_ok: false,
             prelive_net_rx: None,
             prelive_confirmed: false,
+            livecore_status: String::new(),
+            livecore_rx: None,
             snap_guides: (None, None),
             show_manage_broadcast: false,
             room_ready: false,
@@ -2359,7 +2366,7 @@ impl AdiStudio {
                 self.prelive_net_rx = Some(rx);
                 let url = self.profile.rtmp_url.clone();
                 std::thread::spawn(move || {
-                    let _ = tx.send(ui::prelive::net_reachable(&url));
+                    let _ = tx.send(livecore::push_reachable(&url));
                 });
                 self.show_prelive = true;
                 return;
@@ -8041,6 +8048,91 @@ impl AdiStudio {
                     ))
                     .size(11.5)
                     .color(TEXT),
+                );
+                ui.add_space(4.0);
+                // 1.0.51 LIVE core engine component (AdiStudio
+                // native, installed by the Setup component of
+                // the same name; portable ships it too). It owns
+                // the pre-LIVE push-endpoint probe. Methods
+                // 1/2/3 below are unchanged, and without the
+                // helper the previous in-app probe still runs.
+                if let Some(rx) = &self.livecore_rx {
+                    if let Ok(result) = rx.try_recv() {
+                        self.livecore_rx = None;
+                        self.livecore_status = match result {
+                            Ok(r) => match r.push_reachable {
+                                Some(true) => format!(
+                                    "Core engine v{} OK - push host {} reachable{}",
+                                    r.version,
+                                    r.push_host,
+                                    r.latency_ms
+                                        .map(|n| format!(" ({n} ms)"))
+                                        .unwrap_or_default()
+                                ),
+                                Some(false) => format!(
+                                    "Core engine v{} OK - push host {} NOT reachable (check internet before Go LIVE)",
+                                    r.version, r.push_host
+                                ),
+                                None => format!(
+                                    "Core engine v{} OK - create a LIVE room first to probe its push host",
+                                    r.version
+                                ),
+                            },
+                            Err(e) => e,
+                        };
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(200));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(self.tr2(
+                            "TikTok LIVE core engine (AdiStudio native)",
+                            "Mesin inti TikTok LIVE (native AdiStudio)",
+                        ))
+                        .strong()
+                        .color(TEXT)
+                        .size(12.5),
+                    );
+                    let checking = self.livecore_rx.is_some();
+                    if ui
+                        .add_enabled(
+                            !checking,
+                            egui::Button::new(self.tr2(
+                                if checking { "Checking..." } else { "Check core engine" },
+                                if checking { "Mengecek..." } else { "Cek mesin inti" },
+                            )),
+                        )
+                        .clicked()
+                    {
+                        let (tx, rx) = mpsc::channel();
+                        self.livecore_rx = Some(rx);
+                        let url = self.profile.rtmp_url.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(livecore::check(&url));
+                        });
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(if self.livecore_status.is_empty() {
+                        if livecore::is_installed() {
+                            self.tr2(
+                                "Installed. It probes the push host before Go LIVE; Methods 1/2/3 below stay as they are.",
+                                "Terpasang. Ia mengecek host push sebelum Mulai LIVE; Metode 1/2/3 di bawah tetap seperti sebelumnya.",
+                            )
+                            .to_string()
+                        } else {
+                            self.tr2(
+                                "Not installed (Setup component unchecked). Existing LIVE methods still work; reinstall with the core engine component checked to add it.",
+                                "Belum terpasang (komponen Setup tidak dicentang). Metode LIVE yang ada tetap jalan; install ulang dengan komponen mesin inti dicentang untuk menambahnya.",
+                            )
+                            .to_string()
+                        }
+                    } else {
+                        self.livecore_status.clone()
+                    })
+                    .size(11.5)
+                    .color(DIM),
                 );
                 ui.add_space(4.0);
                 if self.profile.broadcast_title.chars().count() > 32 {

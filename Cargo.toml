@@ -1,6 +1,6 @@
 [package]
 name = "adistudio"
-version = "1.0.50"
+version = "1.0.51"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "AdiStudio - lightweight native Rust live studio for Windows"
@@ -12,6 +12,10 @@ path = "src/main.rs"
 [[bin]]
 name = "AdiStudio-VstHost"
 path = "src/bin/vsthost.rs"
+
+[[bin]]
+name = "AdiStudio-LiveCore"
+path = "src/bin/livecore.rs"
 
 [dependencies]
 eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }

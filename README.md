@@ -130,7 +130,11 @@ LIVE access or bypass eligibility/payment. Sign in with your own
 account (QR or browser session) and use Manage Broadcast, or paste the
 Server URL and key in Settings → Stream, then **Start Streaming**. The
 stream key is kept in memory for the session only: never saved to disk,
-never logged. Session cookies stay on your PC in Windows protected
+never logged. The Setup component **TikTok LIVE core engine
+(AdiStudio native)** installs `AdiStudio-LiveCore.exe`, AdiStudio's own
+clean-room engine helper that probes the push host before Go LIVE
+(Manage Broadcast -> Check core engine); it is never ByteDance's
+proprietary MediaSDK. Unchecking it keeps every LIVE method working. Session cookies stay on your PC in Windows protected
 storage; Log Out deletes them.
 
 > **Unofficial-client warning:** Sign In, Live Feed, Manage Broadcast

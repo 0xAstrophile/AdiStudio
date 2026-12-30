@@ -4,7 +4,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define APP_NAME "AdiStudio"
-!define APP_VERSION "1.0.50"
+!define APP_VERSION "1.0.51"
 !define APP_EXE "AdiStudio.exe"
 !define APP_ICON "adistudio.ico"
 !ifndef APP_SOURCE_EXE
@@ -12,6 +12,9 @@ SetCompressor /SOLID lzma
 !endif
 !ifndef APP_VSTHOST_EXE
   !define APP_VSTHOST_EXE "..\..\target\x86_64-pc-windows-msvc\release\AdiStudio-VstHost.exe"
+!endif
+!ifndef APP_LIVECORE_EXE
+  !define APP_LIVECORE_EXE "..\..\target\x86_64-pc-windows-msvc\release\AdiStudio-LiveCore.exe"
 !endif
 !ifndef APP_VCAM_DLL
   !define APP_VCAM_DLL "..\..\vcam\target\x86_64-pc-windows-msvc\release\adistudio_vcam.dll"
@@ -39,6 +42,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "LICENSE.txt"
+!insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -48,7 +52,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "Indonesian"
 
-VIProductVersion "1.0.50.0"
+VIProductVersion "1.0.51.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "AdiStudio"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
@@ -124,6 +128,15 @@ Section "AdiStudio" SecMain
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
+Section "TikTok LIVE core engine (AdiStudio native)" SecLiveCore
+  ; AdiStudio's own clean-room LIVE core engine helper: owns
+  ; the pre-LIVE push-endpoint probe in Manage Broadcast.
+  ; Never ByteDance MediaSDK. Unchecking it keeps every
+  ; existing LIVE method working (in-app probe fallback).
+  SetOutPath "$INSTDIR"
+  File "${APP_LIVECORE_EXE}"
+SectionEnd
+
 Section "Virtual Camera (Windows 11)" SecVCam
   ; Register COM media source under HKLM (needs admin approval once)
   ExecShell "runas" "regsvr32.exe" '/s "$INSTDIR\adistudio_vcam.dll"'
@@ -139,6 +152,7 @@ Section "Uninstall"
   Sleep 500
   RMDir /r "$INSTDIR\scrcpy"
   Delete "$INSTDIR\adistudio_vcam.dll"
+  Delete "$INSTDIR\AdiStudio-LiveCore.exe"
   Delete "$INSTDIR\AdiStudio-VstHost.exe"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_ICON}"

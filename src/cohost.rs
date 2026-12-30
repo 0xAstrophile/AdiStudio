@@ -3302,7 +3302,9 @@ mod tests {
         assert!(bridge.contains(">1500"));
         assert!(bridge.contains("window.__adiPhase='idle'"));
         assert!(bridge.contains("target=phase==='question'?-1:(phase==='answer'?1:0)"));
-        assert!(bridge.contains("fokus+=(target-fokus)"));
+        assert!(bridge.contains("1-Math.exp(-dt/320)"));
+        assert!(bridge.contains("window.__adiFokus=cur"));
+        assert!(bridge.contains("adiEnforceCamera();"));
         assert!(bridge.contains("cam.position.set(x,3.2,15)"));
     }
 
@@ -4264,7 +4266,55 @@ pub const GURU_BRIDGE_JS: &str = r#"
   // 1.0.46: no bottom subtitle strip -- redundant with the
   // top question/answer card, which is the only text shown.
   var p=document.getElementById('panel'); if(p)p.hidden=true;
-  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1; window.__adiPhase='idle'; window.__adiSpeaking=false; window.__adiLastSet=performance.now(); window.__adiFokusAt=0;
+  window.__adiLevel=0; window.__adiBoard=''; window.__adiSeq=-1; window.__adiPhase='idle'; window.__adiSpeaking=false; window.__adiLastSet=performance.now(); window.__adiFokusAt=performance.now(); window.__adiFokus=0;
+  // 1.0.51 camera phase, real-path fix: Adi's laptop still
+  // showed the student during the answer card. The 1.0.50
+  // bridge only nudged the page's own `fokus` on rendered
+  // frames with a per-frame factor capped at dt=100 ms, so
+  // at the low/variable stage fps on a Ryzen 3 the traverse
+  // student -> teacher took longer than the answer itself
+  // (reproduced in a real headless browser: fokus only -0.82
+  // after 3 s of question, +0.86 after 4 s of answer). Now
+  // the bridge owns the focus value, moves it by real elapsed
+  // time (tau 320 ms, so ~1 s to cross either way at ANY
+  // frame rate), enforces it on every AdiStudio eval as well
+  // as every rendered frame, and overwrites the page's fokus
+  // so the page loop can never fight it back.
+  function adiEnforceCamera(){
+    try{
+      var nowMs=performance.now();
+      if(nowMs-(window.__adiLastSet||0)>1500){
+        window.__adiPhase='idle'; window.__adiSpeaking=false;
+        window.__adiLevel=0;
+      }
+      var phase=window.__adiPhase||'idle';
+      if(typeof siswaBicara!=='undefined')
+        siswaBicara=phase==='question'?nowMs+2500:0;
+      if(typeof guruSampai!=='undefined')
+        guruSampai=phase==='answer'?nowMs+2500:0;
+      if(typeof tampil!=='undefined')tampil=phase!=='idle';
+      if(typeof kalimat!=='undefined'&&phase!=='answer')
+        kalimat='';
+      var target=phase==='question'?-1:(phase==='answer'?1:0);
+      var dt=Math.min(1000,Math.max(0,nowMs-(window.__adiFokusAt||nowMs)));
+      window.__adiFokusAt=nowMs;
+      var cur=(typeof window.__adiFokus==='number')?window.__adiFokus:0;
+      cur+=(target-cur)*(1-Math.exp(-dt/320));
+      if(Math.abs(target-cur)<0.01)cur=target;
+      window.__adiFokus=cur;
+      if(typeof fokus!=='undefined')fokus=cur;
+      // Student scene only: the klasik page has one teacher
+      // and its own framing (cam y 3.9, zoom base 1.35); the
+      // bridge must not pan it to an empty student side.
+      if(typeof siswaBicara!=='undefined'&&typeof cam!=='undefined'&&cam){
+        var f=Math.abs(cur), x=cur*1.03;
+        cam.zoom=1.2+f*0.45;
+        cam.position.set(x,3.2,15);
+        cam.lookAt(x,2.75+f*0.15,0);
+        cam.updateProjectionMatrix();
+      }
+    }catch(e){}
+  }
   // Ryzen 3 / Vega performance (1.0.43), visual unchanged: her
   // page renders at display vsync (60) while AdiStudio captures
   // the stage at 24 fps, so cap real WebGL renders to 24 fps;
@@ -4342,40 +4392,7 @@ pub const GURU_BRIDGE_JS: &str = r#"
           if(!reaction)pose(mulut,senyum,open);
         }
       }catch(e){}
-      // 1.0.50 camera phase is ENFORCED on every rendered
-      // frame, not left to the page's own timers: Adi's stage
-      // stayed stuck on the student after the card had left.
-      // Question -> student, answer -> teacher, idle -> the
-      // opening framing, always. If AdiStudio evals stop
-      // arriving for 1.5 s the stage fails safe to idle
-      // instead of freezing on whoever was framed last.
-      try{
-        var nowMs=performance.now();
-        if(nowMs-(window.__adiLastSet||0)>1500){
-          window.__adiPhase='idle'; window.__adiSpeaking=false;
-          window.__adiLevel=0;
-        }
-        var phase=window.__adiPhase||'idle';
-        if(typeof siswaBicara!=='undefined')
-          siswaBicara=phase==='question'?nowMs+2500:0;
-        if(typeof guruSampai!=='undefined')
-          guruSampai=phase==='answer'?nowMs+2500:0;
-        if(typeof tampil!=='undefined')tampil=phase!=='idle';
-        if(typeof kalimat!=='undefined'&&phase!=='answer')
-          kalimat='';
-        if(typeof fokus!=='undefined'&&typeof cam!=='undefined'){
-          var target=phase==='question'?-1:(phase==='answer'?1:0);
-          var dt=Math.min(100,Math.max(1,nowMs-(window.__adiFokusAt||nowMs)));
-          window.__adiFokusAt=nowMs;
-          fokus+=(target-fokus)*(1-Math.pow(0.94,dt/16.7));
-          if(Math.abs(target-fokus)<0.01)fokus=target;
-          var f=Math.abs(fokus), x=fokus*1.03;
-          cam.zoom=1.2+f*0.45;
-          cam.position.set(x,3.2,15);
-          cam.lookAt(x,2.75+f*0.15,0);
-          cam.updateProjectionMatrix();
-        }
-      }catch(e){}
+      adiEnforceCamera();
       origRender(a,b);
     };
   }catch(e){}
@@ -4407,8 +4424,9 @@ pub const GURU_BRIDGE_JS: &str = r#"
         guruSampai=window.__adiPhase==='answer'?until:0;
       if(typeof tampil!=='undefined')
         tampil=window.__adiPhase!=='idle';
-      if(typeof kalimat!=='undefined'&&window.__adiPhase!=='answer')
-        kalimat='';
+      if(typeof kalimat!=='undefined')
+        kalimat=window.__adiPhase==='answer'&&board?String(board).toLowerCase():'';
+      adiEnforceCamera();
       // Question card only for material questions: board carries
       // the short material answer while it is spoken; every other
       // comment kind leaves her default card untouched.
