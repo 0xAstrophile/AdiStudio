@@ -1,0 +1,2 @@
+223d2396e41597e6c327be61aba1caee5fa5f92d0af1dfe04c7d7c7460a6e073  AdiStudio-Setup.exe
+5954cdac2e3b07b4cc6f806098fda54bd11ad1f2df6b2950153e841ab2381575  AdiStudio-Portable.zip
